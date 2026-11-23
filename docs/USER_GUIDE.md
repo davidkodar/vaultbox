@@ -121,9 +121,10 @@ checks enforce strict host verification. Unlock passphrase-protected SSH keys
 with ssh-agent before opening the app. Host fingerprints must be verified with
 the provider before accepting them.
 
-The GUI prompts for the restic password when no configured password file or
-restic password environment option is available. A prompted password is passed
-only to that child process via its environment, not argv or a disk file. Owned
+The GUI prompts when no usable session, keyring credential, configured password
+file or restic environment option is available. Password retention is explicit:
+temporary session (the default), desktop keyring, or this operation only.
+Restic receives the password via its child environment, never argv. Owned
 secret buffers are zeroized after use and the explicit password is redacted from
 captured command output. Password-file contents are never read by Vaultbox.
 Store password files privately (mode 0600). History does not persist raw command
@@ -224,7 +225,7 @@ Plans are saved privately in `plans.json` next to the job journal. Run now,
 structure checks, full-data checks, and scheduled backups use the shared queue.
 
 Optional interval schedules run while the resident Vaultbox app is running, including with its window closed. They require a
-configured restic password file, and create one catch-up job for missed intervals.
+configured restic password file or a validated password saved in the desktop keyring, and create one catch-up job for missed intervals. The desktop wallet must be accessible when a job runs; failures are shown in Jobs.
 Pending runs are not duplicated. A provider configuration change suspends use of
 old plans; create a reviewed replacement. Plans start with scheduling disabled.
 Login startup can be enabled independently in Settings. Desktop notifications can be enabled in Settings; they require notify-send and a notification service, and omit paths and detailed errors.
@@ -403,7 +404,7 @@ keeps snapshots and history and requires its queued/running backups to finish or
 be cancelled first. Manual create/update/remove actions appear in Activity.
 Failed saves leave the active in-memory plan unchanged.
 
-The Backups page has four views: **Back up**, **Plans**, **Restore**, and
+The Backups page has four views: **Back up**, **Plans**, **Saved backups**, and
 **Maintenance**. Folder selection carries into new plan creation. Deep links
 `vaultbox open plans`, `vaultbox open restore`, and `vaultbox open maintenance`
 open those views directly; they do not start storage operations.
@@ -489,7 +490,7 @@ When a repository needs a password, the dialog names Vaultbox as the requester,
 shows the provider, repository and requested operation, and asks specifically for
 the backup repository password. The outlined field receives keyboard focus
 automatically, masks input by default, and offers an explicit reveal checkbox.
-**Unlock and continue** uses the password for that operation without saving it;
+**Unlock and continue** uses the selected retention option (session, desktop keyring, or one operation);
 **Cancel operation** clears the entered password and cancels the request.
 
 
@@ -499,3 +500,59 @@ requests and discards unsaved edits. Running operations must finish or be
 cancelled in Jobs first. Choosing background keeps schedules and jobs running.
 All app-owned dialogs are fixed at the center of the app window. System file
 pickers and provider sign-in windows are positioned by the desktop or browser.
+
+
+### Unlock once, browse repeatedly
+
+The default password choice is **Unlock for this session**. After a successful
+repository operation, Vaultbox retains the password only in zeroizing memory,
+scoped to the exact repository address. Listing snapshots, opening folders,
+restoring, and the legacy mount/maintenance actions share that unlock. It expires
+after 15 minutes without credential use and at app exit. **Lock session** clears
+the in-memory password and the displayed snapshot browser. It does not delete a
+saved keyring entry or unmount an existing backup mount. Running operations must
+finish before locking.
+
+**Remember in my desktop keyring** saves a successfully validated password through
+Secret Service using `secret-tool` from libsecret. KDE Wallet or GNOME Keyring must
+provide that service. Vaultbox never puts this password in its configuration,
+job journal, command-line arguments or history. A private credential-preferences
+file contains repository addresses only. The desktop may ask to unlock its wallet.
+Keyring errors and timeouts are shown explicitly; they do not imply that a
+completed storage operation failed. **Forget saved keyring password** removes
+only Vaultbox's credential for that repository. Keep your own recovery copy.
+
+**Use for this operation only** does not retain the supplied password. It does
+not remove an already saved keyring password. Failed repository operations clear
+the reusable session credential and require another unlock; no failed password
+is saved. Restic subprocesses receive explicit credentials through their private
+environment, overriding configured password files and inherited password commands.
+
+A missing configured password file is reported in **Encryption, credentials and
+verification**. It does not prevent using session or keyring unlock.
+
+### Continue an existing manual backup
+
+Open **Saved backups**, unlock and load the repository, select a snapshot, then
+choose **Create plan from this backup**. Review the source folders: paths from a
+different computer may need changing. Choose an interval and whether to enable
+scheduling, then save. The new plan uses the same repository and deduplicated
+data. Existing snapshots are not recreated, retagged, or deleted. The new plan's
+retention preview covers its own tagged future backups.
+
+Session-only credentials cannot support automatic backups after a restart.
+Remember the password in your desktop keyring, or use an existing private password
+file, before enabling scheduling. **Backups → Plans** shows whether Vaultbox
+starts at login and links to the background-startup settings. Vaultbox's resident
+process runs its schedules; a live-drive rclone mount is not a backup scheduler.
+Quitting Vaultbox stops its schedules. No automatic pruning is enabled by this flow.
+
+### Encryption versus verification
+
+The Backups and Connection & security pages identify restic encryption:
+AES-256-CTR, Poly1305-AES authentication and scrypt password key derivation.
+These describe the restic repository format. They do not certify repository
+health. Last successful repository access and the latest integrity-check result
+are displayed separately, including whether that check read all data.
+See the [restic format specification](https://restic.readthedocs.io/en/stable/100_references.html).
+Restored files are decrypted on the local computer.

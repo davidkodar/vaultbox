@@ -7,6 +7,7 @@ pub struct Prompt {
     request: Option<String>,
     reveal: bool,
     focused: bool,
+    pub retention: crate::credentials::Retention,
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Decision {
@@ -84,7 +85,10 @@ impl Prompt {
                 }
                 ui.checkbox(&mut self.reveal, "Show password");
                 ui.add_space(8.);
-                ui.small("Used only for this operation. Vaultbox will not save this password.");
+                ui.radio_value(&mut self.retention, crate::credentials::Retention::Session, "Unlock for this session (locks after 15 minutes idle)");
+                ui.radio_value(&mut self.retention, crate::credentials::Retention::Keyring, "Remember in my desktop keyring");
+                ui.radio_value(&mut self.retention, crate::credentials::Retention::Once, "Use for this operation only");
+                ui.small("Session passwords stay in memory. Keyring storage is optional and happens only after successful access. Your desktop may ask to unlock its wallet.");
                 ui.separator();
                 let enter = (field.has_focus() || field.lost_focus())
                     && ui.input(|i| i.key_pressed(egui::Key::Enter));
@@ -115,7 +119,11 @@ impl Prompt {
                 }
             });
         if decision != Decision::Pending {
-            *self = Self::default();
+            let retention = self.retention;
+            *self = Self {
+                retention,
+                ..Default::default()
+            };
             if decision == Decision::Cancel {
                 password.zeroize();
             }

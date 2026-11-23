@@ -91,6 +91,7 @@ impl Action {
     }
 }
 struct Request {
+    retention: crate::credentials::Retention,
     action: Action,
     password: Zeroizing<String>,
     automatic: bool,
@@ -309,6 +310,7 @@ fn status(c: &Config, cancel: &AtomicBool) -> Status {
     s
 }
 struct Worker {
+    credentials: crate::credentials::Credentials,
     c: Config,
     catalog: Catalog,
     path: PathBuf,
@@ -320,9 +322,15 @@ struct Worker {
 }
 impl Worker {
     fn restic(&self, p: &str) -> Command {
-        let mut c = self.c.restic();
+        let mut config = self.c.clone();
         if !p.is_empty() {
-            c.env("RESTIC_PASSWORD", p);
+            config.password_file = None;
+        }
+        let mut c = config.restic();
+        if !p.is_empty() {
+            c.env_remove("RESTIC_PASSWORD_FILE")
+                .env_remove("RESTIC_PASSWORD_COMMAND")
+                .env("RESTIC_PASSWORD", p);
         }
         c
     }
@@ -423,7 +431,39 @@ impl Worker {
             }
         }
     }
-    fn action(&mut self, r: Request) -> Result<()> {
+    fn action(&mut self, mut r: Request) -> Result<()> {
+        let needs_password = r.action.needs_password();
+        let repo = self.c.repository.clone();
+        let generation = self.credentials.generation(&repo);
+        if needs_password && r.password.is_empty() && self.credentials.available(&repo) {
+            r.password = match self.credentials.resolve(&repo, &self.cancel) {
+                Ok(secret) => secret,
+                Err(error) => {
+                    self.credentials.reject(&repo);
+                    return Err(error);
+                }
+            };
+        }
+        let secret = Zeroizing::new(r.password.to_string());
+        let retention = r.retention;
+        let result = self.perform(r);
+        if needs_password {
+            if result.is_ok() {
+                if let Err(error) =
+                    self.credentials
+                        .validated(&repo, &secret, retention, generation, &self.cancel)
+                {
+                    let _ = self.tx.send(Event::Warning(format!(
+                        "Operation succeeded, but the password could not be remembered: {error}"
+                    )));
+                }
+            } else {
+                self.credentials.reject(&repo);
+            }
+        }
+        result
+    }
+    fn perform(&mut self, r: Request) -> Result<()> {
         let p = r.password.as_str();
         if r.action.needs_password() || matches!(r.action, Action::Unmount | Action::Save(..)) {
             ensure!(
@@ -837,7 +877,9 @@ impl Gui {
         let (events, rx) = mpsc::sync_channel(512);
         let cancel = Arc::new(AtomicBool::new(false));
         let repaint = ctx.clone();
+        let workbench = crate::workbench::Workbench::new(history_path.with_file_name("jobs.json"));
         let mut worker = Worker {
+            credentials: workbench.credentials.clone(),
             c: c.clone(),
             catalog: catalog.clone(),
             path: path.clone(),
@@ -930,7 +972,7 @@ impl Gui {
             host: None,
             hidden: false,
             schedules_paused: false,
-            workbench: crate::workbench::Workbench::new(history_path.with_file_name("jobs.json")),
+            workbench,
             catalog,
             c,
             path,
@@ -995,13 +1037,19 @@ impl Gui {
         if matches!(action, Action::Refresh) {
             self.last_refresh = Instant::now();
         }
-        match self.tx.send(Request{action,password:Zeroizing::new(password),automatic}){Ok(())=>self.busy=true,Err(_)=>self.error=Some("Background worker stopped. Restart Vaultbox; inspect existing mounts before retrying.".into())}
+        let retention = if password.is_empty() {
+            crate::credentials::Retention::Session
+        } else {
+            self.password_prompt.retention
+        };
+        match self.tx.send(Request{action,password:Zeroizing::new(password),automatic,retention}){Ok(())=>self.busy=true,Err(_)=>self.error=Some("Background worker stopped. Restart Vaultbox; inspect existing mounts before retrying.".into())}
     }
     fn start(&mut self, action: Action) {
         if self.busy || self.pending.is_some() || self.workbench.active() {
             return;
         }
         if action.needs_password()
+            && !self.workbench.credentials.available(&self.c.repository)
             && !self.c.password_file.as_ref().is_some_and(|p| p.is_file())
             && [
                 "RESTIC_PASSWORD",
@@ -1369,6 +1417,7 @@ impl Gui {
             }
         });
         ui.separator();
+        self.workbench.backup_access(ui, &profile);
         ui.add_space(8.);
         if self.backup_section == 2 {
             self.workbench.restores(ui, &profile);
@@ -1388,6 +1437,16 @@ impl Gui {
                 ));
                 if ui.button("Choose folders").clicked() {
                     self.backup_section = 0;
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.label(if self.startup_enabled {
+                    "Vaultbox starts at login."
+                } else {
+                    "Vaultbox login startup is disabled."
+                });
+                if ui.button("Configure background startup").clicked() {
+                    self.page = 6;
                 }
             });
             self.workbench.plans(ui, &profile, &selected);
@@ -1621,6 +1680,17 @@ impl Gui {
             "Connection & security",
             &format!("Protection and connection health for {}", self.c.name),
         );
+        if self.c.backup_enabled {
+            let profile = self
+                .catalog
+                .profiles
+                .iter()
+                .find(|p| p.id == self.catalog.active)
+                .unwrap()
+                .clone();
+            self.workbench.backup_access(ui, &profile);
+            ui.add_space(12.);
+        }
         let checked = self.status.checked != 0;
         let failures =
             self.status.checks.iter().filter(|(ok, _)| !ok).count() + self.status.errors.len();
@@ -1782,7 +1852,7 @@ impl Gui {
                             (
                                 "Protection",
                                 if enabled {
-                                    "Restic repository"
+                                    "Restic · AES-256-CTR + Poly1305-AES"
                                 } else {
                                     "No backup repository connected"
                                 }
@@ -1792,6 +1862,11 @@ impl Gui {
                                 "Password",
                                 if !enabled {
                                     "Not configured"
+                                } else if self.workbench.credentials.unlocked(&self.c.repository) {
+                                    "Session unlocked · 15-minute idle timeout"
+                                } else if self.workbench.credentials.remembered(&self.c.repository)
+                                {
+                                    "Desktop keyring configured"
                                 } else if self.c.password_file.as_ref().is_some_and(|p| p.is_file())
                                 {
                                     "Password file configured"
@@ -2358,6 +2433,7 @@ impl Gui {
             ) {
                 crate::password_prompt::Decision::Submit => {
                     let action = self.pending.take().unwrap();
+                    self.workbench.credentials.allow_unlock(&self.c.repository);
                     let password = std::mem::take(&mut self.password);
                     self.send(action, password, false);
                 }
@@ -3168,6 +3244,7 @@ mod tests {
         fs::create_dir_all(&config.backup_mount).unwrap();
         let (tx, _) = mpsc::sync_channel(32);
         Worker {
+            credentials: crate::credentials::Credentials::new(dir.join("credentials.json")),
             c: config.clone(),
             catalog: Catalog::initial(config),
             path: dir.join("app.toml"),
@@ -3206,6 +3283,7 @@ mod tests {
         catalog.profiles.push(p);
         catalog.active = "second".into();
         w.action(Request {
+            retention: Default::default(),
             action: Action::Catalog(Box::new(catalog)),
             password: Zeroizing::new(String::new()),
             automatic: false,
@@ -3227,6 +3305,7 @@ mod tests {
         next.settings.binary_units = true;
         assert!(
             w.action(Request {
+                retention: Default::default(),
                 action: Action::Catalog(Box::new(next)),
                 password: Zeroizing::new(String::new()),
                 automatic: false

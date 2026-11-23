@@ -19,6 +19,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 enum Message {
     Update(Update),
+    CredentialWarning(String),
     Done(Result<Output, String>),
 }
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -40,11 +41,21 @@ impl FileOrder {
     }
 }
 
+#[cfg(test)]
 fn plan_readiness(
     plan: &crate::plans::Plan,
     profile: &Profile,
     paused: bool,
     blocked: bool,
+) -> (bool, &'static str) {
+    plan_readiness_with_keyring(plan, profile, paused, blocked, false)
+}
+fn plan_readiness_with_keyring(
+    plan: &crate::plans::Plan,
+    profile: &Profile,
+    paused: bool,
+    blocked: bool,
+    keyring: bool,
 ) -> (bool, &'static str) {
     if !plan.enabled {
         return (false, "Automatic backups are disabled for this plan.");
@@ -61,15 +72,16 @@ fn plan_readiness(
             "Blocked: resolve the job or backup-plan storage error.",
         );
     }
-    if !plan
-        .config
-        .password_file
-        .as_ref()
-        .is_some_and(|path| path.is_file())
+    if !keyring
+        && !plan
+            .config
+            .password_file
+            .as_ref()
+            .is_some_and(|path| path.is_file())
     {
         return (
             true,
-            "Blocked: scheduled backups need an existing repository password file. Configure it in Connection & security.",
+            "Blocked: scheduled backups need a saved keyring password or an existing private password file. Unlock backups to configure credentials.",
         );
     }
     if paused {
@@ -197,6 +209,9 @@ pub struct Workbench {
     compose: Option<(Profile, Task)>,
     binary_units: bool,
     password: String,
+    pub credentials: crate::credentials::Credentials,
+    credential_retention: crate::credentials::Retention,
+    credential_task: Option<Receiver<Result<(), String>>>,
     password_prompt: crate::password_prompt::Prompt,
     password_job: Option<String>,
     logs: std::collections::VecDeque<String>,
@@ -205,6 +220,7 @@ pub struct Workbench {
     plans: crate::plans::Plans,
     plans_error: Option<String>,
     plan_name: String,
+    plan_new: bool,
     plan_edit: Option<crate::plans::Plan>,
     plan_remove: Option<crate::plans::Plan>,
     plan_folders: String,
@@ -268,12 +284,13 @@ impl Workbench {
             plans,
             plans_error,
             plan_name: String::new(),
+            plan_new: false,
             plan_edit: None,
             plan_remove: None,
             plan_folders: String::new(),
             retention_confirmation: String::new(),
             journal,
-            path,
+            path: path.clone(),
             blocked,
             error,
             running: None,
@@ -288,6 +305,11 @@ impl Workbench {
             review: None,
             compose: None,
             binary_units: false,
+            credentials: crate::credentials::Credentials::new(
+                path.with_file_name("credentials.json"),
+            ),
+            credential_retention: Default::default(),
+            credential_task: None,
             password: String::new(),
             password_prompt: Default::default(),
             password_job: None,
@@ -295,6 +317,94 @@ impl Workbench {
             lock,
             completed: Vec::new(),
         }
+    }
+    pub fn backup_access(&mut self, ui: &mut egui::Ui, p: &Profile) {
+        let repo = &p.config.repository;
+        let unlocked = self.credentials.unlocked(repo);
+        let remembered = self.credentials.remembered(repo);
+        let file = p.config.password_file.as_ref().is_some_and(|p| p.is_file());
+        ui.horizontal_wrapped(|ui| {
+            ui.strong("Encrypted backups · restic");
+            ui.label(if unlocked {
+                "Unlocked for this session"
+            } else if remembered {
+                "Desktop keyring configured"
+            } else if file {
+                "Password file configured"
+            } else {
+                "Password required"
+            });
+            if ui
+                .add_enabled(!self.active(), egui::Button::new("Unlock backups"))
+                .clicked()
+            {
+                self.credentials.allow_unlock(repo);
+                self.enqueue(p, Task::Snapshots);
+            }
+            if ui
+                .add_enabled(
+                    unlocked && !self.active(),
+                    egui::Button::new("Lock session"),
+                )
+                .on_hover_text(
+                    "Clear the in-memory password. Saved keyring credentials remain stored.",
+                )
+                .clicked()
+            {
+                self.credentials.lock(repo);
+                self.browser.snapshots.clear();
+                self.browser.snapshots_loaded = false;
+                self.browser.snapshot.clear();
+                self.browser.snapshot_items.clear();
+            }
+            if ui
+                .add_enabled(!self.active(), egui::Button::new("Password options…"))
+                .clicked()
+                && self.enqueue(p, Task::Snapshots)
+            {
+                self.password_job = self.journal.jobs.last().map(|j| j.id.clone());
+            }
+        });
+        if let Some(error) = self.credentials.error() {
+            ui.colored_label(ui.visuals().error_fg_color, error);
+        }
+        ui.collapsing("Encryption, credentials and verification", |ui| {
+            ui.label("Restic encrypts backup contents and file metadata on this computer before uploading.");
+            ui.label("Encryption: AES-256-CTR. Authentication: Poly1305-AES. Password key derivation: scrypt.");
+            ui.label("SSH keys secure access to Hetzner; the separate backup password unlocks the repository.");
+            ui.small("Encryption describes the restic format, not a completed integrity check. Restoring creates decrypted local files.");
+            ui.hyperlink_to("Restic encryption specification", "https://restic.readthedocs.io/en/stable/100_references.html");
+            if let Some(path) = &p.config.password_file {
+                if !path.is_file() {
+                    ui.colored_label(ui.visuals().warn_fg_color, format!("Configured password file is missing: {}. Session or keyring unlock can be used instead.", path.display()));
+                } else { ui.label("A password file stores the password on disk. Keep it private (permissions 0600)."); }
+            }
+            let access = self.journal.jobs.iter().rev().find(|j| j.config.repository == *repo && j.task.needs_password() && j.state == State::Succeeded);
+            ui.label(match access {
+                Some(job) => format!("Last successful repository operation: {}", history::timestamp(job.finished.unwrap_or(job.created))),
+                None => "Repository access has not yet been verified by a successful Vaultbox operation.".into(),
+            });
+            let check = self.journal.jobs.iter().rev().find(|j| j.config.repository == *repo && matches!(j.task, Task::Check {..}));
+            ui.label(match check {
+                Some(job) => format!("Latest integrity check: {} · {} · {}", job.state.label(), if matches!(job.task, Task::Check {read_data:true}) {"full data read"} else {"repository structure"}, history::timestamp(job.finished.unwrap_or(job.created))),
+                None => "No integrity check recorded. Run one under Maintenance.".into(),
+            });
+            ui.small("Session unlock expires after 15 minutes without credential use and when Vaultbox quits. Scheduled backups need the desktop keyring or a password file; a session password alone is not enough after restart.");
+            if remembered && ui.add_enabled(self.credential_task.is_none() && !self.active(), egui::Button::new("Forget saved keyring password"))
+                .on_hover_text("Remove only Vaultbox's saved password for this repository. Backups are unchanged; you will need the password again.")
+                .clicked() {
+                let credentials = self.credentials.clone();
+                let repo = repo.clone();
+                let (tx, rx) = mpsc::channel();
+                self.credential_task = Some(rx);
+                let ctx = ui.ctx().clone();
+                thread::spawn(move || {
+                    let result = credentials.forget(&repo, &AtomicBool::new(false)).map_err(|e| e.to_string());
+                    let _ = tx.send(result); ctx.request_repaint();
+                });
+            }
+            if self.credential_task.is_some() { ui.label("Updating desktop keyring…"); }
+        });
     }
     pub fn provider_plan_names(&self, provider: &str) -> Vec<String> {
         self.plans
@@ -346,7 +456,7 @@ impl Workbench {
         }
     }
     pub fn running(&self) -> bool {
-        self.running.is_some()
+        self.running.is_some() || self.credential_task.is_some()
     }
     pub fn cancel_queued_for_quit(&mut self) -> bool {
         if self.running() {
@@ -365,7 +475,7 @@ impl Workbench {
         !self.blocked
     }
     pub fn active(&self) -> bool {
-        self.journal.jobs.iter().any(|j| j.state.unfinished())
+        self.credential_task.is_some() || self.journal.jobs.iter().any(|j| j.state.unfinished())
     }
     fn save(&mut self) -> bool {
         if let Err(e) = self.journal.save(&self.path) {
@@ -478,9 +588,22 @@ impl Workbench {
         let (tx, rx) = mpsc::sync_channel(128);
         self.rx = Some(rx);
         let ctx = ctx.clone();
+        let credentials = self.credentials.clone();
+        let retention = self.credential_retention;
+        self.credential_retention = Default::default();
+        let generation = credentials.generation(&job.config.repository);
         thread::spawn(move || {
             let updates = tx.clone();
             let repaint = ctx.clone();
+            let resolved = if password.is_empty()
+                && job.task.needs_password()
+                && credentials.available(&job.config.repository)
+            {
+                credentials.resolve(&job.config.repository, &cancel)
+            } else {
+                Ok(password)
+            };
+            let result = resolved.and_then(|password| {
             let result = operations::execute(
                 &job.task,
                 &operations::Runtime {
@@ -494,7 +617,16 @@ impl Workbench {
                     repaint.request_repaint();
                 },
             )
-            .map_err(|e| format!("{e:#}"));
+            ;
+            if result.is_ok() && job.task.needs_password()
+                && let Err(error) = credentials.validated(&job.config.repository, &password, retention, generation, &cancel) {
+                let _ = tx.send(Message::CredentialWarning(format!("The operation succeeded, but the password could not be remembered: {error}")));
+            }
+            result
+            }).map_err(|e| format!("{e:#}"));
+            if result.is_err() && job.task.needs_password() {
+                credentials.reject(&job.config.repository);
+            }
             let _ = tx.send(Message::Done(result));
             ctx.request_repaint();
         });
@@ -557,6 +689,23 @@ impl Workbench {
     }
 
     pub fn tick(&mut self, ctx: &egui::Context, paused: bool) {
+        self.credentials.expire();
+        if let Some(rx) = &self.credential_task {
+            match rx.try_recv() {
+                Ok(result) => {
+                    self.credential_task = None;
+                    if let Err(e) = result {
+                        self.error = Some(e);
+                    }
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.credential_task = None;
+                    self.error = Some("Credential worker stopped unexpectedly.".into());
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+
         if let Some(result) = self.destination_picker.poll() {
             let target = self.destination_target.take();
             match result {
@@ -615,6 +764,7 @@ impl Workbench {
                 continue;
             };
             match message {
+                Message::CredentialWarning(error) => self.error = Some(error),
                 Message::Update(Update::Progress(p)) => self.journal.jobs[index].progress = Some(p),
                 Message::Update(Update::Log(line)) => {
                     self.logs.push_back(line);
@@ -740,7 +890,12 @@ impl Workbench {
                 }
             }
         }
-        if paused || self.running.is_some() || self.blocked || self.password_job.is_some() {
+        if paused
+            || self.running.is_some()
+            || self.credential_task.is_some()
+            || self.blocked
+            || self.password_job.is_some()
+        {
             return;
         }
         if let Some(index) = self
@@ -751,6 +906,7 @@ impl Workbench {
         {
             let job = &self.journal.jobs[index];
             let prompt = job.task.needs_password()
+                && !self.credentials.available(&job.config.repository)
                 && !job
                     .config
                     .password_file
@@ -763,7 +919,13 @@ impl Workbench {
                 ]
                 .iter()
                 .all(|k| std::env::var_os(k).is_none_or(|value| value.is_empty()));
-            if prompt {
+            if prompt && job.automatic {
+                self.journal.jobs[index].state = State::Failed;
+                self.journal.jobs[index].finished = Some(history::now());
+                self.journal.jobs[index].detail = "Scheduled backup could not start: unlock backups or restore access to the saved keyring/password file.".into();
+                self.error = Some(self.journal.jobs[index].detail.clone());
+                self.save();
+            } else if prompt {
                 self.password_job = Some(job.id.clone());
             } else {
                 self.launch(index, String::new(), ctx);
@@ -1228,11 +1390,12 @@ impl Workbench {
             {
                 continue;
             }
-            if !plan
-                .config
-                .password_file
-                .as_ref()
-                .is_some_and(|p| p.is_file())
+            if !self.credentials.remembered(&plan.config.repository)
+                && !plan
+                    .config
+                    .password_file
+                    .as_ref()
+                    .is_some_and(|p| p.is_file())
             {
                 continue;
             }
@@ -1265,7 +1428,12 @@ impl Workbench {
     }
     pub fn plans(&mut self, ui: &mut egui::Ui, p: &Profile, folders: &[PathBuf]) {
         ui.heading("Backup plans");
-        ui.label("Save named folder selections, run them on demand, and preview retention independently.");
+        ui.label("Use this repository for future backups. Creating a plan does not recreate or delete existing snapshots.");
+        if !self.plans.items.iter().any(|plan| plan.provider_id == p.id) {
+            ui.label("No backup plan is configured for this provider. A manual snapshot is not a schedule.");
+            ui.label("Choose source folders here, or open Saved backups, select a snapshot and choose Create plan from this backup.");
+        }
+        ui.small("Schedules run inside Vaultbox while it is running. Enable Start at login in Settings for automatic startup; no separate restic daemon is required.");
         if ui
             .add_enabled(
                 self.plan_edit.is_none() && self.plan_remove.is_none(),
@@ -1334,7 +1502,7 @@ impl Workbench {
                     job.provider_id == p.id && matches!(&job.task, Task::Backup { tag: Some(tag), .. } if tag == &plan.tag()));
                 let pending = self.journal.jobs.iter().any(|job| job.provider_id == p.id && job.state.unfinished()
                     && matches!(&job.task, Task::Backup { tag: Some(tag), .. } if tag == &plan.tag()));
-                let (warning, readiness) = plan_readiness(&plan, p, self.scheduling_paused, self.blocked);
+                let (warning, readiness) = plan_readiness_with_keyring(&plan, p, self.scheduling_paused, self.blocked, self.credentials.remembered(&plan.config.repository));
                 if warning { ui.colored_label(ui.visuals().warn_fg_color, readiness); } else { ui.label(readiness); }
                 if let Some(job) = latest {
                     ui.label(format!("Latest recorded backup: {} · {} · {}", job.state.label(),
@@ -1352,7 +1520,7 @@ impl Workbench {
                 });
                 ui.label(format!("{} · Every {} hours · Next due {}",if plan.enabled {"Scheduled"}else{"Paused"},plan.interval_hours,history::timestamp(plan.next_due)));
                 ui.horizontal_wrapped(|ui|{
-                    if ui.add_enabled(same && !self.blocked,egui::Button::new("Edit plan…")).clicked(){match plan_folder_text(&plan.folders) { Ok(text) => { self.plan_folders=text;self.plan_edit=Some(plan.clone()); }, Err(error) => self.error=Some(error.to_string()) }}
+                    if ui.add_enabled(same && !self.blocked,egui::Button::new("Edit plan…")).clicked(){match plan_folder_text(&plan.folders) { Ok(text) => { self.plan_folders=text;self.plan_new=false;self.plan_edit=Some(plan.clone()); }, Err(error) => self.error=Some(error.to_string()) }}
                     if ui.add_enabled(!self.blocked,egui::Button::new("Remove plan…")).clicked(){self.plan_remove=Some(plan.clone());}
                 });
             });
@@ -1579,6 +1747,34 @@ impl Workbench {
         if self.browser.snapshot.is_empty() {
             return;
         }
+        if ui.button("Create plan from this backup…").clicked()
+            && let Some(snapshot) = self
+                .browser
+                .snapshots
+                .iter()
+                .find(|s| s.id == self.browser.snapshot)
+        {
+            let plan = crate::plans::Plan {
+                id: jobs::id(),
+                name: format!("{} backups", p.config.name),
+                provider_id: p.id.clone(),
+                config: p.config.clone(),
+                folders: snapshot.paths.iter().map(PathBuf::from).collect(),
+                interval_hours: 24,
+                enabled: false,
+                next_due: 0,
+                retention: crate::plans::Retention::default(),
+            };
+            match plan_folder_text(&plan.folders) {
+                Ok(text) => {
+                    self.plan_folders = text;
+                    self.plan_new = true;
+                    self.plan_edit = Some(plan);
+                }
+                Err(e) => self.error = Some(e.to_string()),
+            }
+        }
+        ui.small("A plan uses the same repository. Review source folders on this computer before enabling it.");
         ui.horizontal(|ui| {
             ui.label(&self.browser.snapshot_directory);
             if ui
@@ -1936,12 +2132,13 @@ impl Workbench {
     pub fn dialogs(&mut self, ctx: &egui::Context, _p: &Profile) {
         if let Some(mut plan) = self.plan_edit.take() {
             let mut keep = true;
-            crate::dialog::window("Edit backup plan").collapsible(false).default_width(560.).show(ctx,|ui| {
+            crate::dialog::window(if self.plan_new {"Create plan from existing backup"} else {"Edit backup plan"}).collapsible(false).default_width(560.).show(ctx,|ui| {
+                ui.label("Use the existing repository; saved snapshots are kept. No retention deletion runs automatically.");
                 ui.label("Plan name");ui.text_edit_singleline(&mut plan.name);
                 ui.label("Source folders — one absolute path per line");ui.add(egui::TextEdit::multiline(&mut self.plan_folders).desired_rows(3).desired_width(f32::INFINITY));
-                let credentials=plan.config.password_file.as_ref().is_some_and(|p|p.is_file());
+                let credentials=plan.config.password_file.as_ref().is_some_and(|p|p.is_file()) || self.credentials.remembered(&plan.config.repository);
                 ui.add_enabled(credentials || plan.enabled,egui::Checkbox::new(&mut plan.enabled,"Enable scheduled backups"));
-                if !credentials{ui.small("A password file is required for unattended backups. You can still pause an enabled plan.");}
+                if !credentials{ui.small("Remember a validated password in the desktop keyring, or configure a private password file, before enabling unattended backups.");}
                 ui.horizontal(|ui|{ui.label("Every");ui.add(egui::DragValue::new(&mut plan.interval_hours).range(1..=8760).suffix(" hours"));});
                 ui.label("Retention policy — preview and review are required before deleting snapshots");
                 ui.horizontal_wrapped(|ui|{for (label,value) in [("Latest",&mut plan.retention.last),("Daily",&mut plan.retention.daily),("Weekly",&mut plan.retention.weekly),("Monthly",&mut plan.retention.monthly)]{ui.label(label);ui.add(egui::DragValue::new(value).range(0..=10000));}});
@@ -1953,6 +2150,11 @@ impl Workbench {
                         if let Some(old)=next.items.iter_mut().find(|p|p.id==plan.id){
                             if plan.interval_hours!=old.interval_hours || (plan.enabled && !old.enabled){plan.advance(history::now());}
                             *old=plan.clone();if self.commit_plans(next,"Update backup plan",&plan){keep=false;}
+                        }else if self.plan_new {
+                            if plan.folders.iter().all(|path| path.is_dir()) {
+                                plan.advance(history::now()); next.items.push(plan.clone());
+                                if self.commit_plans(next,"Create backup plan",&plan){keep=false;self.plan_new=false;}
+                            } else {self.error=Some("Some snapshot source folders do not exist on this computer. Review the paths before saving this plan.".into());}
                         }else{self.error=Some("Plan no longer exists".into());}
                     }}
                 }
@@ -2105,6 +2307,10 @@ if ui.button("Cancel").clicked(){keep=false;}});
             if cancel {
                 self.cancel_job(&id);
             } else if submit {
+                self.credential_retention = self.password_prompt.retention;
+                if let Some(job) = self.journal.jobs.iter().find(|j| j.id == id) {
+                    self.credentials.allow_unlock(&job.config.repository);
+                }
                 self.password_job = None;
                 let password = std::mem::take(&mut self.password);
                 if let Some(i) = self.journal.jobs.iter().position(|j| j.id == id) {
@@ -2271,6 +2477,91 @@ fn analysis_results<'a>(ui: &mut egui::Ui, mut jobs: impl Iterator<Item = &'a cr
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[ignore = "requires installed restic; isolated local repository"]
+    fn cli_snapshot_browsing_reuses_validated_session_without_mounting() {
+        use std::{
+            process::Command,
+            time::{Duration, Instant},
+        };
+        let d = tempfile::tempdir().unwrap();
+        let repo = d.path().join("repository");
+        let source = d.path().join("source");
+        std::fs::create_dir(&source).unwrap();
+        std::fs::write(source.join("sample.txt"), "fixture data").unwrap();
+        for args in [
+            vec!["init".to_owned()],
+            vec!["backup".to_owned(), source.to_string_lossy().into_owned()],
+        ] {
+            let output = Command::new("restic")
+                .arg("-r")
+                .arg(&repo)
+                .args(args)
+                .env_remove("RESTIC_PASSWORD_FILE")
+                .env_remove("RESTIC_PASSWORD_COMMAND")
+                .env("RESTIC_PASSWORD", "fixture-password")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "local restic fixture failed");
+        }
+        let mut config = vaultbox::Config::defaults(d.path());
+        config.repository = repo.to_string_lossy().into_owned();
+        config.password_file = None;
+        let p = Profile {
+            id: "fixture".into(),
+            config,
+        };
+        let path = d.path().join("jobs.json");
+        let mut w = Workbench::new(path.clone());
+        let ctx = egui::Context::default();
+        w.provider(&p);
+        let wait = |w: &mut Workbench| {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while w.running.is_some() {
+                w.tick(&ctx, true);
+                assert!(Instant::now() < deadline);
+                thread::sleep(Duration::from_millis(10));
+            }
+        };
+        w.enqueue(&p, Task::Snapshots);
+        w.launch(0, "incorrect-fixture".into(), &ctx);
+        wait(&mut w);
+        assert_eq!(w.journal.jobs[0].state, State::Failed);
+        assert!(!w.credentials.available(&p.config.repository));
+        w.enqueue(&p, Task::Snapshots);
+        w.launch(1, "fixture-password".into(), &ctx);
+        wait(&mut w);
+        assert_eq!(w.journal.jobs[1].state, State::Succeeded);
+        assert!(w.credentials.available(&p.config.repository));
+        assert_eq!(w.browser.snapshots.len(), 1);
+        let snapshot = w.browser.snapshots[0].id.clone();
+        w.browser.snapshot = snapshot.clone();
+        w.enqueue(
+            &p,
+            Task::SnapshotFiles {
+                snapshot,
+                directory: source.to_string_lossy().into_owned(),
+            },
+        );
+        w.tick(&ctx, false);
+        assert!(
+            w.password_job.is_none(),
+            "Browsing must reuse the validated session"
+        );
+        wait(&mut w);
+        assert_eq!(w.journal.jobs[2].state, State::Succeeded);
+        assert_eq!(w.browser.snapshot_items.len(), 1);
+        assert!(!p.config.backup_mount.exists());
+        let journal = std::fs::read_to_string(path).unwrap();
+        assert!(!journal.contains("fixture-password"));
+        w.credentials.lock(&p.config.repository);
+        w.enqueue(&p, Task::Snapshots);
+        w.tick(&ctx, false);
+        assert!(
+            w.password_job.is_some(),
+            "Explicit lock must require unlock"
+        );
+    }
     #[test]
     fn quitting_cancels_password_wait_without_starting_job() {
         let dir = tempfile::tempdir().unwrap();

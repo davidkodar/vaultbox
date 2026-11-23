@@ -201,11 +201,17 @@ impl Runtime<'_> {
         c
     }
     fn restic(&self) -> Command {
-        let mut c = self.config.restic();
+        let mut config = self.config.clone();
+        if !self.password.is_empty() {
+            config.password_file = None;
+        }
+        let mut c = config.restic();
         #[cfg(test)]
         c.arg("--no-cache");
         if !self.password.is_empty() {
-            c.env("RESTIC_PASSWORD", self.password);
+            c.env_remove("RESTIC_PASSWORD_FILE")
+                .env_remove("RESTIC_PASSWORD_COMMAND")
+                .env("RESTIC_PASSWORD", self.password);
         }
         c
     }

@@ -97,3 +97,9 @@ Remove the three installed application files listed above.
 
 Configuration, password files, history, plans, caches, user mount units and remote
 data remain. Keep recovery secrets and verify backups before removing any of those.
+
+
+Optional desktop-keyring integration requires `secret-tool` (the libsecret tools
+package on your distribution) and an active Secret Service provider, such as
+GNOME Keyring or KDE Wallet with Secret Service enabled. Without it, temporary
+session unlock and private password files remain available.
