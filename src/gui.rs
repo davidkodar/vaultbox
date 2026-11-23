@@ -1697,33 +1697,38 @@ impl Gui {
         }
     }
     fn entry(&self, ui: &mut egui::Ui, e: &Entry) {
-        Self::card(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.strong(&e.action);
-                ui.label(&e.outcome);
-                ui.label(format!("{:.1}s", e.seconds));
-            });
-            ui.label(
-                RichText::new(format!(
-                    "{} · {} · {}",
-                    e.provider_name,
-                    e.source,
-                    history::timestamp(e.time)
-                ))
-                .small()
-                .color(ui.visuals().weak_text_color()),
-            );
-            if !e.detail.is_empty() {
-                ui.collapsing("Error details", |ui| {
-                    ui.label(&e.detail);
+        crate::activity_ui::row(
+            ui,
+            ui.make_persistent_id(("action-entry", &e.provider_id, e.time, &e.action, &e.detail)),
+            crate::activity_ui::Row {
+                operation: &e.action,
+                provider: &e.provider_name,
+                status: &e.outcome,
+                source: &e.source,
+                time: e.time,
+                seconds: Some(e.seconds),
+            },
+            |_, _| {},
+            |ui| {
+                if e.detail.is_empty() {
+                    ui.label("No additional details were recorded for this action.");
+                } else {
+                    ui.add(egui::Label::new(&e.detail).wrap());
                     if ui.button("Copy details").clicked() {
                         ui.output_mut(|o| o.copied_text = e.detail.clone());
                     }
-                });
-            }
-        });
+                }
+            },
+        );
     }
     fn activity_hub(&mut self, ui: &mut egui::Ui) {
+        if self.activity_section < 3 {
+            self.activity_section = match self.workbench.job_state_filter() {
+                1 => 1,
+                2 => 2,
+                _ => 0,
+            };
+        }
         Self::heading(
             ui,
             "Activity",
@@ -1804,8 +1809,9 @@ impl Gui {
         if rows.is_empty() {
             ui.label("No actions match these filters.");
         }
-        for e in rows {
-            self.entry(ui, &e);
+        crate::activity_ui::table_header(ui);
+        for (index, e) in rows.into_iter().enumerate() {
+            ui.push_id(index, |ui| self.entry(ui, &e));
         }
     }
     fn security(&mut self, ui: &mut egui::Ui) {

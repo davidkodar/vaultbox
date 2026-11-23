@@ -1,4 +1,5 @@
 mod account;
+mod activity_ui;
 mod background;
 mod credentials;
 mod design;

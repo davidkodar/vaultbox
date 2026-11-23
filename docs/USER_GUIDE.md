@@ -38,7 +38,13 @@ loading indicator and Cancel loading while connecting; navigation and appearance
 controls remain available. Saving configuration waits for storage jobs to finish.
 
 Activity combines retained jobs (including Running and Needs attention filters)
-with the Action history timeline. The compact status strip shows current work;
+with the Action history timeline. Both use aligned rows showing operation,
+storage, status, manual/automatic source, local time and duration. Expand an
+operation using its name or disclosure arrow to inspect full results, copy
+diagnostics, or access available recovery actions. Backup totals and live
+progress remain visible in the list. Failed jobs use red, interrupted jobs
+amber, running jobs blue and completed jobs green; queued/cancelled jobs remain
+neutral. Status labels remain visible alongside color. The compact status strip shows current work;
 **Details** expands diagnostic output when needed.
 
 Settings groups preferences into General, Appearance, Background and

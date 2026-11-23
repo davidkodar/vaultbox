@@ -243,7 +243,7 @@ fn contrast_ratio(a: Color32, b: Color32) -> f64 {
 }
 /// Adjust status text only as far as needed to remain readable on the actual
 /// panel/window backgrounds, including a live desktop palette.
-fn readable_status(color: Color32, backgrounds: &[Color32]) -> Color32 {
+pub(crate) fn readable_status(color: Color32, backgrounds: &[Color32]) -> Color32 {
     let score = |candidate| {
         backgrounds
             .iter()

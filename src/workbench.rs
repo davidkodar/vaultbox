@@ -2202,11 +2202,13 @@ impl Workbench {
         }
         ui.small("Restores preserve snapshot paths inside a new folder and verify restored data. Existing destinations are rejected. Failed or cancelled restores retain partial data for inspection.");
     }
+    pub fn job_state_filter(&self) -> u8 {
+        self.job_filter.state
+    }
     pub fn filter_jobs(&mut self, state: u8) {
         self.job_filter.state = state;
     }
     pub fn jobs(&mut self, ui: &mut egui::Ui, p: &Profile) {
-        ui.weak("Live progress and retained jobs. Filter by storage, source or result.");
         ui.horizontal_wrapped(|ui| {
             egui::ComboBox::from_id_salt("jobs-provider-filter")
                 .selected_text(if self.job_filter.selected_provider {
@@ -2282,6 +2284,7 @@ impl Workbench {
                 "No jobs match these filters. Clear filters to see the full retained history."
             });
         }
+        crate::activity_ui::table_header(ui);
         let mut retry = None;
         let mut undo = None;
         let mut cancel = None;
@@ -2292,80 +2295,139 @@ impl Workbench {
             .rev()
             .filter(|job| self.job_filter.matches(job, &p.id))
         {
-            egui::Frame::group(ui.style()).show(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.strong(job.task.label());
-                    ui.label(&job.provider_name);
-                    ui.label(job.state.label());
-                    ui.small(if job.automatic { "Automatic" } else { "Manual" });
-                    ui.small(history::timestamp(job.created));
-                });
-                if job.state == State::Running && let Some(progress) = &job.progress {
-                    progress_ui(ui, progress, self.binary_units, matches!(job.task, Task::Backup {..}));
-                }
-                if !job.detail.is_empty() {
-                    ui.label(&job.detail);
-                }
-                ui.collapsing("Operation details", |ui| {
-                    task_summary(ui, &job.task);
-                });
-                if job.state.unfinished() && ui.button("Cancel job").clicked() {
-                    cancel = Some(job.id.clone());
-                }
-                let same = job.provider_id == p.id
-                    && serde_json::to_value(&job.config).ok()
-                        == serde_json::to_value(&p.config).ok();
-                if matches!(job.state, State::Failed | State::Cancelled | State::Interrupted) {
-                    ui.label(job.task.recovery_guidance());
-                    if same {
-                        if let Some(inspection) = job.task.recovery_inspection()
-                            && ui.button("Review result inspection…").clicked()
-                        {
-                            retry = Some(inspection);
+            let time = job.started.unwrap_or(job.created);
+            let seconds = job.started.map(|start| {
+                job.finished
+                    .unwrap_or_else(history::now)
+                    .saturating_sub(start) as f64
+            });
+            crate::activity_ui::row(
+                ui,
+                ui.make_persistent_id(("activity-job", &job.id)),
+                crate::activity_ui::Row {
+                    operation: job.task.label(),
+                    provider: &job.provider_name,
+                    status: job.state.label(),
+                    source: if job.automatic { "Automatic" } else { "Manual" },
+                    time,
+                    seconds,
+                },
+                |ui, expanded| {
+                    if job.state == State::Running {
+                        if let Some(progress) = &job.progress {
+                            progress_ui(
+                                ui,
+                                progress,
+                                self.binary_units,
+                                matches!(job.task, Task::Backup { .. }),
+                            );
+                        } else {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label("Preparing operation…");
+                            });
                         }
-                    } else {
-                        ui.small("Select the original provider with matching settings to inspect or retry this job.");
                     }
-                }
-                if same
-                    && matches!(
+                    if !expanded && matches!(job.state, State::Failed | State::Interrupted) {
+                        if let Some(line) = job.detail.lines().find(|line| !line.trim().is_empty())
+                        {
+                            ui.add(egui::Label::new(line).truncate()).on_hover_text(
+                                "Expand this row for full diagnostics and recovery actions",
+                            );
+                        }
+                    } else if !expanded
+                        && job.state == State::Succeeded
+                        && matches!(job.task, Task::Backup { .. })
+                    {
+                        for line in job
+                            .detail
+                            .lines()
+                            .filter(|line| {
+                                line.starts_with("Files:") || line.starts_with("Data processed:")
+                            })
+                            .take(2)
+                        {
+                            ui.add(egui::Label::new(egui::RichText::new(line).small()).truncate())
+                                .on_hover_text(line);
+                        }
+                    }
+                    if job.state.unfinished() && ui.button("Cancel job").clicked() {
+                        cancel = Some(job.id.clone());
+                    }
+                },
+                |ui| {
+                    if !job.detail.is_empty() {
+                        ui.strong("Result details");
+                        ui.add(egui::Label::new(&job.detail).wrap());
+                        if ui.small_button("Copy result details").clicked() {
+                            ui.output_mut(|o| o.copied_text = job.detail.clone());
+                        }
+                        ui.separator();
+                    }
+                    ui.strong("Operation details");
+                    task_summary(ui, &job.task);
+                    ui.small(format!("Queued: {}", history::local_timestamp(job.created)));
+                    if let Some(time) = job.finished {
+                        ui.small(format!("Finished: {}", history::local_timestamp(time)));
+                    }
+                    let same = job.provider_id == p.id
+                        && serde_json::to_value(&job.config).ok()
+                            == serde_json::to_value(&p.config).ok();
+                    if matches!(
                         job.state,
                         State::Failed | State::Cancelled | State::Interrupted
-                    )
-                    && job.task.retryable()
-                    && ui.button("Review retry…").clicked()
-                {
-                    retry = Some(job.task.clone());
-                }
-                if same
-                    && job.state == State::Succeeded
-                    && let (Task::RetentionPreview { tag, policy }, Some(preview)) =
-                        (&job.task, &job.retention)
-                    && !preview.remove.is_empty()
-                    && ui.button("Review snapshot deletion…").clicked()
-                {
-                    undo = Some(Task::RetentionApply {
-                        tag: tag.clone(),
-                        policy: policy.clone(),
-                        preview: preview.clone(),
-                    });
-                }
-                if same
-                    && job.state == State::Succeeded
-                    && let Task::Trash {
-                        source,
-                        destination,
-                        is_dir,
-                    } = &job.task
-                    && ui.button("Review undo trash…").clicked()
-                {
-                    undo = Some(Task::Rename {
-                        source: destination.clone(),
-                        destination: source.clone(),
-                        is_dir: *is_dir,
-                    });
-                }
-            });
+                    ) {
+                        ui.label(job.task.recovery_guidance());
+                        if same {
+                            if let Some(inspection) = job.task.recovery_inspection()
+                                && ui.button("Review result inspection…").clicked()
+                            {
+                                retry = Some(inspection);
+                            }
+                        } else {
+                            ui.small("Select the original provider with matching settings to inspect or retry this job.");
+                        }
+                    }
+                    if same
+                        && matches!(
+                            job.state,
+                            State::Failed | State::Cancelled | State::Interrupted
+                        )
+                        && job.task.retryable()
+                        && ui.button("Review retry…").clicked()
+                    {
+                        retry = Some(job.task.clone());
+                    }
+                    if same
+                        && job.state == State::Succeeded
+                        && let (Task::RetentionPreview { tag, policy }, Some(preview)) =
+                            (&job.task, &job.retention)
+                        && !preview.remove.is_empty()
+                        && ui.button("Review snapshot deletion…").clicked()
+                    {
+                        undo = Some(Task::RetentionApply {
+                            tag: tag.clone(),
+                            policy: policy.clone(),
+                            preview: preview.clone(),
+                        });
+                    }
+                    if same
+                        && job.state == State::Succeeded
+                        && let Task::Trash {
+                            source,
+                            destination,
+                            is_dir,
+                        } = &job.task
+                        && ui.button("Review undo trash…").clicked()
+                    {
+                        undo = Some(Task::Rename {
+                            source: destination.clone(),
+                            destination: source.clone(),
+                            is_dir: *is_dir,
+                        });
+                    }
+                },
+            );
         }
         if let Some(id) = cancel {
             self.cancel_job(&id);
@@ -3198,7 +3260,7 @@ mod tests {
         };
         w.enqueue(&p, Task::Snapshots);
         w.journal.jobs[0].state = State::Failed;
-        fn labels(w: &mut Workbench, p: &Profile) -> Vec<String> {
+        fn labels(w: &mut Workbench, p: &Profile, expanded: bool) -> Vec<String> {
             let ctx = egui::Context::default();
             ctx.run(
                 egui::RawInput {
@@ -3209,7 +3271,16 @@ mod tests {
                     ..Default::default()
                 },
                 |ctx| {
-                    egui::CentralPanel::default().show(ctx, |ui| w.jobs(ui, p));
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let id = ui.make_persistent_id(("activity-job", &w.journal.jobs[0].id));
+                        let mut state =
+                            egui::collapsing_header::CollapsingState::load_with_default_open(
+                                ctx, id, expanded,
+                            );
+                        state.set_open(expanded);
+                        state.store(ctx);
+                        w.jobs(ui, p);
+                    });
                 },
             )
             .shapes
@@ -3220,9 +3291,18 @@ mod tests {
             })
             .collect()
         }
-        assert!(labels(&mut w, &p).iter().any(|s| s == "Review retry…"));
+        assert!(
+            !labels(&mut w, &p, false)
+                .iter()
+                .any(|s| s == "Review retry…")
+        );
+        assert!(
+            labels(&mut w, &p, true)
+                .iter()
+                .any(|s| s == "Review retry…")
+        );
         p.config.repository = "rclone:different:repo".into();
-        let text = labels(&mut w, &p);
+        let text = labels(&mut w, &p, true);
         assert!(!text.iter().any(|s| s == "Review retry…"));
         assert!(
             text.iter()
@@ -3230,7 +3310,7 @@ mod tests {
         );
         w.job_filter.selected_provider = true;
         p.id = "other".into();
-        let text = labels(&mut w, &p);
+        let text = labels(&mut w, &p, true);
         assert!(
             text.iter()
                 .any(|s| s.contains("No jobs match these filters"))
