@@ -1,0 +1,231 @@
+//! Consistent, contextual entry for a restic repository password.
+use eframe::egui;
+use zeroize::Zeroize;
+
+#[derive(Default)]
+pub struct Prompt {
+    request: Option<String>,
+    reveal: bool,
+    focused: bool,
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Decision {
+    Pending,
+    Submit,
+    Cancel,
+}
+impl Prompt {
+    pub fn show(
+        &mut self,
+        ctx: &egui::Context,
+        request: &str,
+        provider: &str,
+        repository: &str,
+        operation: &str,
+        password: &mut String,
+    ) -> Decision {
+        if self.request.as_deref() != Some(request) {
+            self.request = Some(request.into());
+            self.reveal = false;
+            self.focused = false;
+        }
+        let mut decision = Decision::Pending;
+        egui::Window::new("Backup password required")
+            .id(egui::Id::new(("repository-password", request)))
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.set_width(500.0_f32.min((ctx.screen_rect().width() - 64.).max(240.)));
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+                ui.heading("Enter your backup password");
+                ui.label("Vaultbox needs this password to run restic for the operation below.");
+                ui.add_space(10.);
+                egui::Frame::group(ui.style())
+                    .inner_margin(12.)
+                    .show(ui, |ui| {
+                        ui.strong(provider);
+                        ui.label(format!("Requested operation: {operation}"));
+                        ui.small("Backup repository");
+                        egui::ScrollArea::vertical()
+                            .id_salt("password-repository")
+                            .max_height(64.)
+                            .show(ui, |ui| {
+                                ui.add(egui::Label::new(repository).wrap());
+                            });
+                    });
+                ui.add_space(12.);
+                ui.strong("Backup repository password");
+                ui.label("Use the password chosen when this backup repository was created.");
+                let outline = if self.focused {
+                    ui.visuals().selection.stroke.color
+                } else {
+                    ui.visuals().text_color()
+                };
+                let field = egui::Frame::none()
+                    .fill(ui.visuals().extreme_bg_color)
+                    .stroke(egui::Stroke::new(1.5_f32, outline))
+                    .rounding(4.)
+                    .inner_margin(12.)
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(password)
+                                .id_source(("backup-password-field", request))
+                                .password(!self.reveal)
+                                .hint_text("Enter backup password here")
+                                .desired_width(f32::INFINITY)
+                                .frame(false),
+                        )
+                    })
+                    .inner;
+                if !self.focused {
+                    field.request_focus();
+                    self.focused = true;
+                }
+                ui.checkbox(&mut self.reveal, "Show password");
+                ui.add_space(8.);
+                ui.small("Used only for this operation. Vaultbox will not save this password.");
+                ui.separator();
+                let enter = (field.has_focus() || field.lost_focus())
+                    && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if enter && password.is_empty() {
+                    field.request_focus();
+                }
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(
+                            !password.is_empty(),
+                            egui::Button::new("Unlock and continue")
+                                .min_size(egui::vec2(180., 36.)),
+                        )
+                        .clicked()
+                        || (enter && !password.is_empty())
+                    {
+                        decision = Decision::Submit;
+                    }
+                    if ui
+                        .add_sized([140., 36.], egui::Button::new("Cancel operation"))
+                        .clicked()
+                    {
+                        decision = Decision::Cancel;
+                    }
+                });
+                if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    decision = Decision::Cancel;
+                }
+            });
+        if decision != Decision::Pending {
+            *self = Self::default();
+            if decision == Decision::Cancel {
+                password.zeroize();
+            }
+        }
+        decision
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn frame(
+        prompt: &mut Prompt,
+        ctx: &egui::Context,
+        password: &mut String,
+        events: Vec<egui::Event>,
+    ) -> (Decision, egui::FullOutput) {
+        let mut result = Decision::Pending;
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800., 700.),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                result = prompt.show(
+                    ctx,
+                    "fixture",
+                    "Test provider",
+                    "sftp:example:backups/repo",
+                    "Load snapshots",
+                    password,
+                )
+            },
+        );
+        (result, output)
+    }
+    fn key(key: egui::Key) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+    #[test]
+    fn focused_password_is_masked_and_enter_preserves_exact_value() {
+        let ctx = egui::Context::default();
+        let mut prompt = Prompt::default();
+        let mut password = String::new();
+        frame(&mut prompt, &ctx, &mut password, vec![]);
+        frame(
+            &mut prompt,
+            &ctx,
+            &mut password,
+            vec![key(egui::Key::Enter)],
+        );
+        assert!(prompt.request.is_some(), "Empty passwords cannot submit");
+        let secret = "fixture secret with spaces å";
+        let (_, output) = frame(
+            &mut prompt,
+            &ctx,
+            &mut password,
+            vec![egui::Event::Text(secret.into())],
+        );
+        assert_eq!(
+            password, secret,
+            "Typing works without first clicking the field"
+        );
+        for shape in output.shapes {
+            if let egui::epaint::Shape::Text(text) = shape.shape {
+                assert!(!text.galley.text().contains(secret));
+            }
+        }
+        assert_eq!(
+            frame(
+                &mut prompt,
+                &ctx,
+                &mut password,
+                vec![key(egui::Key::Enter)]
+            )
+            .0,
+            Decision::Submit
+        );
+        assert_eq!(password, secret);
+        assert!(prompt.request.is_none());
+    }
+    #[test]
+    fn escape_clears_password_and_resets_visibility() {
+        let ctx = egui::Context::default();
+        let mut prompt = Prompt::default();
+        let mut password = "fixture-only".into();
+        frame(&mut prompt, &ctx, &mut password, vec![]);
+        prompt.reveal = true;
+        assert_eq!(
+            frame(
+                &mut prompt,
+                &ctx,
+                &mut password,
+                vec![key(egui::Key::Escape)]
+            )
+            .0,
+            Decision::Cancel
+        );
+        assert!(password.is_empty());
+        assert!(!prompt.reveal);
+        assert!(prompt.request.is_none());
+    }
+}

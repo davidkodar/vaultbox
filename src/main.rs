@@ -9,6 +9,7 @@ mod mount_setup;
 mod native;
 mod onboarding;
 mod operations;
+mod password_prompt;
 mod plans;
 mod process;
 mod provision;

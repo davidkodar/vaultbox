@@ -676,6 +676,7 @@ pub(crate) struct Gui {
     save_pending: Option<String>,
     pending: Option<Action>,
     password: String,
+    password_prompt: crate::password_prompt::Prompt,
     cleanup: bool,
     confirmation: String,
     pub(crate) quit: bool,
@@ -963,6 +964,7 @@ impl Gui {
             save_pending: None,
             pending: None,
             password: String::new(),
+            password_prompt: Default::default(),
             cleanup: false,
             confirmation: String::new(),
             quit: false,
@@ -1333,7 +1335,7 @@ impl Gui {
             "Select folders to protect, inspect snapshots, and recover files.",
         );
         ui.horizontal_wrapped(|ui| {
-            for (index, label) in ["Back up", "Plans", "Restore", "Maintenance"]
+            for (index, label) in ["Back up", "Plans", "Saved backups", "Maintenance"]
                 .iter()
                 .enumerate()
             {
@@ -1431,6 +1433,9 @@ impl Gui {
                 if ui.button("Create or manage backup plans").clicked() {
                     self.backup_section = 1;
                 }
+                if ui.button("Browse saved backups").clicked() {
+                    self.backup_section = 2;
+                }
                 if ui.button("View backup jobs").clicked() {
                     self.page = 8;
                 }
@@ -1438,8 +1443,9 @@ impl Gui {
             return;
         }
         Self::card(ui, |ui| {
-            ui.heading("Snapshot browser");
-            ui.label("Mount read-only snapshots, then copy files out to restore them.");
+            ui.heading("Browse in your file manager");
+            ui.label("For browsing inside Vaultbox, use Saved backups. No mount is needed.");
+            ui.label("An optional read-only mount lets your file manager browse backups. It allows new backups, but must be unmounted before exclusive maintenance such as pruning.");
             ui.horizontal_wrapped(|ui| {
                 if ui.button("List snapshots").clicked() {
                     self.start(Action::Snapshots);
@@ -2315,29 +2321,26 @@ impl Gui {
                     });
                 });
         }
-        if self.pending.is_some() {
-            egui::Window::new("Unlock backup repository")
-                .collapsible(false)
-                .anchor(egui::Align2::CENTER_CENTER, [0., 0.])
-                .show(ctx, |ui| {
-                    ui.strong(&self.c.name);
-                    ui.label("Enter the restic password for this operation. It is not saved.");
-                    ui.add(egui::TextEdit::singleline(&mut self.password).password(true));
-                    ui.horizontal(|ui| {
-                        if ui
-                            .add_enabled(!self.password.is_empty(), egui::Button::new("Continue"))
-                            .clicked()
-                        {
-                            let a = self.pending.take().unwrap();
-                            let p = std::mem::take(&mut self.password);
-                            self.send(a, p, false);
-                        }
-                        if ui.button("Cancel").clicked() {
-                            self.pending = None;
-                            self.password.zeroize();
-                        }
-                    });
-                });
+        if let Some(action) = self.pending.as_ref() {
+            let request = format!("{}:{}", self.c.repository, action.label());
+            match self.password_prompt.show(
+                ctx,
+                &request,
+                &self.c.name,
+                &self.c.repository,
+                action.label(),
+                &mut self.password,
+            ) {
+                crate::password_prompt::Decision::Submit => {
+                    let action = self.pending.take().unwrap();
+                    let password = std::mem::take(&mut self.password);
+                    self.send(action, password, false);
+                }
+                crate::password_prompt::Decision::Cancel => {
+                    self.pending = None;
+                }
+                crate::password_prompt::Decision::Pending => {}
+            }
         }
         if self.cleanup {
             egui::Window::new("Permanently change backup history").collapsible(false).anchor(egui::Align2::CENTER_CENTER,[0.,0.]).show(ctx,|ui|{ui.strong(&self.c.name);ui.label(&self.c.repository);ui.label("These saved patterns will be removed from existing snapshots. Originals are forgotten; unreferenced data is pruned.");egui::ScrollArea::vertical().max_height(140.).show(ui,|ui|{ui.monospace(&self.original);});ui.label("Type REWRITE AND PRUNE to confirm");ui.text_edit_singleline(&mut self.confirmation);ui.horizontal(|ui|{if ui.add_enabled(self.confirmation=="REWRITE AND PRUNE",egui::Button::new("Rewrite and prune")).clicked(){self.cleanup=false;self.start(Action::Cleanup);}

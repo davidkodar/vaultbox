@@ -468,3 +468,26 @@ The resulting full path remains editable and must pass the existing no-overwrite
 checks. Picking never creates files or starts a transfer. Existing targets,
 including dangling symlinks, are rejected; stale snapshot/form results are
 rejected too. Native chooser parenting and cross-desktop testing remain pending.
+
+
+### Browse existing backups
+
+Select your provider, then **Backups → Saved backups → Load saved backups**.
+This lists all snapshots in the configured restic repository, including backups
+created manually from the CLI. Select a dated backup to browse its folders and
+choose files to restore. The **Jobs** history only records operations run by
+Vaultbox; it cannot reconstruct earlier CLI job logs.
+
+The built-in browser uses short-lived restic commands, not a persistent mount.
+Remote repository data stays encrypted; restoring writes decrypted files to the
+local destination you review. The optional file-manager mount in **Maintenance**
+holds a shared repository lock: new backups can still run, but exclusive
+maintenance such as pruning requires unmounting first. Never remove a live lock
+to force maintenance to proceed.
+
+When a repository needs a password, the dialog names Vaultbox as the requester,
+shows the provider, repository and requested operation, and asks specifically for
+the backup repository password. The outlined field receives keyboard focus
+automatically, masks input by default, and offers an explicit reveal checkbox.
+**Unlock and continue** uses the password for that operation without saving it;
+**Cancel operation** clears the entered password and cancels the request.

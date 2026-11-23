@@ -197,6 +197,7 @@ pub struct Workbench {
     compose: Option<(Profile, Task)>,
     binary_units: bool,
     password: String,
+    password_prompt: crate::password_prompt::Prompt,
     password_job: Option<String>,
     logs: std::collections::VecDeque<String>,
     lock: Option<std::fs::File>,
@@ -288,6 +289,7 @@ impl Workbench {
             compose: None,
             binary_units: false,
             password: String::new(),
+            password_prompt: Default::default(),
             password_job: None,
             logs: Default::default(),
             lock,
@@ -1086,7 +1088,8 @@ impl Workbench {
     }
 
     pub fn has_drafts(&self) -> bool {
-        self.plan_edit.is_some()
+        self.password_job.is_some()
+            || self.plan_edit.is_some()
             || self.plan_remove.is_some()
             || self.review.is_some()
             || self.compose.is_some()
@@ -1427,8 +1430,10 @@ impl Workbench {
 
     pub fn restores(&mut self, ui: &mut egui::Ui, p: &Profile) {
         self.provider(p);
-        ui.heading("Restore from a snapshot");
-        ui.label("1. Select a snapshot   ·   2. Choose files   ·   3. Review a new destination");
+        ui.heading("Saved backups");
+        ui.label("Browse backups from this repository, including those created from the command line or another backup tool using restic.");
+        ui.label("Browsing here needs no mount. Files are decrypted locally when restored to a destination you choose.");
+        ui.small("Jobs shows operations run by Vaultbox; this list shows the backups actually stored in the repository.");
         let pending = self
             .journal
             .jobs
@@ -1445,7 +1450,14 @@ impl Workbench {
             ui.label(status);
         }
         if ui
-            .add_enabled(pending.is_none(), egui::Button::new("Load snapshots"))
+            .add_enabled(
+                pending.is_none(),
+                egui::Button::new(if self.browser.snapshots_loaded {
+                    "Refresh saved backups"
+                } else {
+                    "Load saved backups"
+                }),
+            )
             .clicked()
         {
             self.enqueue(p, Task::Snapshots);
@@ -1454,7 +1466,7 @@ impl Workbench {
             ui.label(if self.browser.snapshots_loaded {
                 "This repository has no snapshots."
             } else {
-                "Load snapshots to choose a backup to restore."
+                "Load saved backups to see dates, source computers and folders, then select a backup to browse."
             });
         }
         if pending.is_none()
@@ -1472,6 +1484,9 @@ impl Workbench {
                 ui.visuals().warn_fg_color,
                 format!("{}: {}", job.state.label(), job.detail),
             );
+        }
+        if self.browser.snapshots_loaded {
+            ui.label(format!("{} saved backups", self.browser.snapshots.len()));
         }
         let mut browse = None;
         egui::ScrollArea::vertical()
@@ -1492,6 +1507,7 @@ impl Workbench {
                     {
                         browse = Some(s.id.clone());
                     }
+                    ui.small(format!("Source folders: {}", s.paths.join(", ")));
                 }
             });
         if let Some(snapshot) = browse {
@@ -2021,21 +2037,20 @@ if ui.button("Cancel").clicked(){keep=false;}});
             }
         }
         if let Some(id) = self.password_job.clone() {
-            let mut submit = false;
-            let mut cancel = false;
-            egui::Window::new("Unlock backup job")
-                .collapsible(false)
-                .show(ctx, |ui| {
-                    if let Some(j) = self.journal.jobs.iter().find(|j| j.id == id) {
-                        ui.strong(format!("{} · {}", j.provider_name, j.task.label()));
-                    }
-                    ui.label("Password is used only for this job and is not saved.");
-                    ui.add(egui::TextEdit::singleline(&mut self.password).password(true));
-                    submit = ui
-                        .add_enabled(!self.password.is_empty(), egui::Button::new("Run job"))
-                        .clicked();
-                    cancel = ui.button("Cancel job").clicked();
-                });
+            let decision = if let Some(job) = self.journal.jobs.iter().find(|j| j.id == id) {
+                self.password_prompt.show(
+                    ctx,
+                    &id,
+                    &job.provider_name,
+                    &job.config.repository,
+                    job.task.label(),
+                    &mut self.password,
+                )
+            } else {
+                crate::password_prompt::Decision::Cancel
+            };
+            let cancel = decision == crate::password_prompt::Decision::Cancel;
+            let submit = decision == crate::password_prompt::Decision::Submit;
             if cancel {
                 self.cancel_job(&id);
             } else if submit {
