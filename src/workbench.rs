@@ -801,7 +801,6 @@ impl Workbench {
                 );
             }
         }
-        ui.label(egui::RichText::new("Files").size(28.).strong());
         if self.blocked {
             ui.colored_label(
                 ui.visuals().error_fg_color,
@@ -809,11 +808,10 @@ impl Workbench {
             );
         }
         ui.label(if p.config.vault_enabled {
-            "Browsing the configured live-drive remote. Review its encryption checks in Connection & security."
+            "Live drive · Your everyday files. Saved backups are browsed separately."
         } else {
-            "Browsing this provider directly. These files are not encrypted by Vaultbox."
+            "Provider files · Vaultbox encryption is not enabled for this location."
         });
-        ui.collapsing("Storage analysis", |ui| self.storage_analysis(ui, p));
         let pending = self
             .journal
             .jobs
@@ -857,6 +855,33 @@ impl Workbench {
                 ),
             );
         }
+        ui.add_space(8.);
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(pending.is_none(), egui::Button::new("New folder…"))
+                .clicked()
+            {
+                self.compose(
+                    p,
+                    Task::Mkdir {
+                        path: self.browser.directory.clone(),
+                    },
+                );
+            }
+            if ui
+                .add_enabled(pending.is_none(), egui::Button::new("Upload file…"))
+                .clicked()
+            {
+                self.compose(
+                    p,
+                    Task::Upload {
+                        source: PathBuf::new(),
+                        directory: self.browser.directory.clone(),
+                    },
+                );
+            }
+        });
+        ui.separator();
         ui.horizontal_wrapped(|ui| {
             if ui
                 .add_enabled(pending.is_none(), egui::Button::new("Refresh folder"))
@@ -894,13 +919,24 @@ impl Workbench {
                     },
                 );
             }
-            ui.label(format!("/{}", self.browser.directory));
+            ui.strong(if self.browser.directory.is_empty() {
+                "All files".to_owned()
+            } else {
+                format!("All files / {}", self.browser.directory)
+            });
         });
         ui.horizontal_wrapped(|ui| {
-            ui.add(
-                egui::TextEdit::singleline(&mut self.browser.filter)
-                    .hint_text("Filter this folder"),
-            );
+            egui::Frame::group(ui.style())
+                .fill(ui.visuals().extreme_bg_color)
+                .inner_margin(8.)
+                .show(ui, |ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.browser.filter)
+                            .hint_text("Search in this folder")
+                            .desired_width(260.)
+                            .frame(false),
+                    );
+                });
             egui::ComboBox::from_id_salt("file-order")
                 .selected_text(self.browser.order.label())
                 .show_ui(ui, |ui| {
@@ -939,121 +975,113 @@ impl Workbench {
         let width = (ui.available_width() - ui.spacing().item_spacing.x * 3.).max(1.);
         let widths = [width * 0.46, width * 0.1, width * 0.16, width * 0.28];
         let height = ui.spacing().interact_size.y;
-        ui.horizontal(|ui| {
-            for (label, width) in ["Name", "Kind", "Size", "Modified"].into_iter().zip(widths) {
-                file_cell(
-                    ui,
-                    [width, height],
-                    egui::Label::new(egui::RichText::new(label).strong()).truncate(),
-                );
-            }
-        });
         let mut open = None;
-        egui::ScrollArea::vertical()
-            .id_salt((
-                "remote-files",
-                &self.browser.provider,
-                &self.browser.directory,
-                &self.browser.filter,
-                self.browser.order as u8,
-            ))
-            .max_height(280.)
-            .show_rows(ui, height, visible.len(), |ui, rows| {
-                if pending.is_some() {
-                    ui.disable();
+        if !self.browser.items.is_empty() {
+            ui.horizontal(|ui| {
+                for (label, width) in ["Name", "Kind", "Size", "Modified"].into_iter().zip(widths) {
+                    file_cell(
+                        ui,
+                        [width, height],
+                        egui::Label::new(egui::RichText::new(label).strong()).truncate(),
+                    );
                 }
-                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
-                for row in rows {
-                    let item = &self.browser.items[visible[row]];
-                    ui.push_id(&item.path, |ui| {
-                        ui.horizontal(|ui| {
-                            let response = file_cell(
-                                ui,
-                                [widths[0], height],
-                                egui::SelectableLabel::new(
-                                    self.browser
-                                        .selected
-                                        .as_ref()
-                                        .is_some_and(|s| s.path == item.path),
-                                    &item.name,
-                                ),
-                            )
-                            .on_hover_text(&item.name);
-                            if response.clicked() {
-                                self.browser.selected = Some(item.clone());
-                            }
-                            if response.double_clicked() && item.is_dir {
-                                open = operations::child(&self.browser.directory, &item.path).ok();
-                            }
-                            file_cell(
-                                ui,
-                                [widths[1], height],
-                                egui::Label::new(if item.is_dir { "Folder" } else { "File" })
-                                    .truncate(),
-                            );
-                            let size = if item.is_dir {
-                                "—".into()
-                            } else if item.size < 0 {
-                                "Unknown".into()
-                            } else {
-                                vaultbox::capacity::format_bytes(
-                                    Some(item.size as u64),
-                                    self.binary_units,
+            });
+            egui::ScrollArea::vertical()
+                .id_salt((
+                    "remote-files",
+                    &self.browser.provider,
+                    &self.browser.directory,
+                    &self.browser.filter,
+                    self.browser.order as u8,
+                ))
+                .max_height((ui.available_height() - 180.).clamp(200., 480.))
+                .show_rows(ui, height, visible.len(), |ui, rows| {
+                    if pending.is_some() {
+                        ui.disable();
+                    }
+                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                    for row in rows {
+                        let item = &self.browser.items[visible[row]];
+                        ui.push_id(&item.path, |ui| {
+                            ui.horizontal(|ui| {
+                                let response = file_cell(
+                                    ui,
+                                    [widths[0], height],
+                                    egui::SelectableLabel::new(
+                                        self.browser
+                                            .selected
+                                            .as_ref()
+                                            .is_some_and(|s| s.path == item.path),
+                                        &item.name,
+                                    ),
                                 )
-                            };
-                            file_cell(ui, [widths[2], height], egui::Label::new(size).truncate());
-                            file_cell(
-                                ui,
-                                [widths[3], height],
-                                egui::Label::new(&item.mod_time).truncate(),
-                            )
-                            .on_hover_text(&item.mod_time);
+                                .on_hover_text(&item.name);
+                                if response.clicked() {
+                                    self.browser.selected = Some(item.clone());
+                                }
+                                if response.double_clicked() && item.is_dir {
+                                    open =
+                                        operations::child(&self.browser.directory, &item.path).ok();
+                                }
+                                file_cell(
+                                    ui,
+                                    [widths[1], height],
+                                    egui::Label::new(if item.is_dir { "Folder" } else { "File" })
+                                        .truncate(),
+                                );
+                                let size = if item.is_dir {
+                                    "—".into()
+                                } else if item.size < 0 {
+                                    "Unknown".into()
+                                } else {
+                                    vaultbox::capacity::format_bytes(
+                                        Some(item.size as u64),
+                                        self.binary_units,
+                                    )
+                                };
+                                file_cell(
+                                    ui,
+                                    [widths[2], height],
+                                    egui::Label::new(size).truncate(),
+                                );
+                                file_cell(
+                                    ui,
+                                    [widths[3], height],
+                                    egui::Label::new(&item.mod_time).truncate(),
+                                )
+                                .on_hover_text(&item.mod_time);
+                            });
                         });
-                    });
-                }
-            });
+                    }
+                });
+        }
         if self.browser.items.is_empty() {
-            ui.add_space(22.);
-            ui.label(if pending.is_some() {
-                "Waiting for folder contents…"
-            } else if self.browser.loaded {
-                "This folder is empty."
-            } else {
-                "Folder contents have not been loaded. Select Refresh folder."
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.set_min_width((ui.available_width() - 16.).max(0.));
+                ui.add_space(44.);
+                ui.vertical_centered(|ui| {
+                    ui.heading(if pending.is_some() {
+                        "Waiting for folder contents…"
+                    } else if self.browser.loaded {
+                        "No files yet"
+                    } else {
+                        "Folder contents have not been loaded. Select Refresh folder."
+                    });
+                    if self.browser.loaded && pending.is_none() {
+                        ui.label("Upload a file or create a folder using the buttons above.");
+                        if p.config.vault_enabled {
+                            ui.label("Looking for an earlier backup? Choose Browse saved backups.");
+                        }
+                    }
+                });
+                ui.add_space(44.);
             });
-            ui.add_space(22.);
         } else if visible.is_empty() {
             ui.label("No items match this filter.");
         }
         if let Some(directory) = open {
             self.enqueue(p, Task::List { directory });
         }
-        ui.add_space(8.);
-        ui.horizontal_wrapped(|ui| {
-            if ui
-                .add_enabled(pending.is_none(), egui::Button::new("New folder…"))
-                .clicked()
-            {
-                self.compose(
-                    p,
-                    Task::Mkdir {
-                        path: self.browser.directory.clone(),
-                    },
-                );
-            }
-            if ui
-                .add_enabled(pending.is_none(), egui::Button::new("Upload file…"))
-                .clicked()
-            {
-                self.compose(
-                    p,
-                    Task::Upload {
-                        source: PathBuf::new(),
-                        directory: self.browser.directory.clone(),
-                    },
-                );
-            }
-        });
         if let Some(item) = self.browser.selected.clone() {
             ui.label(format!("Selected: {}", item.name));
             if let Ok(path) = operations::child(&self.browser.directory, &item.path) {
@@ -1103,7 +1131,11 @@ impl Workbench {
                 });
             }
         }
-        ui.small("Folder moves may complete partially if interrupted. Refresh to see completed changes. Trash still uses your provider's quota.");
+        ui.add_space(12.);
+        ui.collapsing("Storage tools and details", |ui| {
+            self.storage_analysis(ui, p);
+            ui.small("Folder moves may complete partially if interrupted. Refresh to see completed changes. Trash still uses your provider's quota.");
+        });
     }
 
     pub fn has_drafts(&self) -> bool {

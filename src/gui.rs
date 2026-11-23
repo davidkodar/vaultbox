@@ -1219,16 +1219,41 @@ impl Gui {
             .find(|p| p.id == self.catalog.active)
             .unwrap()
             .clone();
+        Self::heading(
+            ui,
+            "Files",
+            &format!("Browse and manage files on {}", self.c.name),
+        );
+        ui.horizontal_wrapped(|ui| {
+            if self.c.vault_enabled {
+                ui.label(if self.status.vault == Some(true) {
+                    "Available in your file manager"
+                } else {
+                    "Browse here without mounting a drive"
+                });
+                if ui
+                    .add_enabled(
+                        self.status.vault == Some(true),
+                        egui::Button::new("Open in file manager"),
+                    )
+                    .clicked()
+                {
+                    self.start(Action::Open(self.c.vault_mount.clone()));
+                }
+            }
+            if self.c.backup_enabled && ui.button("Browse saved backups").clicked() {
+                self.page = 2;
+                self.backup_section = 2;
+            }
+        });
+        ui.add_space(12.);
         self.workbench.files(ui, &profile);
         ui.add_space(20.);
         if !self.c.vault_enabled {
             return;
         }
-        Self::heading(
-            ui,
-            "Mounted drive",
-            "Open in your file manager or manage the existing mount service.",
-        );
+        ui.collapsing("Drive settings and diagnostics", |ui| {
+        ui.label("Manage the optional drive used by your file manager.");
         Self::card(ui, |ui| {
             ui.label(RichText::new(&self.c.vault_remote).strong());
             ui.label(self.c.vault_mount.display().to_string());
@@ -1316,6 +1341,7 @@ impl Gui {
         });
         ui.label("Let cached uploads finish before stopping or restarting the drive. The mount's VFS cache may contain plaintext on this computer.");
         ui.label("File manager choice is in Settings. Vaultbox uses your existing service and does not rewrite its mount options.");
+        });
     }
     fn backups(&mut self, ui: &mut egui::Ui) {
         if !self.c.backup_enabled {
@@ -2861,7 +2887,7 @@ impl Gui {
             });
         egui::CentralPanel::default().show(ctx, |ui| {
             egui::ScrollArea::vertical()
-                .id_salt("main-scroll")
+                .id_salt(("main-scroll", self.page, &self.catalog.active))
                 .show(ui, |ui| {
                     ui.add_space(10.);
                     if let Some(error) = self.error.clone() {
