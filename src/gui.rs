@@ -2161,7 +2161,7 @@ impl Gui {
             ui.label("A native desktop app for managing storage providers, encrypted drives and versioned backups.");
             ui.horizontal_wrapped(|ui| {
                 ui.label("Created and maintained by");
-                ui.hyperlink_to("davidkodar", "https://github.com/davidkodar");
+                ui.hyperlink_to("David Bolin", "https://github.com/davidkodar");
             });
             if ui.button("Copy app information").clicked() {
                 ui.output_mut(|o| {
@@ -2229,7 +2229,7 @@ impl Gui {
                 });
             }
             ui.separator();
-            ui.label("Vaultbox is licensed under the MIT License. Copyright © 2026 davidkodar.");
+            ui.label("Vaultbox is licensed under the MIT License. Copyright © 2026 David Bolin.");
             ui.small("Third-party projects retain their own copyrights and licenses.");
             ui.collapsing("Read the Vaultbox license", |ui| {
                 ui.add(egui::Label::new(include_str!("../LICENSE")).wrap());
