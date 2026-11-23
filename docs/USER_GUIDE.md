@@ -48,7 +48,10 @@ neutral. Status labels remain visible alongside color. The compact status strip 
 **Details** expands diagnostic output when needed.
 
 Settings groups preferences into General, Appearance, Background and
-Notifications. Appearance includes UI scale presets from **0.5× to 4×**
+Notifications, plus **About** for the app version, credits, license and GitHub
+links. **About Vaultbox** in the sidebar footer opens the same page. The project
+repository is private; GitHub links require an account with access. Releases and
+release notes are linked for manual updates. Appearance includes UI scale presets from **0.5× to 4×**
 (0.5×, 0.8×, 1×, 1.25×, 1.6×, 2×, 3×, 4×), plus a percentage slider.
 **Ctrl+0** restores the 1× preview if controls become hard to reach. Scaling is
 additional to the desktop's display scaling. Background opacity can be adjusted
@@ -605,3 +608,39 @@ because restic deduplicates data. Short backups may finish before a periodic upd
 Disabled plans state that no automatic backup is scheduled and show no due date.
 Enabled schedules display their due date in the local timezone. A globally paused
 or blocked schedule explains that it is waiting instead of promising a run.
+
+### Closing, shutdown and interrupted operations
+
+When closing Vaultbox, **Keep running in background** keeps jobs and schedules
+running in your current login session. **Keep Vaultbox open** dismisses the prompt.
+With an active job, **Cancel backup and quit** (or **Cancel jobs and quit**) asks
+the worker to stop and waits for its result to be saved before exiting. Queued
+jobs are cancelled; completed backups are kept. Cancellation is not a pause.
+
+Background mode cannot keep working after power loss, shutdown or logout.
+Vaultbox does not currently inhibit system shutdown or suspend. Sleep can interrupt
+network connections; a failed operation appears in Activity for inspection.
+After a crash or sudden power loss, the durable job journal marks unfinished jobs
+**Interrupted**, with completion unknown. Vaultbox never automatically replays
+those operations or deletes repository locks. A snapshot might have completed
+just before the app stopped: inspect saved backups before starting another run.
+
+A recovery notice links to **Activity → Needs attention**. Expand the operation to
+inspect its destination or refresh snapshots. For a backup, **Review new backup
+with these folders…** prepares a new run for confirmation. Restic can reuse
+previously uploaded, indexed data, but may rescan files and upload recent data
+again; this is not guaranteed exact-position resume. Only a completed snapshot
+is a restore point. See [restic's interruption FAQ](https://github.com/restic/restic/blob/master/doc/faq.rst).
+Partial transfers and restores require destination inspection; use a fresh restore
+folder. Interrupted maintenance should be inspected with the repository tools;
+never remove a lock while another client may still be using the repository.
+
+Automatic backups for affected storage are held until you select **I have reviewed
+this interruption**. This acknowledgment preserves the Interrupted result and
+releases the hold; it does not certify repository health. A due plan can then
+run once, rather than replaying every missed interval. Unreviewed interruptions
+are retained even when ordinary job history is trimmed. If the journal cannot be
+read or saved, Vaultbox blocks new jobs and reports the error instead of silently
+forgetting the operation. Atomic journal writes reduce crash damage but cannot
+protect against failing hardware; keep independent backups and run repository
+integrity checks when storage health is in doubt.

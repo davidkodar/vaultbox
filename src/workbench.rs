@@ -419,7 +419,8 @@ impl Workbench {
             .filter(|plan| plan.provider_id == p.id)
             .collect();
         let enabled = plans.iter().filter(|plan| plan.enabled).count();
-        let warning = paused
+        let warning = self.recovery_blocks(p)
+            || paused
             || enabled == 0
             || self.blocked
             || self.plans_error.is_some()
@@ -649,6 +650,42 @@ impl Workbench {
     pub fn running(&self) -> bool {
         self.running.is_some() || self.credential_task.is_some()
     }
+    pub fn request_cancel_for_quit(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+    pub fn running_backup(&self) -> bool {
+        self.journal
+            .jobs
+            .iter()
+            .any(|job| job.state == State::Running && matches!(job.task, Task::Backup { .. }))
+    }
+    pub fn recovery_count(&self) -> usize {
+        self.journal
+            .jobs
+            .iter()
+            .filter(|job| job.needs_recovery())
+            .count()
+    }
+    fn recovery_blocks(&self, profile: &Profile) -> bool {
+        self.journal.jobs.iter().any(|job| {
+            job.needs_recovery()
+                && (job.provider_id == profile.id
+                    || job.config.repository == profile.config.repository)
+        })
+    }
+    fn acknowledge_recovery(&mut self, id: &str) {
+        if let Some(index) = self
+            .journal
+            .jobs
+            .iter()
+            .position(|job| job.id == id && job.needs_recovery())
+        {
+            self.journal.jobs[index].recovery_reviewed = true;
+            if !self.save() {
+                self.journal.jobs[index].recovery_reviewed = false;
+            }
+        }
+    }
     pub fn cancel_queued_for_quit(&mut self) -> bool {
         if self.running() {
             return false;
@@ -699,6 +736,7 @@ impl Workbench {
             detail: String::new(),
             progress: None,
             automatic,
+            recovery_reviewed: false,
             retention: None,
         });
         if !self.save() {
@@ -1658,6 +1696,9 @@ impl Workbench {
             let Some(profile) = profiles.iter().find(|p| p.id == plan.provider_id) else {
                 continue;
             };
+            if self.recovery_blocks(profile) {
+                continue;
+            }
             if serde_json::to_value(&profile.config).ok() != serde_json::to_value(&plan.config).ok()
             {
                 continue;
@@ -1699,6 +1740,10 @@ impl Workbench {
         }
     }
     pub fn plans(&mut self, ui: &mut egui::Ui, p: &Profile, folders: &[PathBuf]) {
+        if self.recovery_blocks(p) {
+            ui.colored_label(ui.visuals().warn_fg_color,"Automatic backups are held until interrupted storage jobs are reviewed in Activity.");
+        }
+
         ui.heading("Backup plans");
         ui.label("Use this repository for future backups. Creating a plan does not recreate or delete existing snapshots.");
         if !self.plans.items.iter().any(|plan| plan.provider_id == p.id) {
@@ -2205,6 +2250,12 @@ impl Workbench {
     pub fn job_state_filter(&self) -> u8 {
         self.job_filter.state
     }
+    pub fn show_recovery(&mut self) {
+        self.job_filter = JobFilter {
+            state: 2,
+            ..Default::default()
+        };
+    }
     pub fn filter_jobs(&mut self, state: u8) {
         self.job_filter.state = state;
     }
@@ -2285,6 +2336,7 @@ impl Workbench {
             });
         }
         crate::activity_ui::table_header(ui);
+        let mut acknowledged = None;
         let mut retry = None;
         let mut undo = None;
         let mut cancel = None;
@@ -2296,11 +2348,13 @@ impl Workbench {
             .filter(|job| self.job_filter.matches(job, &p.id))
         {
             let time = job.started.unwrap_or(job.created);
-            let seconds = job.started.map(|start| {
-                job.finished
-                    .unwrap_or_else(history::now)
-                    .saturating_sub(start) as f64
-            });
+            let seconds = job
+                .started
+                .zip(
+                    job.finished
+                        .or_else(|| (job.state == State::Running).then(history::now)),
+                )
+                .map(|(start, end)| end.saturating_sub(start) as f64);
             crate::activity_ui::row(
                 ui,
                 ui.make_persistent_id(("activity-job", &job.id)),
@@ -2393,6 +2447,24 @@ impl Workbench {
                             job.state,
                             State::Failed | State::Cancelled | State::Interrupted
                         )
+                        && matches!(job.task, Task::Backup { .. })
+                        && ui.button("Review new backup with these folders…").clicked()
+                    {
+                        retry = Some(job.task.clone());
+                    }
+                    if job.needs_recovery() {
+                        ui.small("After inspecting the result, acknowledge this interruption to release the automatic-backup hold. This does not mark the job successful.");
+                        if ui.button("I have reviewed this interruption").clicked() {
+                            acknowledged = Some(job.id.clone());
+                        }
+                    } else if job.state == State::Interrupted && job.recovery_reviewed {
+                        ui.small("Interruption reviewed. The original job remains interrupted.");
+                    }
+                    if same
+                        && matches!(
+                            job.state,
+                            State::Failed | State::Cancelled | State::Interrupted
+                        )
                         && job.task.retryable()
                         && ui.button("Review retry…").clicked()
                     {
@@ -2428,6 +2500,9 @@ impl Workbench {
                     }
                 },
             );
+        }
+        if let Some(id) = acknowledged {
+            self.acknowledge_recovery(&id);
         }
         if let Some(id) = cancel {
             self.cancel_job(&id);
@@ -4024,6 +4099,67 @@ mod tests {
             "Changed provider must not be used by an old plan"
         );
     }
+    #[test]
+    fn interruption_holds_schedules_until_durable_review_and_quit_waits_for_worker() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("jobs.json");
+        let mut w = Workbench::new(path.clone());
+        let mut config = vaultbox::Config::defaults(d.path());
+        let password = d.path().join("password");
+        std::fs::write(&password, "fixture").unwrap();
+        config.password_file = Some(password);
+        let p = Profile {
+            id: "fixture".into(),
+            config: config.clone(),
+        };
+        w.enqueue(
+            &p,
+            Task::Backup {
+                folders: vec![d.path().into()],
+                tag: None,
+            },
+        );
+        let id = w.journal.jobs[0].id.clone();
+        w.journal.jobs[0].state = State::Running;
+        w.journal.jobs[0].started = Some(1);
+        w.running = Some(id.clone());
+        w.request_cancel_for_quit();
+        assert!(w.cancel.load(Ordering::Relaxed));
+        assert!(
+            !w.cancel_queued_for_quit(),
+            "Must wait for worker completion"
+        );
+        assert!(w.save());
+        drop(w);
+        let mut w = Workbench::new(path.clone());
+        assert_eq!(w.recovery_count(), 1);
+        assert_eq!(w.journal.jobs[0].state, State::Interrupted);
+        w.plans.items.push(crate::plans::Plan {
+            id: "plan".into(),
+            name: "Test".into(),
+            provider_id: p.id.clone(),
+            config,
+            folders: vec![d.path().into()],
+            interval_hours: 24,
+            enabled: true,
+            next_due: 1,
+            retention: Default::default(),
+        });
+        w.schedule(std::slice::from_ref(&p), false);
+        assert_eq!(w.journal.jobs.len(), 1);
+        assert_eq!(w.plans.items[0].next_due, 1);
+        w.acknowledge_recovery(&id);
+        assert_eq!(w.recovery_count(), 0);
+        let persisted = Journal::load(&path).unwrap();
+        assert_eq!(persisted.jobs[0].state, State::Interrupted);
+        assert!(persisted.jobs[0].recovery_reviewed);
+        w.schedule(std::slice::from_ref(&p), false);
+        assert_eq!(w.journal.jobs.len(), 2);
+        assert!(w.journal.jobs[1].automatic);
+        assert!(w.cancel_queued_for_quit());
+        assert_eq!(w.journal.jobs[1].state, State::Cancelled);
+    }
+
     fn click_dialog(w: &mut Workbench, p: &Profile, label: &str) {
         let ctx = egui::Context::default();
         fn frame(

@@ -726,6 +726,7 @@ pub(crate) struct Gui {
     cleanup: bool,
     confirmation: String,
     pub(crate) quit: bool,
+    quit_after_cancel: bool,
     pub(crate) closed: bool,
     editor: Option<Editor>,
     remove: Option<String>,
@@ -1022,6 +1023,7 @@ impl Gui {
             cleanup: false,
             confirmation: String::new(),
             quit: false,
+            quit_after_cancel: false,
             closed: false,
             editor: None,
             remove: None,
@@ -2146,6 +2148,94 @@ impl Gui {
             SecuritySection::Tools => self.status.checks[..self.status.tools_end].to_vec(),
         }
     }
+    fn about(&self, ui: &mut egui::Ui) {
+        const REPOSITORY: &str = "https://github.com/davidkodar/vaultbox";
+        Self::card(ui, |ui| {
+            ui.heading("Vaultbox");
+            ui.label("Private storage, in one place.");
+            ui.weak(format!(
+                "Version {} · Linux · {}",
+                env!("CARGO_PKG_VERSION"),
+                std::env::consts::ARCH
+            ));
+            ui.label("A native desktop app for managing storage providers, encrypted drives and versioned backups.");
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Created and maintained by");
+                ui.hyperlink_to("davidkodar", "https://github.com/davidkodar");
+            });
+            if ui.button("Copy app information").clicked() {
+                ui.output_mut(|o| {
+                    o.copied_text = format!(
+                        "Vaultbox {}\nPlatform: Linux ({})\nProject: {}\nLicense: MIT",
+                        env!("CARGO_PKG_VERSION"),
+                        std::env::consts::ARCH,
+                        REPOSITORY
+                    )
+                });
+            }
+        });
+        ui.add_space(8.);
+        Self::card(ui, |ui| {
+            ui.heading("Project & updates");
+            ui.label("Get the source, installation instructions and project updates on GitHub.");
+            ui.horizontal_wrapped(|ui| {
+                ui.hyperlink_to("GitHub repository", REPOSITORY);
+                ui.hyperlink_to("Development updates", format!("{REPOSITORY}/commits/main"));
+                ui.hyperlink_to("Releases & release notes", format!("{REPOSITORY}/releases"));
+                ui.hyperlink_to(
+                    "Installation guide",
+                    format!("{REPOSITORY}/blob/main/docs/INSTALLATION.md"),
+                );
+                ui.hyperlink_to("Report an issue", format!("{REPOSITORY}/issues"));
+            });
+            ui.small("The repository is currently private. These project links require a GitHub account with access. Updates are installed manually.");
+        });
+        ui.add_space(8.);
+        Self::card(ui, |ui| {
+            ui.heading("Credits & license");
+            ui.label("Vaultbox builds on the work of these open-source communities:");
+            for (role, projects) in [
+                (
+                    "Application",
+                    vec![
+                        ("Rust", "https://www.rust-lang.org/"),
+                        ("egui / eframe", "https://github.com/emilk/egui"),
+                        ("winit", "https://github.com/rust-windowing/winit"),
+                        ("glutin", "https://github.com/rust-windowing/glutin"),
+                    ],
+                ),
+                (
+                    "Storage & backups",
+                    vec![
+                        ("rclone", "https://rclone.org/"),
+                        ("restic", "https://restic.net/"),
+                        ("OpenSSH", "https://www.openssh.com/"),
+                        ("FUSE", "https://github.com/libfuse/libfuse"),
+                    ],
+                ),
+                (
+                    "Desktop integration",
+                    vec![
+                        ("ashpd", "https://github.com/bilelmoussaoui/ashpd"),
+                        ("ksni", "https://github.com/iovxw/ksni"),
+                    ],
+                ),
+            ] {
+                ui.horizontal_wrapped(|ui| {
+                    ui.strong(role);
+                    for (name, url) in projects {
+                        ui.hyperlink_to(name, url);
+                    }
+                });
+            }
+            ui.separator();
+            ui.label("Vaultbox is licensed under the MIT License. Copyright © 2026 davidkodar.");
+            ui.small("Third-party projects retain their own copyrights and licenses.");
+            ui.collapsing("Read the Vaultbox license", |ui| {
+                ui.add(egui::Label::new(include_str!("../LICENSE")).wrap());
+            });
+        });
+    }
     fn settings_page(&mut self, ui: &mut egui::Ui) {
         Self::heading(
             ui,
@@ -2153,15 +2243,25 @@ impl Gui {
             "Preferences for this installation of Vaultbox.",
         );
         ui.horizontal_wrapped(|ui| {
-            for (index, label) in ["General", "Appearance", "Background", "Notifications"]
-                .iter()
-                .enumerate()
+            for (index, label) in [
+                "General",
+                "Appearance",
+                "Background",
+                "Notifications",
+                "About",
+            ]
+            .iter()
+            .enumerate()
             {
                 ui.selectable_value(&mut self.settings_section, index, *label);
             }
         });
         ui.separator();
         ui.add_space(12.);
+        if self.settings_section == 4 {
+            self.about(ui);
+            return;
+        }
         if self.settings_section == 1 {
             Self::card(ui, |ui| {
                 ui.heading("Appearance");
@@ -2708,28 +2808,39 @@ if ui.button("Cancel").clicked(){self.cleanup=false;}});});
                 .default_width(520.)
                 .show(ctx, |ui| {
                     let running = self.busy || self.workbench.running() || self.setup_running();
-                    ui.heading("Quit or keep running?");
-                    ui.label("Keep running in background: backups and schedules continue. Reopen Vaultbox from the launcher or tray.");
-                    ui.label("Quit Vaultbox: stop the app and its schedules. Queued jobs and password requests are cancelled; unsaved edits are discarded. Saved backups are kept.");
+                    if self.quit_after_cancel {
+                        ui.heading("Stopping safely…");
+                        ui.spinner();
+                        ui.label("Waiting for the operation to stop and its result to be saved before closing Vaultbox.");
+                        if ui.button("Keep Vaultbox open").clicked() {
+                            self.quit_after_cancel = false;
+                            self.quit = false;
+                        }
+                        ui.small("Cancellation already requested will still finish.");
+                        return;
+                    }
+                    let backup = self.workbench.running_backup();
+                    ui.heading(if backup { "A backup is running" } else if running { "Work is still running" } else { "Quit or keep running?" });
+                    if running { ui.label(self.workbench.status()); }
+                    ui.label("Keep running in background to continue jobs and schedules. Reopen Vaultbox from the launcher or tray. The computer must remain on and your session active.");
+                    ui.label("Quitting stops Vaultbox schedules and cancels queued jobs and password requests. Unsaved edits are discarded. Existing saved backups are kept.");
                     if running {
-                        ui.colored_label(ui.visuals().warn_fg_color, "An operation is running. Wait for it to finish, or cancel it in Jobs before quitting.");
+                        ui.label("Cancelling the current backup may leave it without a completed snapshot. You can run a new backup later; this is not a pause/resume operation.");
                     }
                     ui.horizontal_wrapped(|ui| {
-                        if ui.add_enabled(!running, egui::Button::new("Quit Vaultbox")).clicked()
-                            && self.workbench.cancel_queued_for_quit()
-                        {
-                            self.pending = None;
-                            self.password.zeroize();
-                            self.send(Action::Shutdown, String::new(), false);
-                        }
                         if ui.add_enabled(self.host.is_some(), egui::Button::new("Keep running in background")).clicked() {
                             self.quit = false;
                             self.hidden = true;
                         }
-                        if ui.button("Cancel").clicked() {
-                            self.quit = false;
+                        let label = if backup { "Cancel backup and quit" } else if running { "Cancel jobs and quit" } else { "Quit Vaultbox" };
+                        if ui.add_enabled(!self.setup_running(), egui::Button::new(label)).clicked() {
+                            self.quit_after_cancel = true;
+                            self.workbench.request_cancel_for_quit();
+                            if self.busy { self.cancel.store(true, Ordering::Relaxed); }
                         }
+                        if ui.button("Keep Vaultbox open").clicked() { self.quit = false; }
                     });
+                    if self.setup_running() { ui.small("Finish or cancel account setup before quitting."); }
                 });
         }
     }
@@ -3037,7 +3148,9 @@ impl Gui {
                             if self.quit {
                                 self.hidden = false;
                             }
-                            self.quit = false;
+                            if !self.quit_after_cancel {
+                                self.quit = false;
+                            }
                         }
                     }
                 }
@@ -3046,6 +3159,21 @@ impl Gui {
                     self.closed = true;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
+            }
+        }
+        if self.quit_after_cancel
+            && !self.busy
+            && !self.workbench.running()
+            && !self.setup_running()
+        {
+            self.quit_after_cancel = false;
+            if self.workbench.cancel_queued_for_quit() {
+                self.pending = None;
+                self.password.zeroize();
+                self.send(Action::Shutdown, String::new(), false);
+            } else {
+                self.quit = false;
+                self.error = Some("Vaultbox could not save the cancelled queue. It remains open so you can review the journal error in Activity.".into());
             }
         }
         if !self.busy
@@ -3207,7 +3335,18 @@ impl Gui {
                         });
                     });
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
-                    ui.label(RichText::new("Vaultbox · Private storage").small().weak());
+                    if ui
+                        .add_enabled(
+                            !modal,
+                            egui::Button::new(RichText::new("About Vaultbox").small().weak())
+                                .frame(false),
+                        )
+                        .on_hover_text("Version, credits and project links")
+                        .clicked()
+                    {
+                        self.page = 6;
+                        self.settings_section = 4;
+                    }
                     if nav(ui, "Quit Vaultbox", Icon::Quit, false).clicked() {
                         self.quit = true;
                     }
@@ -3292,6 +3431,19 @@ impl Gui {
                     .show(ui, |ui| {
                         ui.set_width(content_width);
                         ui.add_space(10.);
+                        let interrupted = self.workbench.recovery_count();
+                        if interrupted > 0 {
+                            egui::Frame::group(ui.style()).inner_margin(12.).show(ui, |ui| {
+                                ui.colored_label(ui.visuals().warn_fg_color, RichText::new(if interrupted == 1 { "1 interrupted storage job needs review".to_owned() } else { format!("{interrupted} interrupted storage jobs need review") }).strong());
+                                ui.label("Completion could not be confirmed. Automatic backups for affected storage are held; interrupted operations are never replayed automatically.");
+                                if ui.button("Review interrupted jobs").clicked() {
+                                    self.page = 8;
+                                    self.activity_section = 2;
+                                    self.workbench.show_recovery();
+                                }
+                            });
+                            ui.add_space(12.);
+                        }
                         if let Some(error) = self.error.clone() {
                             egui::Frame::group(ui.style())
                                 .inner_margin(12.)

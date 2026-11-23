@@ -145,7 +145,7 @@ impl Task {
                 "Refresh the parent folder to check whether the directory was created before trying again."
             }
             Self::Backup { .. } => {
-                "Refresh snapshots to check whether a snapshot was saved. Uploaded data alone does not mean the backup completed. Review the snapshot before starting another backup."
+                "Refresh saved backups first: the last run may have saved a snapshot before Vaultbox stopped. If needed, review a new backup using the same folders. Restic can reuse indexed data already uploaded, but may rescan files and re-upload recent data. A saved, completed snapshot is the recovery point. Do not remove repository locks while another client may be active."
             }
             Self::RetentionApply { .. } => {
                 "Some snapshots may already have been removed; deletion cannot be undone. Refresh snapshots and check repository integrity. Generate a new retention preview before any further cleanup."
@@ -218,7 +218,14 @@ pub struct Job {
     #[serde(default)]
     pub automatic: bool,
     #[serde(default)]
+    pub recovery_reviewed: bool,
+    #[serde(default)]
     pub retention: Option<crate::retention::Preview>,
+}
+impl Job {
+    pub fn needs_recovery(&self) -> bool {
+        self.state == State::Interrupted && !self.recovery_reviewed && !self.task.read_only()
+    }
 }
 #[derive(Clone, Debug, Default)]
 pub struct Progress {
@@ -258,7 +265,12 @@ impl Journal {
         for job in &mut journal.jobs {
             if job.state.unfinished() {
                 job.state = State::Interrupted;
-                job.detail="Vaultbox closed before completion. Nothing was automatically replayed. Check the destination and retry only after reviewing the result.".into();
+                job.recovery_reviewed = false;
+                job.detail = if job.started.is_some() {
+                    "Vaultbox stopped before completion was recorded (for example, a crash, shutdown or power loss). The final result is unknown. Nothing was automatically replayed. Inspect the result before restarting work."
+                } else {
+                    "This job was queued when Vaultbox stopped. It was not automatically started after restart. Review it before starting a new operation."
+                }.into();
             }
         }
         Ok(journal)
@@ -269,7 +281,7 @@ impl Journal {
             .jobs
             .iter()
             .map(|job| {
-                if remove > 0 && !job.state.unfinished() {
+                if remove > 0 && !job.state.unfinished() && !job.needs_recovery() {
                     remove -= 1;
                     false
                 } else {
@@ -354,6 +366,7 @@ mod tests {
                     detail: String::new(),
                     progress: None,
                     automatic: false,
+                    recovery_reviewed: false,
                     retention: None,
                 })
                 .collect(),
@@ -372,6 +385,53 @@ mod tests {
         assert_eq!(
             saved.jobs.iter().map(|job| &job.id).collect::<Vec<_>>(),
             journal.jobs.iter().map(|job| &job.id).collect::<Vec<_>>()
+        );
+    }
+    #[test]
+    fn unresolved_mutation_survives_retention_and_old_journals_require_review() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("jobs.json");
+        let job = Job {
+            id: "interrupted".into(),
+            provider_id: "fixture".into(),
+            provider_name: "Fixture".into(),
+            config: Config::defaults(d.path()),
+            task: Task::Backup {
+                folders: vec![d.path().into()],
+                tag: None,
+            },
+            state: State::Interrupted,
+            created: 0,
+            started: Some(0),
+            finished: None,
+            detail: String::new(),
+            progress: None,
+            automatic: false,
+            recovery_reviewed: false,
+            retention: None,
+        };
+        let mut old = serde_json::to_value(&job).unwrap();
+        old.as_object_mut().unwrap().remove("recovery_reviewed");
+        assert!(serde_json::from_value::<Job>(old).unwrap().needs_recovery());
+        let mut journal = Journal {
+            version: 1,
+            jobs: vec![job.clone()],
+        };
+        for index in 0..260 {
+            let mut done = job.clone();
+            done.id = index.to_string();
+            done.state = State::Succeeded;
+            journal.jobs.push(done);
+        }
+        journal.save(&path).unwrap();
+        let loaded = Journal::load(&path).unwrap();
+        assert_eq!(loaded.jobs.len(), 250);
+        assert_eq!(loaded.jobs[0].id, "interrupted");
+        assert!(loaded.jobs[0].needs_recovery());
+        assert!(
+            loaded.jobs[1..]
+                .iter()
+                .all(|job| job.state == State::Succeeded)
         );
     }
     #[test]
@@ -465,6 +525,7 @@ mod tests {
                 detail: String::new(),
                 progress: None,
                 automatic: false,
+                recovery_reviewed: false,
                 retention: None,
             }],
         };
