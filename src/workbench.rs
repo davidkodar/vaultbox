@@ -1014,8 +1014,15 @@ impl Workbench {
                                 State::Failed
                             };
                             job.detail = e.clone();
-                            self.error =
-                                Some(format!("{} / {}: {e}", job.provider_name, job.task.label()));
+                            if job.state != State::Cancelled
+                                || !matches!(job.task, Task::List { .. })
+                            {
+                                self.error = Some(format!(
+                                    "{} / {}: {e}",
+                                    job.provider_name,
+                                    job.task.label()
+                                ));
+                            }
                         }
                     }
                     if !job.task.read_only() || matches!(job.task, Task::Check { .. }) {
@@ -1189,13 +1196,22 @@ impl Workbench {
                 let Task::List { directory } = &job.task else {
                     unreachable!()
                 };
-                (job.state.label(), directory.clone())
+                (job.id.clone(), job.state, directory.clone())
             });
-        if let Some((state, directory)) = &pending {
+        if let Some((id, state, directory)) = &pending {
             self.browser.selected = None;
-            ui.label(format!(
-                "{state}: loading /{directory}. Previously loaded contents remain below."
-            ));
+            ui.horizontal_wrapped(|ui| {
+                ui.spinner();
+                ui.label(if *state == State::Queued {
+                    format!("Waiting to load /{directory}…")
+                } else {
+                    format!("Connecting and loading /{directory}…")
+                });
+                if ui.button("Cancel loading").clicked() {
+                    self.cancel_job(id);
+                }
+            });
+            ui.weak("You can use other pages while this folder loads.");
         }
         if pending.is_none()
             && let Some(job) = self.journal.jobs.iter().rev().find(|job| {
@@ -1208,14 +1224,18 @@ impl Workbench {
                 State::Failed | State::Cancelled | State::Interrupted
             )
         {
-            ui.colored_label(
-                ui.visuals().warn_fg_color,
-                format!(
-                    "Folder load {}. Displayed contents may be out of date. {}",
-                    job.state.label().to_lowercase(),
-                    job.detail
-                ),
-            );
+            if job.state == State::Cancelled {
+                ui.weak("Folder loading cancelled. Select Refresh folder to try again.");
+            } else {
+                ui.colored_label(
+                    ui.visuals().warn_fg_color,
+                    format!(
+                        "Folder load {}. Displayed contents may be out of date. {}",
+                        job.state.label().to_lowercase(),
+                        job.detail
+                    ),
+                );
+            }
         }
         ui.horizontal_wrapped(|ui| {
             if ui
@@ -2725,6 +2745,42 @@ fn analysis_results<'a>(ui: &mut egui::Ui, mut jobs: impl Iterator<Item = &'a cr
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cancelling_folder_load_is_quiet_but_connection_errors_still_surface() {
+        for cancelled in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut workbench = Workbench::new(dir.path().join("jobs.json"));
+            let profile = Profile {
+                id: "test".into(),
+                config: vaultbox::Config::defaults(dir.path()),
+            };
+            workbench.enqueue(
+                &profile,
+                Task::List {
+                    directory: String::new(),
+                },
+            );
+            workbench.journal.jobs[0].state = State::Running;
+            workbench.running = Some(workbench.journal.jobs[0].id.clone());
+            workbench.cancel.store(cancelled, Ordering::Relaxed);
+            let (tx, rx) = mpsc::channel();
+            workbench.rx = Some(rx);
+            tx.send(Message::Done(Err("connection interrupted".into())))
+                .unwrap();
+            workbench.tick(&egui::Context::default(), true);
+            assert_eq!(
+                workbench.journal.jobs[0].state,
+                if cancelled {
+                    State::Cancelled
+                } else {
+                    State::Failed
+                }
+            );
+            assert_eq!(workbench.error.is_none(), cancelled);
+            assert_eq!(workbench.journal.jobs[0].detail, "connection interrupted");
+            assert!(!workbench.active());
+        }
+    }
     #[test]
     fn paused_plan_does_not_advertise_a_due_time() {
         let d = tempfile::tempdir().unwrap();

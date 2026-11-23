@@ -25,11 +25,13 @@ struct View {
     surface: Surface<WindowSurface>,
     context: PossiblyCurrentContext,
     window: Window,
+    transparent: bool,
 }
 impl View {
     fn new(event_loop: &ActiveEventLoop) -> Result<Self> {
         let attributes = Window::default_attributes()
             .with_title("Vaultbox")
+            .with_transparent(true)
             .with_inner_size(winit::dpi::LogicalSize::new(1180., 820.))
             .with_min_inner_size(winit::dpi::LogicalSize::new(780., 600.));
         let attributes = winit::platform::wayland::WindowAttributesExtWayland::with_name(
@@ -42,10 +44,11 @@ impl View {
             .with_window_attributes(Some(attributes))
             .build(event_loop, ConfigTemplateBuilder::new(), |configs| {
                 configs
-                    .max_by_key(|c| c.num_samples())
+                    .max_by_key(|c| (c.supports_transparency().unwrap_or(false), c.num_samples()))
                     .expect("No OpenGL display configuration")
             })
             .map_err(|e| anyhow::anyhow!("Cannot create native window: {e}"))?;
+        let transparent = config.alpha_size() > 0 && config.supports_transparency() != Some(false);
         let window = window.context("Native window was not created")?;
         let display = config.display();
         let raw = window.window_handle()?.as_raw();
@@ -81,14 +84,16 @@ impl View {
             surface,
             context,
             window,
+            transparent,
         })
     }
     fn draw(&mut self, app: &mut crate::gui::Gui) -> Result<()> {
         self.context.make_current(&self.surface)?;
+        app.transparency_supported = self.transparent;
         self.egui.run(&self.window, |ctx| app.draw(ctx));
         self.egui
             .painter
-            .clear(self.window.inner_size().into(), [0.04, 0.04, 0.04, 1.]);
+            .clear(self.window.inner_size().into(), [0., 0., 0., 0.]);
         self.egui.paint(&self.window);
         self.surface.swap_buffers(&self.context)?;
         Ok(())

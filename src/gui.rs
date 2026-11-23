@@ -681,6 +681,7 @@ pub(crate) struct Gui {
     startup_error: Option<String>,
     host: Option<crate::background::Host>,
     pub(crate) hidden: bool,
+    pub(crate) transparency_supported: bool,
     schedules_paused: bool,
     workbench: crate::workbench::Workbench,
     catalog: Catalog,
@@ -692,6 +693,8 @@ pub(crate) struct Gui {
     rx: Receiver<Event>,
     cancel: Arc<AtomicBool>,
     status: Status,
+    status_refresh: Option<Receiver<(String, Config, Status)>>,
+    status_cancel: Arc<AtomicBool>,
     page: usize,
     backup_section: usize,
     settings_section: usize,
@@ -974,6 +977,7 @@ impl Gui {
             startup_error: None,
             host: None,
             hidden: false,
+            transparency_supported: false,
             schedules_paused: false,
             workbench,
             catalog,
@@ -985,6 +989,8 @@ impl Gui {
             rx,
             cancel,
             status: Status::default(),
+            status_refresh: None,
+            status_cancel: Arc::new(AtomicBool::new(false)),
             page: 0,
             backup_section: 2,
             settings_section: 0,
@@ -1025,7 +1031,28 @@ impl Gui {
         app.send(Action::Refresh, String::new(), true);
         app
     }
+    fn refresh_status(&mut self) {
+        if self.status_refresh.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        let config = self.c.clone();
+        let provider = self.catalog.active.clone();
+        self.status_cancel = Arc::new(AtomicBool::new(false));
+        let cancel = self.status_cancel.clone();
+        self.status_refresh = Some(rx);
+        self.last_refresh = Instant::now();
+        thread::spawn(move || {
+            let result = status(&config, &cancel);
+            let _ = tx.send((provider, config, result));
+        });
+    }
+
     fn send(&mut self, action: Action, password: String, automatic: bool) {
+        if matches!(action, Action::Refresh) {
+            self.refresh_status();
+            return;
+        }
         if self.busy || self.workbench.active() {
             return;
         }
@@ -1051,6 +1078,10 @@ impl Gui {
         match self.tx.send(Request{action,password:Zeroizing::new(password),automatic,retention}){Ok(())=>self.busy=true,Err(_)=>self.error=Some("Background worker stopped. Restart Vaultbox; inspect existing mounts before retrying.".into())}
     }
     fn start(&mut self, action: Action) {
+        if matches!(action, Action::Refresh) {
+            self.refresh_status();
+            return;
+        }
         if self.busy || self.pending.is_some() || self.workbench.active() {
             return;
         }
@@ -1127,8 +1158,18 @@ impl Gui {
     fn overview(&mut self, ui: &mut egui::Ui) {
         Self::heading(ui, &self.c.name, "Storage overview");
         ui.horizontal_wrapped(|ui| {
-            if ui.button("Refresh now").clicked() {
+            if ui
+                .add_enabled(
+                    self.status_refresh.is_none(),
+                    egui::Button::new("Refresh now"),
+                )
+                .clicked()
+            {
                 self.start(Action::Refresh);
+            }
+            if self.status_refresh.is_some() {
+                ui.spinner();
+                ui.label("Checking storage in the background…");
             }
             ui.label(if self.status.checked == 0 {
                 "Not checked yet".into()
@@ -2135,10 +2176,63 @@ impl Gui {
                         }
                     });
                 ui.label(format!("Currently using: {}", self.theme.source));
-                ui.add(
-                    egui::Slider::new(&mut self.settings.text_scale, 0.8..=1.6)
-                        .text("Interface scale"),
-                );
+                ui.add_space(12.);
+                ui.strong("Interface size");
+                ui.label("Scale text, icons and controls together. This is in addition to your desktop's display scaling.");
+                let mut percent = (self.settings.text_scale * 100.).round();
+                if ui
+                    .add(
+                        egui::Slider::new(&mut percent, 50.0..=400.0)
+                            .step_by(5.)
+                            .suffix("%")
+                            .text("UI scale"),
+                    )
+                    .changed()
+                {
+                    self.settings.text_scale = percent / 100.;
+                }
+                ui.horizontal_wrapped(|ui| {
+                    for (label, value) in [
+                        ("0.5×", 0.5),
+                        ("0.8×", 0.8),
+                        ("1×", 1.0),
+                        ("1.25×", 1.25),
+                        ("1.6×", 1.6),
+                        ("2×", 2.0),
+                        ("3×", 3.0),
+                        ("4×", 4.0),
+                    ] {
+                        if ui.button(label).clicked() {
+                            self.settings.text_scale = value;
+                        }
+                    }
+                });
+                ui.small("Preview changes immediately. Ctrl+0 resets to 1×. Save settings remembers the size; Discard changes restores the saved size.");
+                ui.add_space(12.);
+                ui.strong("Background transparency");
+                ui.add_enabled_ui(self.transparency_supported, |ui| {
+                    let mut opacity = self.settings.background_opacity * 100.;
+                    if ui
+                        .add(
+                            egui::Slider::new(&mut opacity, 70.0..=100.0)
+                                .step_by(1.)
+                                .suffix("%")
+                                .text("Background opacity"),
+                        )
+                        .changed()
+                    {
+                        self.settings.background_opacity = opacity / 100.;
+                    }
+                    if ui.button("Opaque background").clicked() {
+                        self.settings.background_opacity = 1.;
+                    }
+                });
+                if !self.transparency_supported {
+                    ui.small(
+                        "This display configuration does not support a transparent window surface.",
+                    );
+                }
+                ui.small("100% is opaque. Text, cards and dialogs stay solid. Wallpaper visibility and blur depend on your desktop compositor; desktop window-opacity rules also apply.");
                 ui.label("Automatic follows the active Omarchy palette. Other desktops use the appearance portal or window-system light/dark preference; arbitrary GTK/Qt widget themes are not reproduced.");
             });
         }
@@ -2268,7 +2362,13 @@ impl Gui {
         }
         ui.add_space(18.);
         ui.horizontal_wrapped(|ui| {
-            if crate::design::primary(ui, "Save settings").clicked() {
+            if ui
+                .add_enabled_ui(!self.busy && !self.workbench.active(), |ui| {
+                    crate::design::primary(ui, "Save settings")
+                })
+                .inner
+                .clicked()
+            {
                 let mut catalog = self.catalog.clone();
                 catalog.settings = self.settings.clone();
                 self.save_catalog(catalog);
@@ -2278,6 +2378,9 @@ impl Gui {
             }
         });
         ui.weak("Save settings to keep your preferences. Appearance previews immediately.");
+        if self.workbench.active() {
+            ui.small("You can adjust appearance now. Save becomes available when the current storage jobs finish.");
+        }
         ui.collapsing("Local configuration and privacy", |ui| {
             ui.label(format!("Settings: {}", self.path.display()));
             ui.label(format!(
@@ -2708,6 +2811,28 @@ impl Gui {
         self.wizard.as_ref().is_some_and(|wizard| wizard.busy)
     }
     pub(crate) fn poll(&mut self, ctx: &egui::Context) {
+        if let Some(rx) = &self.status_refresh {
+            match rx.try_recv() {
+                Ok((provider, config, result)) => {
+                    self.status_refresh = None;
+                    if provider == self.catalog.active
+                        && config == self.c
+                        && !self.status_cancel.load(Ordering::Relaxed)
+                    {
+                        self.status = result;
+                    } else {
+                        // A response belongs to the configuration that requested it.
+                        self.refresh_status();
+                    }
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.status_refresh = None;
+                    self.error =
+                        Some("The status worker stopped. Select Refresh now to retry.".into());
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
         if let Some(result) = self.folder_picker.poll() {
             let target = self.folder_picker_target.take();
             match result {
@@ -2862,6 +2987,7 @@ impl Gui {
                     }
                     self.editor = None;
                     self.wizard = None;
+                    self.status_cancel.store(true, Ordering::Relaxed);
                     self.c = catalog.active_config().clone();
                     self.settings = catalog.settings.clone();
                     self.catalog = catalog;
@@ -2910,6 +3036,7 @@ impl Gui {
                     }
                 }
                 Event::Closed => {
+                    self.status_cancel.store(true, Ordering::Relaxed);
                     self.closed = true;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
@@ -2943,14 +3070,28 @@ impl Gui {
 }
 impl Gui {
     pub(crate) fn active_work(&self) -> bool {
-        self.busy || self.workbench.active() || self.wizard.is_some()
+        self.busy
+            || self.workbench.active()
+            || self.status_refresh.is_some()
+            || self.wizard.is_some()
     }
     pub(crate) fn reset_theme(&mut self) {
         self.theme = Theme::new();
     }
     pub(crate) fn draw(&mut self, ctx: &egui::Context) {
-        self.theme
-            .apply(ctx, self.settings.appearance, self.settings.text_scale);
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::Num0)) {
+            self.settings.text_scale = 1.;
+        }
+        self.theme.apply(
+            ctx,
+            self.settings.appearance,
+            self.settings.text_scale,
+            if self.transparency_supported {
+                self.settings.background_opacity
+            } else {
+                1.
+            },
+        );
         self.poll(ctx);
         if self.hidden {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -2959,6 +3100,23 @@ impl Gui {
         if ctx.input(|i| i.viewport().close_requested()) && !self.closed {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.quit = true;
+        }
+        if ctx.screen_rect().width() < 560. || ctx.screen_rect().height() < 380. {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.heading("More space needed");
+                ui.label("Enlarge this window or reduce UI scale to show the full interface.");
+                if ui.button("Reset to 1× (Ctrl+0)").clicked() {
+                    self.settings.text_scale = 1.;
+                }
+                if self.workbench.active() {
+                    ui.label(self.workbench.status());
+                }
+            });
+            if self.quit {
+                self.modals(ctx);
+            }
+            ctx.request_repaint_after(Duration::from_millis(100));
+            return;
         }
         let modal = self.workbench.has_drafts()
             || self.mount_setup.is_some()
@@ -2973,7 +3131,15 @@ impl Gui {
             .exact_width(236.)
             .frame(
                 egui::Frame::none()
-                    .fill(ctx.style().visuals.extreme_bg_color)
+                    .fill({
+                        let color = ctx.style().visuals.extreme_bg_color;
+                        egui::Color32::from_rgba_unmultiplied(
+                            color.r(),
+                            color.g(),
+                            color.b(),
+                            ctx.style().visuals.panel_fill.a(),
+                        )
+                    })
                     .inner_margin(16.),
             )
             .show(ctx, |ui| {
@@ -3144,7 +3310,7 @@ impl Gui {
                             !self.busy
                                 && !modal
                                 && (!self.workbench.active()
-                                    || matches!(self.page, 0 | 1 | 2 | 4 | 8)),
+                                    || matches!(self.page, 0 | 1 | 2 | 4 | 6 | 8)),
                             |ui| match self.page {
                                 0 => self.overview(ui),
                                 1 => self.files(ui),

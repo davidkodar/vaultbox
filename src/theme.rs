@@ -60,7 +60,7 @@ impl Theme {
             system,
         }
     }
-    pub fn apply(&mut self, ctx: &egui::Context, choice: Appearance, scale: f32) {
+    pub fn apply(&mut self, ctx: &egui::Context, choice: Appearance, scale: f32, opacity: f32) {
         let force = ctx.zoom_factor() != scale;
         if !force && self.last.elapsed() < Duration::from_secs(1) {
             return;
@@ -80,7 +80,7 @@ impl Theme {
         };
         let system = self.system.load(Ordering::Relaxed);
         let signature = format!(
-            "{choice:?}:{palette:?}:{system}:{:?}:{scale}",
+            "{choice:?}:{palette:?}:{system}:{:?}:{scale}:{opacity}",
             ctx.system_theme()
         );
         if signature == self.signature && !force {
@@ -194,6 +194,14 @@ impl Theme {
         } else {
             egui::Theme::Light
         });
+        // Translucent workspace only: cards, controls and dialogs stay opaque.
+        let color = visuals.panel_fill;
+        visuals.panel_fill = Color32::from_rgba_unmultiplied(
+            color.r(),
+            color.g(),
+            color.b(),
+            (opacity * 255.).round() as u8,
+        );
         ctx.set_visuals(visuals);
         ctx.style_mut(|s| {
             s.spacing.item_spacing = egui::vec2(10., 10.);

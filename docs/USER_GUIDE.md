@@ -33,12 +33,23 @@ Backups opens on **Saved backups**, with separate tabs for Plans, Maintenance
 and Backup settings. Folder selection and exclusion patterns live in Backup
 settings. **Back up now…** opens the folder review before you start a backup.
 
+Status checks run independently in the background. The Files page shows a
+loading indicator and Cancel loading while connecting; navigation and appearance
+controls remain available. Saving configuration waits for storage jobs to finish.
+
 Activity combines retained jobs (including Running and Needs attention filters)
 with the Action history timeline. The compact status strip shows current work;
 **Details** expands diagnostic output when needed.
 
 Settings groups preferences into General, Appearance, Background and
-Notifications. Appearance previews immediately; **Save settings** persists
+Notifications. Appearance includes UI scale presets from **0.5× to 4×**
+(0.5×, 0.8×, 1×, 1.25×, 1.6×, 2×, 3×, 4×), plus a percentage slider.
+**Ctrl+0** restores the 1× preview if controls become hard to reach. Scaling is
+additional to the desktop's display scaling. Background opacity can be adjusted
+from 70–100% on transparent window surfaces. Workspace and sidebar backgrounds
+become translucent; text, cards and dialogs stay opaque. This is opt-in (100%
+by default). Blur and any additional window opacity are controlled by the desktop
+compositor; Vaultbox does not edit compositor configuration. Appearance previews immediately; **Save settings** persists
 preferences. Startup and the session schedule pause take effect immediately.
 
 | Page | Behavior |
