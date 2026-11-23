@@ -411,6 +411,57 @@ impl Workbench {
             completed: Vec::new(),
         }
     }
+    pub fn backup_overview(&self, ui: &mut egui::Ui, p: &Profile, paused: bool) {
+        let plans: Vec<_> = self
+            .plans
+            .items
+            .iter()
+            .filter(|plan| plan.provider_id == p.id)
+            .collect();
+        let enabled = plans.iter().filter(|plan| plan.enabled).count();
+        let warning = paused
+            || enabled == 0
+            || self.blocked
+            || self.plans_error.is_some()
+            || plans.iter().any(|plan| {
+                plan.enabled
+                    && plan_readiness_with_keyring(
+                        plan,
+                        p,
+                        paused,
+                        self.blocked,
+                        self.credentials.remembered(&plan.config.repository),
+                    )
+                    .0
+            });
+        let label = if paused {
+            "Schedules paused for this session".into()
+        } else if enabled == 0 {
+            "Automatic backups are off".into()
+        } else if warning {
+            "Backup plans need attention".into()
+        } else {
+            format!("{enabled} active backup plan(s)")
+        };
+        if warning {
+            ui.colored_label(ui.visuals().warn_fg_color, label);
+        } else {
+            ui.label(label);
+        }
+        if let Some(job) = self.journal.jobs.iter().rev().find(|j| {
+            j.provider_id == p.id
+                && j.config == p.config
+                && matches!(j.task, Task::Backup { .. })
+                && j.state == State::Succeeded
+        }) {
+            ui.small(format!(
+                "Last completed: {}",
+                history::local_timestamp(job.finished.unwrap_or_default())
+            ));
+        } else {
+            ui.small("Open Saved backups to discover existing recovery points.");
+        }
+    }
     pub fn backup_progress(&mut self, ui: &mut egui::Ui, p: &Profile) {
         let matches = |j: &&Job| {
             j.provider_id == p.id && j.config == p.config && matches!(j.task, Task::Backup { .. })
@@ -973,7 +1024,7 @@ impl Workbench {
                             let ctx = ctx.clone();
                             let title = format!("Vaultbox · {}", job.state.label());
                             let body = format!(
-                                "{} · {}. Open Jobs & transfers for details.",
+                                "{} · {}. Open Activity for details.",
                                 job.provider_name,
                                 job.task.label()
                             );
@@ -1109,10 +1160,19 @@ impl Workbench {
                 "Storage jobs are unavailable. Resolve the job-journal error before continuing.",
             );
         }
-        ui.label(if p.config.vault_enabled {
-            "Live drive · Your everyday files. Saved backups are browsed separately."
-        } else {
-            "Provider files · Vaultbox encryption is not enabled for this location."
+        ui.horizontal(|ui| {
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(18., 18.), egui::Sense::hover());
+            crate::design::icon(
+                ui,
+                rect,
+                crate::design::Icon::Shield,
+                ui.visuals().text_color(),
+            );
+            ui.weak(if p.config.vault_enabled {
+                "Live drive · Uses your configured rclone remote"
+            } else {
+                "Provider files · Vaultbox encryption not enabled"
+            });
         });
         let pending = self
             .journal
@@ -1157,33 +1217,6 @@ impl Workbench {
                 ),
             );
         }
-        ui.add_space(8.);
-        ui.horizontal_wrapped(|ui| {
-            if ui
-                .add_enabled(pending.is_none(), egui::Button::new("New folder…"))
-                .clicked()
-            {
-                self.compose(
-                    p,
-                    Task::Mkdir {
-                        path: self.browser.directory.clone(),
-                    },
-                );
-            }
-            if ui
-                .add_enabled(pending.is_none(), egui::Button::new("Upload file…"))
-                .clicked()
-            {
-                self.compose(
-                    p,
-                    Task::Upload {
-                        source: PathBuf::new(),
-                        directory: self.browser.directory.clone(),
-                    },
-                );
-            }
-        });
-        ui.separator();
         ui.horizontal_wrapped(|ui| {
             if ui
                 .add_enabled(pending.is_none(), egui::Button::new("Refresh folder"))
@@ -1227,7 +1260,42 @@ impl Workbench {
                 format!("All files / {}", self.browser.directory)
             });
         });
+        let compact_toolbar = ui.available_width() < 740.;
         ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(pending.is_none(), egui::Button::new("New folder…"))
+                .clicked()
+            {
+                self.compose(
+                    p,
+                    Task::Mkdir {
+                        path: self.browser.directory.clone(),
+                    },
+                );
+            }
+            if ui
+                .add_enabled(
+                    pending.is_none(),
+                    egui::Button::new(
+                        egui::RichText::new("Upload file…")
+                            .color(crate::theme::contrast(ui.visuals().selection.bg_fill)),
+                    )
+                    .fill(ui.visuals().selection.bg_fill),
+                )
+                .clicked()
+            {
+                self.compose(
+                    p,
+                    Task::Upload {
+                        source: PathBuf::new(),
+                        directory: self.browser.directory.clone(),
+                    },
+                );
+            }
+
+            if compact_toolbar {
+                ui.end_row();
+            }
             egui::Frame::group(ui.style())
                 .fill(ui.visuals().extreme_bg_color)
                 .inner_margin(8.)
@@ -1235,7 +1303,7 @@ impl Workbench {
                     ui.add(
                         egui::TextEdit::singleline(&mut self.browser.filter)
                             .hint_text("Search in this folder")
-                            .desired_width(260.)
+                            .desired_width(if compact_toolbar { 180. } else { 260. })
                             .frame(false),
                     );
                 });
@@ -1276,9 +1344,10 @@ impl Workbench {
         }
         let width = (ui.available_width() - ui.spacing().item_spacing.x * 3.).max(1.);
         let widths = [width * 0.46, width * 0.1, width * 0.16, width * 0.28];
-        let height = ui.spacing().interact_size.y;
+        let height = ui.spacing().interact_size.y.max(38.);
         let mut open = None;
         if !self.browser.items.is_empty() {
+            ui.separator();
             ui.horizontal(|ui| {
                 for (label, width) in ["Name", "Kind", "Size", "Modified"].into_iter().zip(widths) {
                     file_cell(
@@ -1296,7 +1365,7 @@ impl Workbench {
                     &self.browser.filter,
                     self.browser.order as u8,
                 ))
-                .max_height((ui.available_height() - 180.).clamp(200., 480.))
+                .max_height((ui.available_height() - 100.).clamp(240., 560.))
                 .show_rows(ui, height, visible.len(), |ui, rows| {
                     if pending.is_some() {
                         ui.disable();
@@ -1305,19 +1374,61 @@ impl Workbench {
                     for row in rows {
                         let item = &self.browser.items[visible[row]];
                         ui.push_id(&item.path, |ui| {
+                            let selected = self
+                                .browser
+                                .selected
+                                .as_ref()
+                                .is_some_and(|s| s.path == item.path);
+                            let rect = egui::Rect::from_min_size(
+                                ui.cursor().min,
+                                egui::vec2(ui.available_width(), height),
+                            );
+                            if selected || row % 2 == 0 {
+                                ui.painter().rect_filled(
+                                    rect,
+                                    3.,
+                                    if selected {
+                                        ui.visuals().selection.bg_fill.gamma_multiply(0.22)
+                                    } else {
+                                        ui.visuals().panel_fill
+                                    },
+                                );
+                            }
                             ui.horizontal(|ui| {
-                                let response = file_cell(
-                                    ui,
-                                    [widths[0], height],
-                                    egui::SelectableLabel::new(
-                                        self.browser
-                                            .selected
-                                            .as_ref()
-                                            .is_some_and(|s| s.path == item.path),
-                                        &item.name,
-                                    ),
-                                )
-                                .on_hover_text(&item.name);
+                                let response = ui
+                                    .allocate_ui_with_layout(
+                                        egui::vec2(widths[0], height),
+                                        egui::Layout::left_to_right(egui::Align::Center),
+                                        |ui| {
+                                            let (rect, _) = ui.allocate_exact_size(
+                                                egui::vec2(20., 20.),
+                                                egui::Sense::hover(),
+                                            );
+                                            crate::design::icon(
+                                                ui,
+                                                rect,
+                                                if item.is_dir {
+                                                    crate::design::Icon::Folder
+                                                } else {
+                                                    crate::design::Icon::File
+                                                },
+                                                ui.visuals().text_color(),
+                                            );
+                                            file_cell(
+                                                ui,
+                                                [(widths[0] - 30.).max(1.), height],
+                                                egui::SelectableLabel::new(
+                                                    self.browser
+                                                        .selected
+                                                        .as_ref()
+                                                        .is_some_and(|s| s.path == item.path),
+                                                    &item.name,
+                                                ),
+                                            )
+                                        },
+                                    )
+                                    .inner
+                                    .on_hover_text(&item.name);
                                 if response.clicked() {
                                     self.browser.selected = Some(item.clone());
                                 }
@@ -1349,7 +1460,8 @@ impl Workbench {
                                 file_cell(
                                     ui,
                                     [widths[3], height],
-                                    egui::Label::new(&item.mod_time).truncate(),
+                                    egui::Label::new(crate::design::timestamp(&item.mod_time))
+                                        .truncate(),
                                 )
                                 .on_hover_text(&item.mod_time);
                             });
@@ -1360,7 +1472,7 @@ impl Workbench {
         if self.browser.items.is_empty() {
             egui::Frame::group(ui.style()).show(ui, |ui| {
                 ui.set_min_width((ui.available_width() - 16.).max(0.));
-                ui.add_space(44.);
+                ui.add_space(64.);
                 ui.vertical_centered(|ui| {
                     ui.heading(if pending.is_some() {
                         "Waiting for folder contents…"
@@ -1376,7 +1488,7 @@ impl Workbench {
                         }
                     }
                 });
-                ui.add_space(44.);
+                ui.add_space(64.);
             });
         } else if visible.is_empty() {
             ui.label("No items match this filter.");
@@ -1573,7 +1685,9 @@ impl Workbench {
             ui.label("No backup plan is configured for this provider. A manual snapshot is not a schedule.");
             ui.label("Choose source folders here, or open Saved backups, select a snapshot and choose Create plan from this backup.");
         }
-        ui.small("Schedules run inside Vaultbox while it is running. Enable Start at login in Settings for automatic startup; no separate restic daemon is required.");
+        ui.collapsing("How scheduling works", |ui| {
+            ui.label("Schedules run while Vaultbox is running, including in the background. Enable Start at login in Settings for automatic startup.");
+        });
         if ui
             .add_enabled(
                 self.plan_edit.is_none() && self.plan_remove.is_none(),
@@ -1593,41 +1707,43 @@ impl Workbench {
             ui.colored_label(ui.visuals().error_fg_color, error);
             return;
         }
-        ui.horizontal(|ui| {
-            ui.add(
-                egui::TextEdit::singleline(&mut self.plan_name)
-                    .hint_text("Plan name, for example Documents"),
-            );
-            if ui
-                .add_enabled(
-                    !self.blocked && !folders.is_empty() && !self.plan_name.trim().is_empty(),
-                    egui::Button::new("Create from selected folders"),
-                )
-                .clicked()
-            {
-                let mut plan = crate::plans::Plan {
-                    id: jobs::id(),
-                    name: self.plan_name.trim().into(),
-                    provider_id: p.id.clone(),
-                    config: p.config.clone(),
-                    folders: folders.to_vec(),
-                    interval_hours: 24,
-                    enabled: false,
-                    next_due: 0,
-                    retention: crate::plans::Retention::default(),
-                };
-                plan.advance(history::now());
-                match plan.validate() {
-                    Ok(()) => {
-                        let mut next = self.plans.clone();
-                        next.items.push(plan.clone());
-                        if self.commit_plans(next, "Create backup plan", &plan) {
-                            self.plan_name.clear();
+        ui.collapsing("Create a backup plan", |ui| {
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.plan_name)
+                        .hint_text("Plan name, for example Documents"),
+                );
+                if ui
+                    .add_enabled(
+                        !self.blocked && !folders.is_empty() && !self.plan_name.trim().is_empty(),
+                        egui::Button::new("Create from selected folders"),
+                    )
+                    .clicked()
+                {
+                    let mut plan = crate::plans::Plan {
+                        id: jobs::id(),
+                        name: self.plan_name.trim().into(),
+                        provider_id: p.id.clone(),
+                        config: p.config.clone(),
+                        folders: folders.to_vec(),
+                        interval_hours: 24,
+                        enabled: false,
+                        next_due: 0,
+                        retention: crate::plans::Retention::default(),
+                    };
+                    plan.advance(history::now());
+                    match plan.validate() {
+                        Ok(()) => {
+                            let mut next = self.plans.clone();
+                            next.items.push(plan.clone());
+                            if self.commit_plans(next, "Create backup plan", &plan) {
+                                self.plan_name.clear();
+                            }
                         }
+                        Err(e) => self.error = Some(e.to_string()),
                     }
-                    Err(e) => self.error = Some(e.to_string()),
                 }
-            }
+            });
         });
         for index in 0..self.plans.items.len() {
             if self.plans.items[index].provider_id != p.id {
@@ -1791,9 +1907,11 @@ impl Workbench {
     pub fn restores(&mut self, ui: &mut egui::Ui, p: &Profile) {
         self.provider(p);
         ui.heading("Saved backups");
-        ui.label("Browse backups from this repository, including those created from the command line or another backup tool using restic.");
-        ui.label("Browsing here needs no mount. Files are decrypted locally when restored to a destination you choose.");
-        ui.small("Jobs shows operations run by Vaultbox; this list shows the backups actually stored in the repository.");
+        ui.weak("Recovery points stored in this repository, including backups made with the restic CLI.");
+        ui.collapsing("About browsing and restoring", |ui| {
+            ui.label("Browse without mounting. Files are decrypted locally when restored to a destination you choose.");
+            ui.label("Activity shows Vaultbox operations; this list shows the backups actually stored in the repository.");
+        });
         let pending = self
             .journal
             .jobs
@@ -1857,13 +1975,19 @@ impl Workbench {
                     ui.disable();
                 }
                 for s in &self.browser.snapshots {
-                    if ui
-                        .selectable_label(
-                            self.browser.snapshot == s.id,
-                            format!("{}   {}   {}", s.time, s.hostname, s.short_id),
-                        )
-                        .on_hover_text(s.paths.join("\n"))
-                        .clicked()
+                    if crate::design::nav(
+                        ui,
+                        &format!(
+                            "{} · {} · {}",
+                            crate::design::timestamp(&s.time),
+                            s.hostname,
+                            s.short_id
+                        ),
+                        crate::design::Icon::Backup,
+                        self.browser.snapshot == s.id,
+                    )
+                    .on_hover_text(s.paths.join("\n"))
+                    .clicked()
                     {
                         browse = Some(s.id.clone());
                     }
@@ -2058,9 +2182,11 @@ impl Workbench {
         }
         ui.small("Restores preserve snapshot paths inside a new folder and verify restored data. Existing destinations are rejected. Failed or cancelled restores retain partial data for inspection.");
     }
+    pub fn filter_jobs(&mut self, state: u8) {
+        self.job_filter.state = state;
+    }
     pub fn jobs(&mut self, ui: &mut egui::Ui, p: &Profile) {
-        ui.heading("Jobs & transfers");
-        ui.label("One storage job at a time. Interrupted work is never replayed automatically.");
+        ui.weak("Live progress and retained jobs. Filter by storage, source or result.");
         ui.horizontal_wrapped(|ui| {
             egui::ComboBox::from_id_salt("jobs-provider-filter")
                 .selected_text(if self.job_filter.selected_provider {

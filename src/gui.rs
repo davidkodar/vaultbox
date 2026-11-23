@@ -645,7 +645,7 @@ pub fn launch(
         Some("plans") => 1,
         Some("restore") => 2,
         Some("maintenance") => 3,
-        _ => 0,
+        _ => 2,
     };
     app.host = Some(host);
     app.hidden = page_name == Some("background");
@@ -694,6 +694,9 @@ pub(crate) struct Gui {
     status: Status,
     page: usize,
     backup_section: usize,
+    settings_section: usize,
+    activity_section: usize,
+    show_output: bool,
     security_detail: Option<SecuritySection>,
     busy: bool,
     notice: String,
@@ -983,7 +986,10 @@ impl Gui {
             cancel,
             status: Status::default(),
             page: 0,
-            backup_section: 0,
+            backup_section: 2,
+            settings_section: 0,
+            activity_section: 0,
+            show_output: false,
             security_detail: None,
             busy: false,
             notice: "Ready".into(),
@@ -1088,16 +1094,35 @@ impl Gui {
         }
     }
     fn heading(ui: &mut egui::Ui, title: &str, subtitle: &str) {
-        ui.label(RichText::new(title).size(28.).strong());
-        ui.label(RichText::new(subtitle).color(ui.visuals().weak_text_color()));
-        ui.add_space(16.);
+        use crate::design::Icon;
+        let icon = match title {
+            "Files" => Icon::Folder,
+            "Backups" => Icon::Backup,
+            "Settings" => Icon::Settings,
+            "Activity" => Icon::Activity,
+            "Connection & security" => Icon::Shield,
+            _ => Icon::Storage,
+        };
+        ui.horizontal(|ui| {
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(38., 44.), egui::Sense::hover());
+            crate::design::icon(ui, rect.shrink(3.), icon, ui.visuals().text_color());
+            ui.add_space(8.);
+            ui.vertical(|ui| {
+                ui.label(RichText::new(title).size(28.).strong());
+                ui.label(RichText::new(subtitle).color(ui.visuals().weak_text_color()));
+            });
+        });
+        ui.add_space(20.);
     }
     fn card(ui: &mut egui::Ui, body: impl FnOnce(&mut egui::Ui)) {
         egui::Frame::group(ui.style())
             .fill(ui.visuals().faint_bg_color)
             .inner_margin(16.)
             .rounding(8.)
-            .show(ui, body);
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                body(ui);
+            });
     }
     fn overview(&mut self, ui: &mut egui::Ui) {
         Self::heading(ui, &self.c.name, "Storage overview");
@@ -1108,7 +1133,10 @@ impl Gui {
             ui.label(if self.status.checked == 0 {
                 "Not checked yet".into()
             } else {
-                format!("Last checked {}", history::timestamp(self.status.checked))
+                format!(
+                    "Last checked {}",
+                    history::local_timestamp(self.status.checked)
+                )
             });
         });
         ui.add_space(8.);
@@ -1165,32 +1193,39 @@ impl Gui {
                     }
                     SpacePressure::Normal => {}
                 }
-                ui.small("Warnings use the last reported available capacity: low at 10%, very low at 5%. Capacity may be shared with other apps and accounts.");
             }
-            ui.label(
+            ui.collapsing("How capacity is measured", |ui| { ui.label(
                 RichText::new(if self.catalog.settings.binary_units {
                     "Binary units: 1 GiB = 1,073,741,824 bytes. 1 TiB = 1,024 GiB."
                 } else {
-                    "Decimal units: 1 GB = 1,000,000,000 bytes. 1 TB = 1,000 GB."
+                    "Decimal units: 1 GB = 1,000,000,000 bytes. 1 TB = 1,000 GB. Capacity is shared by files, backups and other apps."
                 })
                 .small()
                 .color(ui.visuals().weak_text_color()),
-            );
+            ); });
         });
         if !self.status.errors.is_empty() {
             Self::card(ui, |ui| {
-                ui.colored_label(ui.visuals().warn_fg_color, "Some status checks failed");
-                for error in &self.status.errors {
-                    ui.label(error);
-                }
-                if ui.button("View connection checks").clicked() {
-                    self.page = 5;
-                }
+                ui.horizontal_wrapped(|ui| {
+                    ui.colored_label(
+                        ui.visuals().warn_fg_color,
+                        format!("{} status checks need attention", self.status.errors.len()),
+                    );
+                    if ui.button("Review connection").clicked() {
+                        self.page = 5;
+                    }
+                });
+                ui.collapsing("Show check errors", |ui| {
+                    for error in &self.status.errors {
+                        ui.label(error);
+                    }
+                });
             });
         }
         ui.add_space(8.);
         ui.columns(2, |cols| {
             Self::card(&mut cols[0], |ui| {
+                ui.set_min_height(154.);
                 ui.heading("Live files");
                 ui.label(if self.c.vault_enabled {
                     mount_label(self.status.vault)
@@ -1201,21 +1236,26 @@ impl Gui {
                     "Mount service: {}",
                     self.status.service.as_deref().unwrap_or("Unavailable")
                 ));
-                if ui
-                    .add_enabled(self.c.vault_enabled, egui::Button::new("Open vault"))
-                    .clicked()
-                {
-                    self.start(Action::Open(self.c.vault_mount.clone()));
+                if crate::design::primary(ui, "Browse files").clicked() {
+                    self.page = 1;
                 }
             });
             Self::card(&mut cols[1], |ui| {
+                ui.set_min_height(154.);
                 ui.heading("Backups");
                 ui.label(if self.c.backup_enabled {
-                    mount_label(self.status.backup)
+                    "Encrypted recovery points"
                 } else {
                     "Not configured"
                 });
-                ui.label("Encrypted, versioned recovery points");
+                let profile = self
+                    .catalog
+                    .profiles
+                    .iter()
+                    .find(|p| p.id == self.catalog.active)
+                    .unwrap();
+                self.workbench
+                    .backup_overview(ui, profile, self.schedules_paused);
                 if ui.button("Manage backups").clicked() {
                     self.page = 2;
                 }
@@ -1234,8 +1274,20 @@ impl Gui {
         if recent.is_empty() {
             ui.label("No recorded actions yet. Your first operation will appear here.");
         }
-        for e in recent {
-            self.entry(ui, &e);
+        if !recent.is_empty() {
+            Self::card(ui, |ui| {
+                for e in recent {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.strong(&e.action);
+                        ui.weak(&e.source);
+                        ui.label(&e.outcome);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.small(history::local_timestamp(e.time));
+                        });
+                    });
+                    ui.separator();
+                }
+            });
         }
         if ui.button("View all activity").clicked() {
             self.page = 4;
@@ -1272,12 +1324,14 @@ impl Gui {
             "Files",
             &format!("Browse and manage files on {}", self.c.name),
         );
+        Self::card(ui, |ui| self.workbench.files(ui, &profile));
+        ui.add_space(12.);
         ui.horizontal_wrapped(|ui| {
             if self.c.vault_enabled {
                 ui.label(if self.status.vault == Some(true) {
-                    "Available in your file manager"
+                    "Drive connected"
                 } else {
-                    "Browse here without mounting a drive"
+                    "Drive not mounted"
                 });
                 if ui
                     .add_enabled(
@@ -1294,9 +1348,7 @@ impl Gui {
                 self.backup_section = 2;
             }
         });
-        ui.add_space(12.);
-        self.workbench.files(ui, &profile);
-        ui.add_space(20.);
+        ui.add_space(16.);
         if !self.c.vault_enabled {
             return;
         }
@@ -1358,7 +1410,7 @@ impl Gui {
                     ui.label(format!("Queued: {} · Uploading: {}",stats.disk_cache.uploads_queued,stats.disk_cache.uploads_in_progress));
                     ui.label(format!("Local cache: {} · Errored files: {}",format_bytes(Some(stats.disk_cache.bytes_used),self.settings.binary_units),stats.disk_cache.errored_files));
                     if stats.disk_cache.out_of_space {ui.colored_label(ui.visuals().error_fg_color,"The local cache is out of space.");}
-                    ui.small(format!("Checked {}. Stop and restart recheck queued uploads. Close applications writing to the drive first; open writers are not reported by this API.",history::timestamp(self.status.checked)));
+                    ui.small(format!("Checked {}. Stop and restart recheck queued uploads. Close applications writing to the drive first; open writers are not reported by this API.",history::local_timestamp(self.status.checked)));
                 } else {
                     ui.label("Pending uploads: unavailable");
                     if let Some(error)=&self.status.mount_cache_error{ui.small(error);}
@@ -1409,19 +1461,29 @@ impl Gui {
             "Select folders to protect, inspect snapshots, and recover files.",
         );
         ui.horizontal_wrapped(|ui| {
-            for (index, label) in ["Back up", "Plans", "Saved backups", "Maintenance"]
-                .iter()
-                .enumerate()
-            {
-                ui.selectable_value(&mut self.backup_section, index, *label);
+            for (index, label) in [
+                (2, "Saved backups"),
+                (1, "Plans"),
+                (3, "Maintenance"),
+                (0, "Backup settings"),
+            ] {
+                ui.selectable_value(&mut self.backup_section, index, label);
             }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if crate::design::primary(ui, "Back up now…")
+                    .on_hover_text("Review your source folders before starting a backup")
+                    .clicked()
+                {
+                    self.backup_section = 0;
+                }
+            });
         });
         ui.separator();
-        self.workbench.backup_access(ui, &profile);
+        Self::card(ui, |ui| self.workbench.backup_access(ui, &profile));
         ui.add_space(8.);
         self.workbench.backup_progress(ui, &profile);
         if self.backup_section == 2 {
-            self.workbench.restores(ui, &profile);
+            Self::card(ui, |ui| self.workbench.restores(ui, &profile));
             return;
         }
         if self.backup_section == 1 {
@@ -1515,6 +1577,7 @@ impl Gui {
                 });
             });
             ui.add_space(10.);
+            ui.collapsing("Excluded files and folders", |ui| self.exclusions(ui));
             ui.horizontal_wrapped(|ui| {
                 if ui.button("Create or manage backup plans").clicked() {
                     self.backup_section = 1;
@@ -1619,12 +1682,41 @@ impl Gui {
             }
         });
     }
-    fn activity(&mut self, ui: &mut egui::Ui) {
+    fn activity_hub(&mut self, ui: &mut egui::Ui) {
         Self::heading(
             ui,
             "Activity",
-            "One timeline for manual actions and automatic backups.",
+            "Transfers, backups and actions across your storage.",
         );
+        ui.horizontal_wrapped(|ui| {
+            for (index, label) in ["All jobs", "Running", "Needs attention", "Action history"]
+                .iter()
+                .enumerate()
+            {
+                if ui
+                    .selectable_value(&mut self.activity_section, index, *label)
+                    .clicked()
+                    && index < 3
+                {
+                    self.workbench.filter_jobs(index as u8);
+                }
+            }
+        });
+        ui.separator();
+        if self.activity_section < 3 {
+            let p = self
+                .catalog
+                .profiles
+                .iter()
+                .find(|p| p.id == self.catalog.active)
+                .unwrap()
+                .clone();
+            self.workbench.jobs(ui, &p);
+        } else {
+            self.activity(ui);
+        }
+    }
+    fn activity(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
             if ui.button("Reload history").clicked() {
                 match history::load(&self.history_path) {
@@ -1681,6 +1773,12 @@ impl Gui {
             "Connection & security",
             &format!("Protection and connection health for {}", self.c.name),
         );
+        ui.horizontal(|ui| {
+            if ui.button("Manage storage accounts").clicked() {
+                self.page = 7;
+            }
+        });
+        ui.add_space(8.);
         if self.c.backup_enabled {
             let profile = self
                 .catalog
@@ -1752,7 +1850,7 @@ impl Gui {
                         let mut report = format!(
                             "Vaultbox connection report — {}\nChecked: {}\n",
                             self.c.name,
-                            history::timestamp(self.status.checked)
+                            history::local_timestamp(self.status.checked)
                         );
                         if let Some(details) = &self.status.service_details {
                             report.push_str(&details.report());
@@ -1773,7 +1871,7 @@ impl Gui {
                         ui.label(
                             RichText::new(format!(
                                 "Checked {}",
-                                history::timestamp(self.status.checked)
+                                history::local_timestamp(self.status.checked)
                             ))
                             .small()
                             .color(ui.visuals().weak_text_color()),
@@ -2007,127 +2105,170 @@ impl Gui {
             "Settings",
             "Preferences for this installation of Vaultbox.",
         );
-        Self::card(ui, |ui| {
-            ui.heading("Appearance");
-            egui::ComboBox::from_id_salt("appearance")
-                .selected_text(appearance_name(self.settings.appearance))
-                .show_ui(ui, |ui| {
-                    for a in [
-                        Appearance::Automatic,
-                        Appearance::System,
-                        Appearance::Light,
-                        Appearance::Dark,
-                    ] {
-                        ui.selectable_value(&mut self.settings.appearance, a, appearance_name(a));
+        ui.horizontal_wrapped(|ui| {
+            for (index, label) in ["General", "Appearance", "Background", "Notifications"]
+                .iter()
+                .enumerate()
+            {
+                ui.selectable_value(&mut self.settings_section, index, *label);
+            }
+        });
+        ui.separator();
+        ui.add_space(12.);
+        if self.settings_section == 1 {
+            Self::card(ui, |ui| {
+                ui.heading("Appearance");
+                egui::ComboBox::from_id_salt("appearance")
+                    .selected_text(appearance_name(self.settings.appearance))
+                    .show_ui(ui, |ui| {
+                        for a in [
+                            Appearance::Automatic,
+                            Appearance::System,
+                            Appearance::Light,
+                            Appearance::Dark,
+                        ] {
+                            ui.selectable_value(
+                                &mut self.settings.appearance,
+                                a,
+                                appearance_name(a),
+                            );
+                        }
+                    });
+                ui.label(format!("Currently using: {}", self.theme.source));
+                ui.add(
+                    egui::Slider::new(&mut self.settings.text_scale, 0.8..=1.6)
+                        .text("Interface scale"),
+                );
+                ui.label("Automatic follows the active Omarchy palette. Other desktops use the appearance portal or window-system light/dark preference; arbitrary GTK/Qt widget themes are not reproduced.");
+            });
+        }
+        if self.settings_section == 2 {
+            Self::card(ui, |ui| {
+                ui.heading("Background");
+                ui.horizontal_wrapped(|ui| {
+                    ui.strong(if self.startup_enabled {
+                        "Login startup: enabled"
+                    } else {
+                        "Login startup: disabled"
+                    });
+                    if ui
+                        .add_enabled(
+                            self.startup_error.is_none(),
+                            egui::Button::new(if self.startup_enabled {
+                                "Disable login startup"
+                            } else {
+                                "Enable login startup"
+                            }),
+                        )
+                        .clicked()
+                        && let Some(setup) = self.startup.clone()
+                    {
+                        self.start(Action::Startup(
+                            Box::new(setup),
+                            !self.startup_enabled,
+                            self.startup_revision.clone(),
+                        ));
+                    }
+                    if ui.button("Refresh startup status").clicked() {
+                        self.refresh_startup();
                     }
                 });
-            ui.label(format!("Currently using: {}", self.theme.source));
-            ui.add(
-                egui::Slider::new(&mut self.settings.text_scale, 0.8..=1.6).text("Interface scale"),
-            );
-            ui.label("Automatic follows the active Omarchy palette. Other desktops use the appearance portal or window-system light/dark preference; arbitrary GTK/Qt widget themes are not reproduced.");
-        });
-        Self::card(ui, |ui| {
-            ui.heading("Background and notifications");
-            ui.horizontal_wrapped(|ui| {
-                ui.strong(if self.startup_enabled {
-                    "Login startup: enabled"
-                } else {
-                    "Login startup: disabled"
-                });
-                if ui
-                    .add_enabled(
-                        self.startup_error.is_none(),
-                        egui::Button::new(if self.startup_enabled {
-                            "Disable login startup"
-                        } else {
-                            "Enable login startup"
-                        }),
-                    )
-                    .clicked()
-                    && let Some(setup) = self.startup.clone()
-                {
-                    self.start(Action::Startup(
-                        Box::new(setup),
-                        !self.startup_enabled,
-                        self.startup_revision.clone(),
-                    ));
+                ui.small("Starts Vaultbox without a window after you sign in. Takes effect immediately; other preferences use Save settings.");
+                if let Some(error) = &self.startup_error {
+                    ui.colored_label(ui.visuals().error_fg_color, error);
                 }
-                if ui.button("Refresh startup status").clicked() {
-                    self.refresh_startup();
+
+                ui.label(
+                    "Closing the window asks whether to quit or keep running in the background.",
+                );
+                ui.checkbox(
+                    &mut self.schedules_paused,
+                    "Pause scheduled backups for this session",
+                );
+                ui.label("Reopen using the tray icon or launcher. Quit Vaultbox explicitly to stop the resident app. Existing transfers continue while schedules are paused.");
+                if let Some(error) = self.host.as_ref().and_then(|h| h.tray_error.as_ref()) {
+                    ui.colored_label(ui.visuals().warn_fg_color, error);
+                }
+                if ui.button("Quit Vaultbox…").clicked() {
+                    self.quit = true;
                 }
             });
-            ui.small("Starts Vaultbox without a window after you sign in. Takes effect immediately; other preferences use Save settings.");
-            if let Some(error) = &self.startup_error {
-                ui.colored_label(ui.visuals().error_fg_color, error);
-            }
-
-            ui.label("Closing the window asks whether to quit or keep running in the background.");
-            ui.checkbox(
-                &mut self.schedules_paused,
-                "Pause scheduled backups for this session",
-            );
-            ui.label("Reopen using the tray icon or launcher. Quit Vaultbox explicitly to stop the resident app. Existing transfers continue while schedules are paused.");
-            if let Some(error) = self.host.as_ref().and_then(|h| h.tray_error.as_ref()) {
-                ui.colored_label(ui.visuals().warn_fg_color, error);
-            }
-            if ui.button("Quit Vaultbox…").clicked() {
-                self.quit = true;
-            }
-
-            ui.checkbox(
-                &mut self.settings.notifications,
-                "Desktop notifications when storage jobs finish",
-            );
-            ui.small("Notifications show the provider and operation, without paths or error details. Requires notify-send and a desktop notification service.");
-        });
-        Self::card(ui, |ui| {
-            ui.heading("Storage display");
-            ui.radio_value(
-                &mut self.settings.binary_units,
-                false,
-                "Decimal · GB / TB (1 GB = 1,000,000,000 bytes)",
-            );
-            ui.radio_value(
-                &mut self.settings.binary_units,
-                true,
-                "Binary · GiB / TiB (1 GiB = 1,073,741,824 bytes)",
-            );
-            ui.add(
-                egui::Slider::new(&mut self.settings.refresh_seconds, 15..=3600)
-                    .text("Refresh interval in seconds")
-                    .logarithmic(true),
-            );
-        });
-        Self::card(ui, |ui| {
-            ui.heading("Opening files");
-            ui.radio_value(
-                &mut self.settings.file_manager,
-                "system".into(),
-                "System default file manager",
-            );
-            for app in &self.file_managers {
-                ui.radio_value(
-                    &mut self.settings.file_manager,
-                    format!("desktop:{}", app.id),
-                    &app.name,
+        }
+        if self.settings_section == 3 {
+            Self::card(ui, |ui| {
+                ui.heading("Notifications");
+                ui.checkbox(
+                    &mut self.settings.notifications,
+                    "Desktop notifications when storage jobs finish",
                 );
-            }
-            ui.radio_value(
-                &mut self.settings.file_manager,
-                "yazi".into(),
-                "Yazi in a terminal",
-            );
-            if self.settings.file_manager == "nautilus" {
-                ui.label("Saved legacy preference: Nautilus. Select System default or an installed app above to change it.");
-            }
-            ui.label("System default follows your desktop's folder association. An explicit selection applies only to Vaultbox.");
-            if ui.button("Refresh installed file managers").clicked() {
-                self.file_managers = vaultbox::file_manager::installed();
-            }
-        });
+                ui.small("Notifications show the provider and operation, without paths or error details. Requires notify-send and a desktop notification service.");
+            });
+        }
+        if self.settings_section == 0 {
+            Self::card(ui, |ui| {
+                ui.heading("Storage display");
+                ui.radio_value(
+                    &mut self.settings.binary_units,
+                    false,
+                    "Decimal · GB / TB (1 GB = 1,000,000,000 bytes)",
+                );
+                ui.radio_value(
+                    &mut self.settings.binary_units,
+                    true,
+                    "Binary · GiB / TiB (1 GiB = 1,073,741,824 bytes)",
+                );
+                ui.add(
+                    egui::Slider::new(&mut self.settings.refresh_seconds, 15..=3600)
+                        .text("Refresh interval in seconds")
+                        .logarithmic(true),
+                );
+            });
+            Self::card(ui, |ui| {
+                ui.heading("Opening files");
+                let selected = match self.settings.file_manager.as_str() {
+                    "system" => "System default file manager".to_owned(),
+                    "yazi" => "Yazi in a terminal".to_owned(),
+                    value => self
+                        .file_managers
+                        .iter()
+                        .find(|app| format!("desktop:{}", app.id) == value)
+                        .map(|app| app.name.clone())
+                        .unwrap_or_else(|| value.to_owned()),
+                };
+                egui::ComboBox::from_id_salt("preferred-file-manager")
+                    .selected_text(selected)
+                    .width(280.)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(
+                            &mut self.settings.file_manager,
+                            "system".into(),
+                            "System default file manager",
+                        );
+                        for app in &self.file_managers {
+                            ui.selectable_value(
+                                &mut self.settings.file_manager,
+                                format!("desktop:{}", app.id),
+                                &app.name,
+                            );
+                        }
+                        ui.selectable_value(
+                            &mut self.settings.file_manager,
+                            "yazi".into(),
+                            "Yazi in a terminal",
+                        );
+                    });
+                if self.settings.file_manager == "nautilus" {
+                    ui.label("Saved legacy preference: Nautilus. Select System default or an installed app above to change it.");
+                }
+                ui.label("System default follows your desktop's folder association. An explicit selection applies only to Vaultbox.");
+                if ui.button("Refresh installed file managers").clicked() {
+                    self.file_managers = vaultbox::file_manager::installed();
+                }
+            });
+        }
+        ui.add_space(18.);
         ui.horizontal_wrapped(|ui| {
-            if ui.button("Save settings").clicked() {
+            if crate::design::primary(ui, "Save settings").clicked() {
                 let mut catalog = self.catalog.clone();
                 catalog.settings = self.settings.clone();
                 self.save_catalog(catalog);
@@ -2136,11 +2277,14 @@ impl Gui {
                 self.settings = self.catalog.settings.clone();
             }
         });
-        ui.label(format!("Settings: {}", self.path.display()));
-        ui.label(format!(
-            "Private local activity: {}",
-            self.history_path.display()
-        ));
+        ui.weak("Save settings to keep your preferences. Appearance previews immediately.");
+        ui.collapsing("Local configuration and privacy", |ui| {
+            ui.label(format!("Settings: {}", self.path.display()));
+            ui.label(format!(
+                "Private local activity: {}",
+                self.history_path.display()
+            ));
+        });
     }
     fn providers(&mut self, ui: &mut egui::Ui) {
         Self::heading(
@@ -2612,7 +2756,7 @@ impl Gui {
                         _ => self.page,
                     };
                     match page.as_str() {
-                        "backups" => self.backup_section = 0,
+                        "backups" => self.backup_section = 2,
                         "plans" => self.backup_section = 1,
                         "restore" => self.backup_section = 2,
                         "maintenance" => self.backup_section = 3,
@@ -2826,194 +2970,195 @@ impl Gui {
             || self.remove.is_some()
             || self.wizard.is_some();
         egui::SidePanel::left("navigation")
-            .exact_width(218.)
+            .exact_width(236.)
+            .frame(
+                egui::Frame::none()
+                    .fill(ctx.style().visuals.extreme_bg_color)
+                    .inner_margin(16.),
+            )
             .show(ctx, |ui| {
-                ui.add_space(12.);
-                ui.heading(
-                    RichText::new("VAULTBOX")
-                        .size(22.)
-                        .color(ui.visuals().hyperlink_color),
-                );
-                ui.label(
-                    RichText::new("Private storage, in one place")
-                        .small()
-                        .color(ui.visuals().weak_text_color()),
-                );
-                ui.add_space(22.);
-                ui.label(RichText::new("STORAGE PROVIDERS").small().strong());
-                ui.add_enabled_ui(!self.busy && !modal && !self.workbench.active(), |ui| {
-                    egui::ScrollArea::vertical()
-                        .id_salt("providers-sidebar")
-                        .max_height(200.)
-                        .show(ui, |ui| {
-                            for p in self.catalog.profiles.clone() {
-                                let selected = p.id == self.catalog.active;
-                                if ui
-                                    .add_sized(
-                                        [198., 40.],
-                                        egui::SelectableLabel::new(
-                                            selected,
-                                            RichText::new(&p.config.name).color(if selected {
-                                                crate::theme::contrast(
-                                                    ui.visuals().selection.bg_fill,
-                                                )
-                                            } else {
-                                                ui.visuals().text_color()
-                                            }),
-                                        ),
-                                    )
-                                    .on_hover_text(&p.config.vault_remote)
-                                    .clicked()
-                                    && !selected
+                use crate::design::{Icon, nav};
+                egui::ScrollArea::vertical()
+                    .id_salt("storage-navigation")
+                    .max_height((ui.available_height() - 190.).max(100.))
+                    .show(ui, |ui| {
+                        ui.add_space(8.);
+                        ui.heading(RichText::new("Vaultbox").size(25.).strong());
+                        ui.label(RichText::new("Your storage, together").small().weak());
+                        ui.add_space(26.);
+                        ui.label(RichText::new("STORAGE").small().weak());
+                        ui.add_enabled_ui(!self.busy && !modal && !self.workbench.active(), |ui| {
+                            egui::ScrollArea::vertical()
+                                .id_salt("providers-sidebar")
+                                .max_height(180.)
+                                .show(ui, |ui| {
+                                    for p in self.catalog.profiles.clone() {
+                                        let selected = p.id == self.catalog.active;
+                                        if nav(ui, &p.config.name, Icon::Storage, selected)
+                                            .clicked()
+                                            && !selected
+                                        {
+                                            let mut c = self.catalog.clone();
+                                            c.active = p.id;
+                                            self.save_catalog(c);
+                                            self.page = 0;
+                                        }
+                                    }
+                                });
+                            if nav(ui, "Add storage", Icon::Add, false).clicked() {
+                                self.new_provider();
+                            }
+                        });
+                        ui.add_space(18.);
+                        ui.separator();
+                        ui.add_space(8.);
+                        ui.add_enabled_ui(!modal, |ui| {
+                            for (page, label, icon) in [
+                                (0, "Overview", Icon::Overview),
+                                (1, "Files", Icon::Folder),
+                                (2, "Backups", Icon::Backup),
+                                (5, "Connection & security", Icon::Shield),
+                            ] {
+                                if nav(
+                                    ui,
+                                    label,
+                                    icon,
+                                    self.page == page
+                                        || (page == 2 && self.page == 3)
+                                        || (page == 5 && self.page == 7),
+                                )
+                                .clicked()
                                 {
-                                    let mut c = self.catalog.clone();
-                                    c.active = p.id;
-                                    self.save_catalog(c);
-                                    self.page = 0;
+                                    self.page = page;
                                 }
                             }
                         });
-                    if ui.button("Add provider").clicked() {
-                        self.new_provider();
-                    }
-                });
-                ui.add_space(16.);
-                ui.separator();
-                ui.label(RichText::new("SELECTED STORAGE").small().strong());
-                for (i, label) in [
-                    "Overview",
-                    "Files",
-                    "Backups",
-                    "Exclusions",
-                    "Activity",
-                    "Connection & security",
-                ]
-                .iter()
-                .enumerate()
-                {
-                    if ui
-                        .add_enabled(!modal, egui::SelectableLabel::new(self.page == i, *label))
-                        .clicked()
-                    {
-                        self.page = i;
-                    }
-                }
+                    });
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
-                    ui.label(
-                        RichText::new("Vaultbox 0.2 · local control")
-                            .small()
-                            .color(ui.visuals().weak_text_color()),
-                    );
-                    if ui
-                        .button("Quit Vaultbox")
-                        .on_hover_text("Choose whether to quit or keep running in the background")
-                        .clicked()
-                    {
+                    ui.label(RichText::new("Vaultbox · Private storage").small().weak());
+                    if nav(ui, "Quit Vaultbox", Icon::Quit, false).clicked() {
                         self.quit = true;
                     }
-                    ui.separator();
-                    if ui
-                        .selectable_label(self.page == 8, "Jobs & transfers")
-                        .clicked()
-                    {
-                        self.page = 8;
-                    }
-                    if ui.selectable_label(self.page == 6, "Settings").clicked() {
-                        self.page = 6;
-                    }
-                    if ui
-                        .selectable_label(self.page == 7, "Manage providers")
-                        .clicked()
-                    {
-                        self.page = 7;
-                    }
-                });
-            });
-        egui::TopBottomPanel::bottom("live-output")
-            .resizable(true)
-            .default_height(110.)
-            .min_height(42.)
-            .show(ctx, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    if self.busy {
-                        ui.spinner();
-                    }
-                    ui.strong(&self.notice);
-                    if self.workbench.active() {
-                        ui.spinner();
-                        ui.label(self.workbench.status());
-                        if ui.button("View jobs").clicked() {
+                    ui.add_enabled_ui(!modal, |ui| {
+                        if nav(ui, "Settings", Icon::Settings, self.page == 6).clicked() {
+                            self.page = 6;
+                        }
+                        if nav(ui, "Activity", Icon::Activity, matches!(self.page, 4 | 8)).clicked()
+                        {
                             self.page = 8;
                         }
-                    }
-                    if self.busy && ui.button("Cancel operation").clicked() {
-                        self.cancel.store(true, Ordering::Relaxed);
-                        self.notice = "Cancelling safely...".into();
-                    }
-                    if ui.button("Clear live output").clicked() {
-                        self.logs.clear();
-                    }
+                    });
+                    ui.separator();
                 });
-                egui::ScrollArea::vertical()
-                    .stick_to_bottom(true)
-                    .show(ui, |ui| {
-                        for line in &self.logs {
-                            ui.monospace(line);
+            });
+        egui::TopBottomPanel::bottom("operation-status")
+            .frame(
+                egui::Frame::none()
+                    .fill(ctx.style().visuals.panel_fill)
+                    .inner_margin(egui::Margin::symmetric(24., 8.)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    if self.busy || self.workbench.active() {
+                        ui.spinner();
+                    }
+                    ui.label(if self.workbench.active() {
+                        self.workbench.status()
+                    } else {
+                        self.notice.clone()
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .small_button(if self.show_output {
+                                "Hide details"
+                            } else {
+                                "Details"
+                            })
+                            .clicked()
+                        {
+                            self.show_output = !self.show_output;
+                        }
+                        if self.workbench.active() && ui.small_button("View activity").clicked() {
+                            self.page = 8;
+                        }
+                        if self.busy && ui.small_button("Cancel operation").clicked() {
+                            self.cancel.store(true, Ordering::Relaxed);
+                            self.notice = "Cancelling safely...".into();
                         }
                     });
-            });
-        egui::CentralPanel::default().show(ctx, |ui| {
-            egui::ScrollArea::vertical()
-                .id_salt(("main-scroll", self.page, &self.catalog.active))
-                .show(ui, |ui| {
-                    ui.add_space(10.);
-                    if let Some(error) = self.error.clone() {
-                        egui::Frame::group(ui.style())
-                            .inner_margin(12.)
-                            .show(ui, |ui| {
-                                ui.colored_label(
-                                    ui.visuals().error_fg_color,
-                                    RichText::new("Attention needed").strong(),
-                                );
-                                ui.label(&error);
-                                ui.horizontal(|ui| {
-                                    if ui.button("Copy error details").clicked() {
-                                        ui.output_mut(|o| o.copied_text = error.clone());
-                                    }
-                                    if ui.button("Dismiss").clicked() {
-                                        self.error = None;
-                                    }
-                                });
-                            });
-                        ui.add_space(8.);
-                    }
-                    ui.add_enabled_ui(
-                        !self.busy
-                            && !modal
-                            && (!self.workbench.active() || matches!(self.page, 1 | 2 | 8)),
-                        |ui| match self.page {
-                            0 => self.overview(ui),
-                            1 => self.files(ui),
-                            2 => self.backups(ui),
-                            3 => self.exclusions(ui),
-                            4 => self.activity(ui),
-                            5 => self.security(ui),
-                            6 => self.settings_page(ui),
-                            8 => {
-                                let p = self
-                                    .catalog
-                                    .profiles
-                                    .iter()
-                                    .find(|p| p.id == self.catalog.active)
-                                    .unwrap()
-                                    .clone();
-                                self.workbench.jobs(ui, &p);
-                            }
-                            _ => self.providers(ui),
-                        },
-                    );
                 });
-        });
+                if self.show_output {
+                    ui.separator();
+                    egui::ScrollArea::vertical()
+                        .id_salt("live-output-details")
+                        .max_height(160.)
+                        .stick_to_bottom(true)
+                        .show(ui, |ui| {
+                            if self.logs.is_empty() {
+                                ui.weak("No diagnostic output for this session.");
+                            }
+                            for line in &self.logs {
+                                ui.monospace(line);
+                            }
+                        });
+                    if ui.small_button("Clear output").clicked() {
+                        self.logs.clear();
+                    }
+                }
+            });
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::none()
+                    .fill(ctx.style().visuals.panel_fill)
+                    .inner_margin(28.),
+            )
+            .show(ctx, |ui| {
+                let content_width = ui.available_width();
+                egui::ScrollArea::vertical()
+                    .id_salt(("main-scroll", self.page, &self.catalog.active))
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.set_width(content_width);
+                        ui.add_space(10.);
+                        if let Some(error) = self.error.clone() {
+                            egui::Frame::group(ui.style())
+                                .inner_margin(12.)
+                                .show(ui, |ui| {
+                                    ui.colored_label(
+                                        ui.visuals().error_fg_color,
+                                        RichText::new("Attention needed").strong(),
+                                    );
+                                    ui.label(&error);
+                                    ui.horizontal(|ui| {
+                                        if ui.button("Copy error details").clicked() {
+                                            ui.output_mut(|o| o.copied_text = error.clone());
+                                        }
+                                        if ui.button("Dismiss").clicked() {
+                                            self.error = None;
+                                        }
+                                    });
+                                });
+                            ui.add_space(8.);
+                        }
+                        ui.add_enabled_ui(
+                            !self.busy
+                                && !modal
+                                && (!self.workbench.active()
+                                    || matches!(self.page, 0 | 1 | 2 | 4 | 8)),
+                            |ui| match self.page {
+                                0 => self.overview(ui),
+                                1 => self.files(ui),
+                                2 => self.backups(ui),
+                                3 => self.exclusions(ui),
+                                4 => self.activity_hub(ui),
+                                5 => self.security(ui),
+                                6 => self.settings_page(ui),
+                                8 => self.activity_hub(ui),
+                                _ => self.providers(ui),
+                            },
+                        );
+                    });
+            });
         let p = self
             .catalog
             .profiles

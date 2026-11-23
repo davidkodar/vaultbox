@@ -1,6 +1,7 @@
 mod account;
 mod background;
 mod credentials;
+mod design;
 mod dialog;
 mod file_picker;
 mod gui;

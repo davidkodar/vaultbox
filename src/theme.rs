@@ -144,6 +144,48 @@ impl Theme {
         if let Some(color) = get("selection").and_then(hex) {
             visuals.widgets.hovered.weak_bg_fill = color;
         }
+        // Keep the desktop hue while giving the workspace, cards and controls
+        // distinct surfaces. This also works for custom light Omarchy palettes.
+        let base = visuals.panel_fill;
+        let mix = |c: Color32, target: u8, amount: f32| {
+            Color32::from_rgb(
+                (c.r() as f32 * (1. - amount) + target as f32 * amount) as u8,
+                (c.g() as f32 * (1. - amount) + target as f32 * amount) as u8,
+                (c.b() as f32 * (1. - amount) + target as f32 * amount) as u8,
+            )
+        };
+        visuals.extreme_bg_color = mix(base, if dark { 0 } else { 255 }, 0.12);
+        visuals.panel_fill = mix(base, if dark { 255 } else { 0 }, 0.025);
+        visuals.window_fill = mix(base, if dark { 255 } else { 0 }, 0.065);
+        visuals.faint_bg_color = visuals.window_fill;
+        visuals.widgets.noninteractive.weak_bg_fill = mix(base, if dark { 255 } else { 0 }, 0.30);
+        let border = mix(base, if dark { 255 } else { 0 }, 0.18);
+        visuals.window_stroke = egui::Stroke::new(1_f32, border);
+        visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1_f32, border);
+        visuals.widgets.inactive.weak_bg_fill = mix(base, if dark { 255 } else { 0 }, 0.10);
+        visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1_f32, border);
+        visuals.widgets.hovered.weak_bg_fill = mix(base, if dark { 255 } else { 0 }, 0.18);
+        visuals.window_rounding = egui::Rounding::same(12.);
+        for widget in [
+            &mut visuals.widgets.inactive,
+            &mut visuals.widgets.hovered,
+            &mut visuals.widgets.active,
+        ] {
+            widget.rounding = egui::Rounding::same(6.);
+        }
+        // Let selected widgets use selection.stroke for their text. A global
+        // override forces light text even on a light desktop accent.
+        if let Some(foreground) = visuals.override_text_color.take() {
+            for widget in [
+                &mut visuals.widgets.noninteractive,
+                &mut visuals.widgets.inactive,
+                &mut visuals.widgets.hovered,
+                &mut visuals.widgets.active,
+                &mut visuals.widgets.open,
+            ] {
+                widget.fg_stroke.color = foreground;
+            }
+        }
         let backgrounds = [visuals.panel_fill, visuals.window_fill];
         visuals.error_fg_color = readable_status(visuals.error_fg_color, &backgrounds);
         visuals.warn_fg_color = readable_status(visuals.warn_fg_color, &backgrounds);
@@ -154,8 +196,17 @@ impl Theme {
         });
         ctx.set_visuals(visuals);
         ctx.style_mut(|s| {
-            s.spacing.item_spacing = egui::vec2(12., 12.);
-            s.spacing.button_padding = egui::vec2(16., 10.);
+            s.spacing.item_spacing = egui::vec2(10., 10.);
+            s.spacing.interact_size.y = 34.;
+            s.text_styles
+                .insert(egui::TextStyle::Body, egui::FontId::proportional(15.));
+            s.text_styles
+                .insert(egui::TextStyle::Button, egui::FontId::proportional(14.));
+            s.text_styles
+                .insert(egui::TextStyle::Heading, egui::FontId::proportional(22.));
+            s.text_styles
+                .insert(egui::TextStyle::Small, egui::FontId::proportional(12.));
+            s.spacing.button_padding = egui::vec2(14., 8.);
         });
         ctx.set_zoom_factor(scale);
     }

@@ -25,17 +25,30 @@ app selections use `gio launch`. Yazi uses `xdg-terminal-exec`. Desktop appearan
 ## Navigation
 
 The left sidebar lists configured storage providers. Selecting one scopes
-Overview, Files, Backups, Exclusions, Activity, and Connection & security to
-that provider. Global Jobs & transfers, Settings and Manage providers sit below those pages.
+Overview, Files, Backups and Connection & security to that provider.
+Activity, Settings and Quit Vaultbox are grouped at the bottom. Manage accounts
+from **Connection & security → Manage storage accounts**.
+
+Backups opens on **Saved backups**, with separate tabs for Plans, Maintenance
+and Backup settings. Folder selection and exclusion patterns live in Backup
+settings. **Back up now…** opens the folder review before you start a backup.
+
+Activity combines retained jobs (including Running and Needs attention filters)
+with the Action history timeline. The compact status strip shows current work;
+**Details** expands diagnostic output when needed.
+
+Settings groups preferences into General, Appearance, Background and
+Notifications. Appearance previews immediately; **Save settings** persists
+preferences. Startup and the session schedule pause take effect immediately.
 
 | Page | Behavior |
 | --- | --- |
 | Overview | Exact quota counters, explicit units, last-check timestamp, mount state and recent actions |
 | Files | Browse provider folders, upload/download files, create folders, move/rename and recoverably trash items; scan folder sizes; open or control an existing mount |
 | Backups | Select folders, run backups, browse snapshots, select paths for a verified restore to a new directory, and check repository structure |
-| Jobs & transfers | Persistent serial queue for file operations and restores, progress, cancellation, interrupted-job review and trash undo |
-| Exclusions | Edit/save/discard patterns; separately confirm destructive rewrite/prune |
-| Activity | Persistent action timeline filtered by provider, outcome and manual/automatic source |
+| Activity: jobs | Persistent serial queue for file operations and restores, progress, cancellation, interrupted-job review and trash undo |
+| Backup settings: exclusions | Edit/save/discard patterns; separately confirm destructive rewrite/prune |
+| Activity: action history | Persistent action timeline filtered by provider, outcome and manual/automatic source |
 | Connection & security | Tool checks, SSH configuration, key permissions, rclone crypt and host-verification checks |
 | Manage providers | Add, edit, select or remove provider profiles |
 | Settings | Appearance, interface scale, capacity units, refresh interval and file manager |
