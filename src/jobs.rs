@@ -223,6 +223,12 @@ pub struct Job {
     pub retention: Option<crate::retention::Preview>,
 }
 impl Job {
+    pub fn elapsed_seconds(&self, now: u64) -> Option<u64> {
+        let end = self
+            .finished
+            .or_else(|| (self.state == State::Running).then_some(now))?;
+        Some(end.saturating_sub(self.started?))
+    }
     pub fn needs_recovery(&self) -> bool {
         self.state == State::Interrupted && !self.recovery_reviewed && !self.task.read_only()
     }
@@ -529,7 +535,13 @@ mod tests {
                 retention: None,
             }],
         };
+        assert_eq!(j.jobs[0].elapsed_seconds(60), Some(60));
         j.save(&path).unwrap();
+        let mut recovered = Journal::load(&path).unwrap();
+        assert_eq!(recovered.jobs[0].elapsed_seconds(120), None);
+        recovered.jobs[0].state = State::Succeeded;
+        recovered.jobs[0].finished = Some(45);
+        assert_eq!(recovered.jobs[0].elapsed_seconds(120), Some(45));
         assert_eq!(
             Journal::load(&path).unwrap().jobs[0].state,
             State::Interrupted

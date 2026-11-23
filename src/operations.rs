@@ -201,20 +201,13 @@ impl Runtime<'_> {
         c
     }
     fn restic(&self) -> Command {
-        let mut config = self.config.clone();
-        if !self.password.is_empty() {
-            config.password_file = None;
-        }
-        let mut c = config.restic();
+        #[allow(unused_mut)]
+        let mut c = crate::repository_access::command(self.config, self.password);
         #[cfg(test)]
         c.arg("--no-cache");
-        if !self.password.is_empty() {
-            c.env_remove("RESTIC_PASSWORD_FILE")
-                .env_remove("RESTIC_PASSWORD_COMMAND")
-                .env("RESTIC_PASSWORD", self.password);
-        }
         c
     }
+
     fn root(&self) -> &str {
         if self.config.vault_enabled {
             &self.config.vault_remote

@@ -322,18 +322,9 @@ struct Worker {
 }
 impl Worker {
     fn restic(&self, p: &str) -> Command {
-        let mut config = self.c.clone();
-        if !p.is_empty() {
-            config.password_file = None;
-        }
-        let mut c = config.restic();
-        if !p.is_empty() {
-            c.env_remove("RESTIC_PASSWORD_FILE")
-                .env_remove("RESTIC_PASSWORD_COMMAND")
-                .env("RESTIC_PASSWORD", p);
-        }
-        c
+        crate::repository_access::command(&self.c, p)
     }
+
     fn run(&self, cmd: &mut Command) -> Result<()> {
         let tx = self.tx.clone();
         process::run(cmd, Duration::from_secs(86400), &self.cancel, move |s| {
@@ -432,36 +423,24 @@ impl Worker {
         }
     }
     fn action(&mut self, mut r: Request) -> Result<()> {
-        let needs_password = r.action.needs_password();
-        let repo = self.c.repository.clone();
-        let generation = self.credentials.generation(&repo);
-        if needs_password && r.password.is_empty() && self.credentials.available(&repo) {
-            r.password = match self.credentials.resolve(&repo, &self.cancel) {
-                Ok(secret) => secret,
-                Err(error) => {
-                    self.credentials.reject(&repo);
-                    return Err(error);
-                }
-            };
+        if !r.action.needs_password() {
+            return self.perform(r);
         }
-        let secret = Zeroizing::new(r.password.to_string());
-        let retention = r.retention;
-        let result = self.perform(r);
-        if needs_password {
-            if result.is_ok() {
-                if let Err(error) =
-                    self.credentials
-                        .validated(&repo, &secret, retention, generation, &self.cancel)
-                {
-                    let _ = self.tx.send(Event::Warning(format!(
-                        "Operation succeeded, but the password could not be remembered: {error}"
-                    )));
-                }
-            } else {
-                self.credentials.reject(&repo);
-            }
+        let access = crate::repository_access::Access::prepare(
+            &self.credentials,
+            &self.c.repository,
+            std::mem::take(&mut *r.password),
+            r.retention,
+        );
+        let cancel = self.cancel.clone();
+        let completed = access.run(&cancel, |password| {
+            r.password = Zeroizing::new(password.into());
+            self.perform(r)
+        })?;
+        if let Some(warning) = completed.warning {
+            let _ = self.tx.send(Event::Warning(warning));
         }
-        result
+        Ok(())
     }
     fn perform(&mut self, r: Request) -> Result<()> {
         let p = r.password.as_str();
@@ -701,7 +680,8 @@ pub(crate) struct Gui {
     activity_section: usize,
     show_output: bool,
     security_detail: Option<SecuritySection>,
-    busy: bool,
+    legacy_permit: Option<crate::execution::Permit>,
+    execution: crate::execution::Execution,
     notice: String,
     error: Option<String>,
     logs: VecDeque<String>,
@@ -726,7 +706,6 @@ pub(crate) struct Gui {
     cleanup: bool,
     confirmation: String,
     pub(crate) quit: bool,
-    quit_after_cancel: bool,
     pub(crate) closed: bool,
     editor: Option<Editor>,
     remove: Option<String>,
@@ -885,6 +864,7 @@ impl Gui {
         let cancel = Arc::new(AtomicBool::new(false));
         let repaint = ctx.clone();
         let workbench = crate::workbench::Workbench::new(history_path.with_file_name("jobs.json"));
+        let execution = workbench.execution();
         let mut worker = Worker {
             credentials: workbench.credentials.clone(),
             c: c.clone(),
@@ -998,7 +978,8 @@ impl Gui {
             activity_section: 0,
             show_output: false,
             security_detail: None,
-            busy: false,
+            legacy_permit: None,
+            execution,
             notice: "Ready".into(),
             error: error.or(exclude_error),
             logs: VecDeque::new(),
@@ -1023,7 +1004,6 @@ impl Gui {
             cleanup: false,
             confirmation: String::new(),
             quit: false,
-            quit_after_cancel: false,
             closed: false,
             editor: None,
             remove: None,
@@ -1055,10 +1035,15 @@ impl Gui {
             self.refresh_status();
             return;
         }
-        if self.busy || self.workbench.active() {
+        if self.legacy_permit.is_some() || self.workbench.active() {
             return;
         }
-        self.cancel.store(false, Ordering::Relaxed);
+        let Some(permit) = self
+            .execution
+            .acquire(self.cancel.clone(), matches!(action, Action::Shutdown))
+        else {
+            return;
+        };
         self.notice = action.label().into();
         self.refresh_after = matches!(
             action,
@@ -1077,26 +1062,33 @@ impl Gui {
         } else {
             self.password_prompt.retention
         };
-        match self.tx.send(Request{action,password:Zeroizing::new(password),automatic,retention}){Ok(())=>self.busy=true,Err(_)=>self.error=Some("Background worker stopped. Restart Vaultbox; inspect existing mounts before retrying.".into())}
+        let shutdown = matches!(action, Action::Shutdown);
+        match self.tx.send(Request {
+            action,
+            password: Zeroizing::new(password),
+            automatic,
+            retention,
+        }) {
+            Ok(()) => self.legacy_permit = Some(permit),
+            Err(_) => {
+                if shutdown {
+                    self.execution.keep_open();
+                    self.quit = false;
+                }
+                self.error = Some("Background worker stopped. Restart Vaultbox; inspect existing mounts before retrying.".into());
+            }
+        }
     }
     fn start(&mut self, action: Action) {
         if matches!(action, Action::Refresh) {
             self.refresh_status();
             return;
         }
-        if self.busy || self.pending.is_some() || self.workbench.active() {
+        if self.legacy_permit.is_some() || self.pending.is_some() || self.workbench.active() {
             return;
         }
         if action.needs_password()
-            && !self.workbench.credentials.available(&self.c.repository)
-            && !self.c.password_file.as_ref().is_some_and(|p| p.is_file())
-            && [
-                "RESTIC_PASSWORD",
-                "RESTIC_PASSWORD_FILE",
-                "RESTIC_PASSWORD_COMMAND",
-            ]
-            .iter()
-            .all(|k| std::env::var_os(k).is_none_or(|value| value.is_empty()))
+            && crate::repository_access::needs_prompt(&self.c, &self.workbench.credentials)
         {
             self.pending = Some(action);
         } else {
@@ -2469,9 +2461,10 @@ impl Gui {
         ui.add_space(18.);
         ui.horizontal_wrapped(|ui| {
             if ui
-                .add_enabled_ui(!self.busy && !self.workbench.active(), |ui| {
-                    crate::design::primary(ui, "Save settings")
-                })
+                .add_enabled_ui(
+                    !self.legacy_permit.is_some() && !self.workbench.active(),
+                    |ui| crate::design::primary(ui, "Save settings"),
+                )
                 .inner
                 .clicked()
             {
@@ -2578,7 +2571,7 @@ impl Gui {
         }
     }
     fn edit_selected(&mut self) {
-        if self.busy
+        if self.legacy_permit.is_some()
             || self.workbench.active()
             || self.editor.is_some()
             || self.wizard.is_some()
@@ -2720,7 +2713,7 @@ impl Gui {
                 ui.separator();
                 if let Some(error)=&self.error {ui.colored_label(ui.visuals().error_fg_color,error);}
                 ui.horizontal_wrapped(|ui| {
-                    if ui.add_enabled(!self.busy,egui::Button::new(if editor.new{"Save and select provider"}else{"Save changes"})).clicked(){
+                    if ui.add_enabled(!self.legacy_permit.is_some(),egui::Button::new(if editor.new{"Save and select provider"}else{"Save changes"})).clicked(){
                         let mut p=editor.profile.clone();
                         p.config.password_file=if editor.password_file.trim().is_empty(){None}else{Some(PathBuf::from(editor.password_file.trim()))};
                         p.config.folders=editor.folders.lines().filter(|s|!s.trim().is_empty()).map(|s|PathBuf::from(s.trim())).collect();
@@ -2728,7 +2721,7 @@ impl Gui {
                         if editor.new{catalog.active=p.id.clone();catalog.profiles.push(p);}else{let id=p.id.clone();*catalog.profiles.iter_mut().find(|v|v.id==id).unwrap()=p;}
                         match catalog.validate(){Ok(())=>self.save_catalog(catalog),Err(e)=>self.error=Some(format!("Provider configuration: {e:#}"))}
                     }
-                    if ui.add_enabled(!self.busy,egui::Button::new("Cancel")).clicked(){keep=false;}
+                    if ui.add_enabled(!self.legacy_permit.is_some(),egui::Button::new("Cancel")).clicked(){keep=false;}
                     ui.small("All sections are saved together.");
                 });
             });
@@ -2757,7 +2750,7 @@ impl Gui {
                         }
                     }
                     ui.horizontal(|ui| {
-                        if ui.add_enabled(plans.is_empty() && !self.busy && !self.workbench.active(),
+                        if ui.add_enabled(plans.is_empty() && !self.legacy_permit.is_some() && !self.workbench.active(),
                             egui::Button::new("Remove profile")).clicked() {
                             match self.workbench.check_provider_removal(&id) {
                                 Ok(()) => {
@@ -2807,13 +2800,13 @@ if ui.button("Cancel").clicked(){self.cleanup=false;}});});
                 .resizable(false)
                 .default_width(520.)
                 .show(ctx, |ui| {
-                    let running = self.busy || self.workbench.running() || self.setup_running();
-                    if self.quit_after_cancel {
+                    let running = self.legacy_permit.is_some() || self.workbench.running() || self.setup_running();
+                    if self.execution.stopping() {
                         ui.heading("Stopping safely…");
                         ui.spinner();
                         ui.label("Waiting for the operation to stop and its result to be saved before closing Vaultbox.");
                         if ui.button("Keep Vaultbox open").clicked() {
-                            self.quit_after_cancel = false;
+                            self.execution.keep_open();
                             self.quit = false;
                         }
                         ui.small("Cancellation already requested will still finish.");
@@ -2834,9 +2827,8 @@ if ui.button("Cancel").clicked(){self.cleanup=false;}});});
                         }
                         let label = if backup { "Cancel backup and quit" } else if running { "Cancel jobs and quit" } else { "Quit Vaultbox" };
                         if ui.add_enabled(!self.setup_running(), egui::Button::new(label)).clicked() {
-                            self.quit_after_cancel = true;
-                            self.workbench.request_cancel_for_quit();
-                            if self.busy { self.cancel.store(true, Ordering::Relaxed); }
+                            self.execution.stop();
+
                         }
                         if ui.button("Keep Vaultbox open").clicked() { self.quit = false; }
                     });
@@ -3018,7 +3010,7 @@ impl Gui {
                 crate::background::Control::Pause(value) => self.schedules_paused = value,
                 crate::background::Control::Quit => {
                     self.quit = true;
-                    if !self.busy
+                    if !self.legacy_permit.is_some()
                         && !self.workbench.active()
                         && self.excludes == self.original
                         && self.settings == self.catalog.settings
@@ -3036,7 +3028,7 @@ impl Gui {
         self.workbench.schedule(
             &self.catalog.profiles,
             self.schedules_paused
-                || self.busy
+                || self.legacy_permit.is_some()
                 || self.pending.is_some()
                 || self.quit
                 || self.editor.is_some()
@@ -3047,8 +3039,10 @@ impl Gui {
         self.workbench
             .set_notifications(self.catalog.settings.notifications);
         self.workbench.set_units(self.catalog.settings.binary_units);
-        self.workbench
-            .tick(ctx, self.busy || self.pending.is_some() || self.quit);
+        self.workbench.tick(
+            ctx,
+            self.legacy_permit.is_some() || self.pending.is_some() || self.quit,
+        );
         self.entries.extend(self.workbench.completed());
         if self.entries.len() > 500 {
             self.entries.drain(..self.entries.len() - 500);
@@ -3059,7 +3053,7 @@ impl Gui {
                 Ok(event) => event,
                 Err(mpsc::TryRecvError::Empty) => break,
                 Err(mpsc::TryRecvError::Disconnected) => {
-                    self.busy = false;
+                    self.legacy_permit = None;
                     if !self.closed {
                         self.error=Some("The background worker stopped unexpectedly. Restart Vaultbox and check existing mounts before retrying.".into());
                     }
@@ -3128,7 +3122,7 @@ impl Gui {
                     self.folders = self.c.folders.iter().map(|p| (p.clone(), true)).collect();
                 }
                 Event::Done(result) => {
-                    self.busy = false;
+                    self.legacy_permit = None;
                     match result {
                         Ok(()) => {
                             self.notice = "Ready".into();
@@ -3148,7 +3142,12 @@ impl Gui {
                             if self.quit {
                                 self.hidden = false;
                             }
-                            if !self.quit_after_cancel {
+                            if self.execution.ready_to_close()
+                                && !self.cancel.load(Ordering::Relaxed)
+                            {
+                                self.execution.keep_open();
+                            }
+                            if !self.execution.stopping() {
                                 self.quit = false;
                             }
                         }
@@ -3161,22 +3160,22 @@ impl Gui {
                 }
             }
         }
-        if self.quit_after_cancel
-            && !self.busy
+        if self.execution.ready_to_close()
+            && !self.legacy_permit.is_some()
             && !self.workbench.running()
             && !self.setup_running()
         {
-            self.quit_after_cancel = false;
             if self.workbench.cancel_queued_for_quit() {
                 self.pending = None;
                 self.password.zeroize();
                 self.send(Action::Shutdown, String::new(), false);
             } else {
+                self.execution.keep_open();
                 self.quit = false;
                 self.error = Some("Vaultbox could not save the cancelled queue. It remains open so you can review the journal error in Activity.".into());
             }
         }
-        if !self.busy
+        if !self.legacy_permit.is_some()
             && self.pending.is_none()
             && self.editor.is_none()
             && self.wizard.is_none()
@@ -3190,7 +3189,7 @@ impl Gui {
 
         let status = if self.workbench.active() {
             self.workbench.status()
-        } else if self.busy {
+        } else if self.legacy_permit.is_some() {
             self.notice.clone()
         } else if self.schedules_paused {
             "Schedules paused".into()
@@ -3204,7 +3203,7 @@ impl Gui {
 }
 impl Gui {
     pub(crate) fn active_work(&self) -> bool {
-        self.busy
+        self.legacy_permit.is_some()
             || self.workbench.active()
             || self.status_refresh.is_some()
             || self.wizard.is_some()
@@ -3287,28 +3286,31 @@ impl Gui {
                         ui.label(RichText::new("Your storage, together").small().weak());
                         ui.add_space(26.);
                         ui.label(RichText::new("STORAGE").small().weak());
-                        ui.add_enabled_ui(!self.busy && !modal && !self.workbench.active(), |ui| {
-                            egui::ScrollArea::vertical()
-                                .id_salt("providers-sidebar")
-                                .max_height(180.)
-                                .show(ui, |ui| {
-                                    for p in self.catalog.profiles.clone() {
-                                        let selected = p.id == self.catalog.active;
-                                        if nav(ui, &p.config.name, Icon::Storage, selected)
-                                            .clicked()
-                                            && !selected
-                                        {
-                                            let mut c = self.catalog.clone();
-                                            c.active = p.id;
-                                            self.save_catalog(c);
-                                            self.page = 0;
+                        ui.add_enabled_ui(
+                            !self.legacy_permit.is_some() && !modal && !self.workbench.active(),
+                            |ui| {
+                                egui::ScrollArea::vertical()
+                                    .id_salt("providers-sidebar")
+                                    .max_height(180.)
+                                    .show(ui, |ui| {
+                                        for p in self.catalog.profiles.clone() {
+                                            let selected = p.id == self.catalog.active;
+                                            if nav(ui, &p.config.name, Icon::Storage, selected)
+                                                .clicked()
+                                                && !selected
+                                            {
+                                                let mut c = self.catalog.clone();
+                                                c.active = p.id;
+                                                self.save_catalog(c);
+                                                self.page = 0;
+                                            }
                                         }
-                                    }
-                                });
-                            if nav(ui, "Add storage", Icon::Add, false).clicked() {
-                                self.new_provider();
-                            }
-                        });
+                                    });
+                                if nav(ui, "Add storage", Icon::Add, false).clicked() {
+                                    self.new_provider();
+                                }
+                            },
+                        );
                         ui.add_space(18.);
                         ui.separator();
                         ui.add_space(8.);
@@ -3370,7 +3372,7 @@ impl Gui {
             )
             .show(ctx, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    if self.busy || self.workbench.active() {
+                    if self.legacy_permit.is_some() || self.workbench.active() {
                         ui.spinner();
                     }
                     ui.label(if self.workbench.active() {
@@ -3392,7 +3394,9 @@ impl Gui {
                         if self.workbench.active() && ui.small_button("View activity").clicked() {
                             self.page = 8;
                         }
-                        if self.busy && ui.small_button("Cancel operation").clicked() {
+                        if self.legacy_permit.is_some()
+                            && ui.small_button("Cancel operation").clicked()
+                        {
                             self.cancel.store(true, Ordering::Relaxed);
                             self.notice = "Cancelling safely...".into();
                         }
@@ -3465,7 +3469,7 @@ impl Gui {
                             ui.add_space(8.);
                         }
                         ui.add_enabled_ui(
-                            !self.busy
+                            !self.legacy_permit.is_some()
                                 && !modal
                                 && (!self.workbench.active()
                                     || matches!(self.page, 0 | 1 | 2 | 4 | 6 | 8)),
@@ -3495,8 +3499,12 @@ impl Gui {
         }
         self.provision_ui(ctx);
         if let Some(mut setup) = self.mount_setup.take() {
-            let action =
-                crate::mount_setup::review_ui(ctx, &mut setup, self.busy, self.error.as_deref());
+            let action = crate::mount_setup::review_ui(
+                ctx,
+                &mut setup,
+                self.legacy_permit.is_some(),
+                self.error.as_deref(),
+            );
             if action == crate::mount_setup::ReviewAction::Save {
                 self.start(Action::InstallMount(Box::new(setup.clone())));
             }
@@ -3506,7 +3514,11 @@ impl Gui {
         }
         self.modals(ctx);
         self.wizard_ui(ctx);
-        ctx.request_repaint_after(Duration::from_millis(if self.busy { 80 } else { 500 }));
+        ctx.request_repaint_after(Duration::from_millis(if self.legacy_permit.is_some() {
+            80
+        } else {
+            500
+        }));
     }
 }
 
@@ -3633,7 +3645,7 @@ impl Gui {
                             ui.label("Sign-in renewed. Your existing profiles and storage paths are unchanged. Close this window and recheck the connection.");
                         } else {
                             ui.label("The account has been saved. Add it to your provider sidebar.");
-                            if ui.add_enabled(!self.busy,egui::Button::new("Add to sidebar")).clicked(){
+                            if ui.add_enabled(!self.legacy_permit.is_some(),egui::Button::new("Add to sidebar")).clicked(){
                                 let id=wizard.audit.as_ref().map(|a|a.provider_id.clone()).unwrap_or_else(||self.catalog.next_id());let home=PathBuf::from(std::env::var_os("HOME").unwrap_or_default());let mut c=Config::defaults(&home);
                                 c.name=wizard.name.clone();c.capacity_source=CapacitySource::Rclone;c.quota_remote=format!("{}:",wizard.remote);c.vault_remote=c.quota_remote.clone();c.vault_enabled=false;c.backup_enabled=false;c.password_file=None;c.ssh_alias.clear();c.repository.clear();c.vault_mount=home.join("mnt").join(&id).join("files");c.backup_mount=home.join("mnt").join(&id).join("snapshots");
                                 let mut catalog=self.catalog.clone();catalog.active=id.clone();catalog.profiles.push(Profile{id,config:c});self.save_catalog(catalog);self.page=0;
@@ -3672,7 +3684,7 @@ impl Gui {
                 ui.heading("Encrypted storage created");
                 ui.label(if wizard.kind==crate::provision::Kind::Live {"The encrypted remote is ready for file browsing. Mount setup is a separate step."}else{"The encrypted backup repository is ready. Add it to Vaultbox, then create a backup plan."});
                 ui.label(if wizard.kind==crate::provision::Kind::Live {profile.config.vault_remote.clone()}else{profile.config.repository.clone()});
-                if ui.add_enabled(!self.busy,egui::Button::new("Add workflow to Vaultbox")).clicked(){let mut catalog=self.catalog.clone();catalog.profiles.push(profile.clone());catalog.active=profile.id.clone();self.save_catalog(catalog);}
+                if ui.add_enabled(!self.legacy_permit.is_some(),egui::Button::new("Add workflow to Vaultbox")).clicked(){let mut catalog=self.catalog.clone();catalog.profiles.push(profile.clone());catalog.active=profile.id.clone();self.save_catalog(catalog);}
                 ui.small("If adding the workflow fails, retry or close this window and import it later using the identifier above. Closing does not delete the created storage.");
             } else {
                 ui.label(format!("Step {} of 3",wizard.step+1));
@@ -3687,7 +3699,7 @@ impl Gui {
                         if ui.add_enabled(crate::provision::validate_password(&wizard.password).is_ok() && wizard.password==wizard.confirm && wizard.recovery,egui::Button::new("Review destination")).clicked(){wizard.step=2;}
                     },
                     _=>{ui.heading("Review creation");ui.label(&wizard.name);ui.label(format!("Provider: {}",wizard.source.config.quota_remote));ui.label(format!("New folder: {}",wizard.folder));ui.label("The destination must not already exist. Vaultbox will reject an existing folder rather than initialize over it.");
-                        if ui.add_enabled(!self.busy,egui::Button::new("Create encrypted storage")).clicked(){match wizard.spec(){Ok(spec)=>self.send(Action::Provision(Box::new(spec)),wizard.password.clone(),false),Err(e)=>self.error=Some(e.to_string())}}
+                        if ui.add_enabled(!self.legacy_permit.is_some(),egui::Button::new("Create encrypted storage")).clicked(){match wizard.spec(){Ok(spec)=>self.send(Action::Provision(Box::new(spec)),wizard.password.clone(),false),Err(e)=>self.error=Some(e.to_string())}}
                     }
                 }
             }
@@ -3695,9 +3707,9 @@ impl Gui {
             });
             ui.separator();
             ui.horizontal(|ui| {
-                if wizard.created.is_none() && wizard.step>0 && ui.add_enabled(!self.busy,egui::Button::new("Back")).clicked(){wizard.step-=1;}
-                if ui.add_enabled(!self.busy,egui::Button::new(if wizard.created.is_some() {"Close"} else {"Cancel setup"})).clicked(){keep=false;}
-                if self.busy {ui.spinner();ui.label("Working…");}
+                if wizard.created.is_none() && wizard.step>0 && ui.add_enabled(!self.legacy_permit.is_some(),egui::Button::new("Back")).clicked(){wizard.step-=1;}
+                if ui.add_enabled(!self.legacy_permit.is_some(),egui::Button::new(if wizard.created.is_some() {"Close"} else {"Cancel setup"})).clicked(){keep=false;}
+                if self.legacy_permit.is_some() {ui.spinner();ui.label("Working…");}
             });
         });
         if keep {

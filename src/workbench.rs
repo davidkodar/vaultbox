@@ -1,27 +1,24 @@
-//! Serialized, persisted storage jobs and their review surfaces.
+//! Reviewed storage workflows and their rendering surfaces.
+#[cfg(test)]
+use crate::{job_runtime::Message, jobs::Journal};
+
 use crate::{
     history,
-    jobs::{self, Job, Journal, State, Task},
-    operations::{self, FileItem, Output, Snapshot, SnapshotItem, Update},
+    jobs::{self, Job, State, Task},
+    operations::{self, FileItem, Output, Snapshot, SnapshotItem},
 };
 use eframe::egui;
 use std::{
     path::PathBuf,
     sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::AtomicBool,
         mpsc::{self, Receiver},
     },
     thread,
 };
 use vaultbox::catalog::Profile;
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroize;
 
-enum Message {
-    Update(Update),
-    CredentialWarning(String),
-    Done(Result<Output, String>),
-}
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum FileOrder {
     #[default]
@@ -38,86 +35,6 @@ impl FileOrder {
             Self::Smallest => "Size: smallest first",
             Self::Largest => "Size: largest first",
         }
-    }
-}
-
-#[cfg(test)]
-fn plan_readiness(
-    plan: &crate::plans::Plan,
-    profile: &Profile,
-    paused: bool,
-    blocked: bool,
-) -> (bool, &'static str) {
-    plan_readiness_with_keyring(plan, profile, paused, blocked, false)
-}
-fn plan_readiness_with_keyring(
-    plan: &crate::plans::Plan,
-    profile: &Profile,
-    paused: bool,
-    blocked: bool,
-    keyring: bool,
-) -> (bool, &'static str) {
-    if !plan.enabled {
-        return (false, "Automatic backups are disabled for this plan.");
-    }
-    if plan.config != profile.config {
-        return (
-            true,
-            "Blocked: the provider connection changed. Review and create a replacement plan.",
-        );
-    }
-    if blocked {
-        return (
-            true,
-            "Blocked: resolve the job or backup-plan storage error.",
-        );
-    }
-    if !keyring
-        && !plan
-            .config
-            .password_file
-            .as_ref()
-            .is_some_and(|path| path.is_file())
-    {
-        return (
-            true,
-            "Blocked: scheduled backups need a saved keyring password or an existing private password file. Unlock backups to configure credentials.",
-        );
-    }
-    if paused {
-        return (
-            false,
-            "Scheduling is temporarily paused. Running backups continue.",
-        );
-    }
-    (
-        false,
-        "Scheduling enabled while Vaultbox is running. Repository access and credentials are checked when each backup runs.",
-    )
-}
-
-fn plan_schedule_label(plan: &crate::plans::Plan, paused: bool, blocked: bool) -> String {
-    if !plan.enabled {
-        format!(
-            "Automatic backups are off · Saved interval: every {} hours · No backup is scheduled",
-            plan.interval_hours
-        )
-    } else if blocked || paused {
-        format!(
-            "Schedule {} · Every {} hours · Next run waits until this is resolved",
-            if blocked {
-                "blocked"
-            } else {
-                "paused for this session"
-            },
-            plan.interval_hours
-        )
-    } else {
-        format!(
-            "Automatic backups on · Every {} hours · Next due {}",
-            plan.interval_hours,
-            history::local_timestamp(plan.next_due)
-        )
     }
 }
 
@@ -284,14 +201,10 @@ impl JobFilter {
     }
 }
 pub struct Workbench {
-    journal: Journal,
+    runtime: crate::job_runtime::Runtime,
     job_filter: JobFilter,
     path: PathBuf,
-    blocked: bool,
     error: Option<String>,
-    running: Option<String>,
-    rx: Option<Receiver<Message>>,
-    cancel: Arc<AtomicBool>,
     browser: Browser,
     input: String,
     file_picker: crate::file_picker::Picker,
@@ -308,7 +221,6 @@ pub struct Workbench {
     password_prompt: crate::password_prompt::Prompt,
     password_job: Option<String>,
     logs: std::collections::VecDeque<String>,
-    lock: Option<std::fs::File>,
     completed: Vec<history::Entry>,
     plans: crate::plans::Plans,
     plans_error: Option<String>,
@@ -325,43 +237,8 @@ pub struct Workbench {
 }
 impl Workbench {
     pub fn new(path: PathBuf) -> Self {
-        let loaded = Journal::load(&path);
-        let (journal, mut error, mut blocked) = match loaded {
-            Ok(j) => (j, None, false),
-            Err(e) => (
-                Journal {
-                    version: 1,
-                    jobs: vec![],
-                },
-                Some(format!("Jobs disabled: {e:#}")),
-                true,
-            ),
-        };
-        let lock_result = (|| -> anyhow::Result<std::fs::File> {
-            use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
-            std::fs::create_dir_all(path.parent().unwrap())?;
-            let file = std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .mode(0o600)
-                .custom_flags(libc::O_NOFOLLOW)
-                .open(path.with_extension("lock"))?;
-            anyhow::ensure!(
-                unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0,
-                "Another Vaultbox window owns the job queue; close it before using storage jobs here"
-            );
-            Ok(file)
-        })();
-        let lock = match lock_result {
-            Ok(f) => Some(f),
-            Err(e) => {
-                blocked = true;
-                error = Some(format!("{e:#}"));
-                None
-            }
-        };
+        let mut runtime = crate::job_runtime::Runtime::new(path.clone());
+        let error = runtime.take_error();
         let (plans, plans_error) =
             match crate::plans::Plans::load(&path.with_file_name("plans.json")) {
                 Ok(p) => (p, None),
@@ -382,13 +259,9 @@ impl Workbench {
             plan_remove: None,
             plan_folders: String::new(),
             retention_confirmation: String::new(),
-            journal,
+            runtime,
             path: path.clone(),
-            blocked,
             error,
-            running: None,
-            rx: None,
-            cancel: Arc::new(AtomicBool::new(false)),
             browser: Browser::default(),
             input: String::new(),
             file_picker: Default::default(),
@@ -407,7 +280,6 @@ impl Workbench {
             password_prompt: Default::default(),
             password_job: None,
             logs: Default::default(),
-            lock,
             completed: Vec::new(),
         }
     }
@@ -419,22 +291,13 @@ impl Workbench {
             .filter(|plan| plan.provider_id == p.id)
             .collect();
         let enabled = plans.iter().filter(|plan| plan.enabled).count();
-        let warning = self.recovery_blocks(p)
-            || paused
+        let warning = paused
             || enabled == 0
-            || self.blocked
+            || self.runtime.blocked()
             || self.plans_error.is_some()
-            || plans.iter().any(|plan| {
-                plan.enabled
-                    && plan_readiness_with_keyring(
-                        plan,
-                        p,
-                        paused,
-                        self.blocked,
-                        self.credentials.remembered(&plan.config.repository),
-                    )
-                    .0
-            });
+            || plans
+                .iter()
+                .any(|plan| self.plan_readiness(plan, p, paused).warning());
         let label = if paused {
             "Schedules paused for this session".into()
         } else if enabled == 0 {
@@ -449,7 +312,7 @@ impl Workbench {
         } else {
             ui.label(label);
         }
-        if let Some(job) = self.journal.jobs.iter().rev().find(|j| {
+        if let Some(job) = self.runtime.jobs().iter().rev().find(|j| {
             j.provider_id == p.id
                 && j.config == p.config
                 && matches!(j.task, Task::Backup { .. })
@@ -468,19 +331,19 @@ impl Workbench {
             j.provider_id == p.id && j.config == p.config && matches!(j.task, Task::Backup { .. })
         };
         let latest = self
-            .journal
-            .jobs
+            .runtime
+            .jobs()
             .iter()
             .filter(matches)
             .find(|j| j.state == State::Running)
             .or_else(|| {
-                self.journal
-                    .jobs
+                self.runtime
+                    .jobs()
                     .iter()
                     .filter(matches)
                     .find(|j| j.state == State::Queued)
             })
-            .or_else(|| self.journal.jobs.iter().rev().find(matches))
+            .or_else(|| self.runtime.jobs().iter().rev().find(matches))
             .cloned();
         let Some(job) = latest else {
             return;
@@ -495,9 +358,10 @@ impl Workbench {
             if let Task::Backup { folders, .. } = &job.task {
                 ui.label(format!("Source folders: {}", folders.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(" · ")));
             }
-            if let Some(started) = job.started {
-                let elapsed = job.finished.unwrap_or_else(history::now).saturating_sub(started);
+            if let Some(elapsed) = job.elapsed_seconds(history::now()) {
                 ui.small(format!("Elapsed: {}m {}s", elapsed / 60, elapsed % 60));
+            } else if job.started.is_some() {
+                ui.small("Elapsed: unavailable — completion time was not recorded.");
             }
             if job.state == State::Running {
                 if let Some(progress) = &job.progress { progress_ui(ui, progress, self.binary_units, true); }
@@ -554,7 +418,7 @@ impl Workbench {
                 .clicked()
                 && self.enqueue(p, Task::Snapshots)
             {
-                self.password_job = self.journal.jobs.last().map(|j| j.id.clone());
+                self.password_job = self.runtime.jobs().last().map(|j| j.id.clone());
             }
         });
         if let Some(error) = self.credentials.error() {
@@ -571,12 +435,12 @@ impl Workbench {
                     ui.colored_label(ui.visuals().warn_fg_color, format!("Configured password file is missing: {}. Session or keyring unlock can be used instead.", path.display()));
                 } else { ui.label("A password file stores the password on disk. Keep it private (permissions 0600)."); }
             }
-            let access = self.journal.jobs.iter().rev().find(|j| j.config.repository == *repo && j.task.needs_password() && j.state == State::Succeeded);
+            let access = self.runtime.jobs().iter().rev().find(|j| j.config.repository == *repo && j.task.needs_password() && j.state == State::Succeeded);
             ui.label(match access {
                 Some(job) => format!("Last successful repository operation: {}", history::timestamp(job.finished.unwrap_or(job.created))),
                 None => "Repository access has not yet been verified by a successful Vaultbox operation.".into(),
             });
-            let check = self.journal.jobs.iter().rev().find(|j| j.config.repository == *repo && matches!(j.task, Task::Check {..}));
+            let check = self.runtime.jobs().iter().rev().find(|j| j.config.repository == *repo && matches!(j.task, Task::Check {..}));
             ui.label(match check {
                 Some(job) => format!("Latest integrity check: {} · {} · {}", job.state.label(), if matches!(job.task, Task::Check {read_data:true}) {"full data read"} else {"repository structure"}, history::timestamp(job.finished.unwrap_or(job.created))),
                 None => "No integrity check recorded. Run one under Maintenance.".into(),
@@ -608,13 +472,13 @@ impl Workbench {
     }
     pub fn check_provider_removal(&self, provider: &str) -> anyhow::Result<()> {
         anyhow::ensure!(
-            !self.blocked && self.plans_error.is_none(),
+            !self.runtime.blocked() && self.plans_error.is_none(),
             "Resolve job or backup-plan storage errors before removing a provider"
         );
         anyhow::ensure!(
             !self
-                .journal
-                .jobs
+                .runtime
+                .jobs()
                 .iter()
                 .any(|job| job.provider_id == provider && job.state.unfinished()),
             "This provider still has unfinished jobs. Finish or cancel them before removing it"
@@ -636,114 +500,80 @@ impl Workbench {
             return "Waiting for backup password".into();
         }
         let queued = self
-            .journal
-            .jobs
+            .runtime
+            .jobs()
             .iter()
             .filter(|j| j.state == State::Queued)
             .count();
-        let running = self.journal.jobs.iter().find(|j| j.state == State::Running);
+        let running = self
+            .runtime
+            .jobs()
+            .iter()
+            .find(|j| j.state == State::Running);
         match running {
             Some(j) => format!("{} · {} · {queued} queued", j.task.label(), j.provider_name),
             None => format!("{queued} storage jobs queued"),
         }
     }
     pub fn running(&self) -> bool {
-        self.running.is_some() || self.credential_task.is_some()
+        self.runtime.running() || self.credential_task.is_some()
     }
+    pub fn execution(&self) -> crate::execution::Execution {
+        self.runtime.execution()
+    }
+    #[cfg(test)]
     pub fn request_cancel_for_quit(&mut self) {
-        self.cancel.store(true, Ordering::Relaxed);
+        self.runtime.request_cancel();
     }
     pub fn running_backup(&self) -> bool {
-        self.journal
-            .jobs
+        self.runtime
+            .jobs()
             .iter()
-            .any(|job| job.state == State::Running && matches!(job.task, Task::Backup { .. }))
+            .any(|j| j.state == State::Running && matches!(j.task, Task::Backup { .. }))
     }
     pub fn recovery_count(&self) -> usize {
-        self.journal
-            .jobs
-            .iter()
-            .filter(|job| job.needs_recovery())
-            .count()
+        self.runtime.recovery_count()
     }
-    fn recovery_blocks(&self, profile: &Profile) -> bool {
-        self.journal.jobs.iter().any(|job| {
-            job.needs_recovery()
-                && (job.provider_id == profile.id
-                    || job.config.repository == profile.config.repository)
-        })
+    fn recovery_blocks(&self, p: &Profile) -> bool {
+        self.runtime.recovery_blocks(p)
     }
     fn acknowledge_recovery(&mut self, id: &str) {
-        if let Some(index) = self
-            .journal
-            .jobs
-            .iter()
-            .position(|job| job.id == id && job.needs_recovery())
-        {
-            self.journal.jobs[index].recovery_reviewed = true;
-            if !self.save() {
-                self.journal.jobs[index].recovery_reviewed = false;
-            }
-        }
+        self.runtime.acknowledge_recovery(id);
+        self.runtime_error();
     }
     pub fn cancel_queued_for_quit(&mut self) -> bool {
         if self.running() {
             return false;
         }
-        let ids: Vec<_> = self
-            .journal
-            .jobs
-            .iter()
-            .filter(|job| job.state == State::Queued)
-            .map(|job| job.id.clone())
-            .collect();
-        for id in ids {
-            self.cancel_job(&id);
+        let saved = self.runtime.cancel_queue();
+        if saved {
+            self.password_job = None;
+            self.password.zeroize();
         }
-        !self.blocked
+        self.runtime_error();
+        saved
     }
     pub fn active(&self) -> bool {
-        self.credential_task.is_some() || self.journal.jobs.iter().any(|j| j.state.unfinished())
+        self.credential_task.is_some() || self.runtime.active()
     }
-    fn save(&mut self) -> bool {
-        if let Err(e) = self.journal.save(&self.path) {
-            self.error = Some(format!(
-                "Cannot save job journal: {e:#}. New jobs are stopped."
-            ));
-            self.blocked = true;
-            false
-        } else {
-            true
+    fn runtime_error(&mut self) {
+        if let Some(error) = self.runtime.take_error() {
+            self.error = Some(error);
         }
+    }
+    #[cfg(test)]
+    fn save(&mut self) -> bool {
+        let saved = self.runtime.save_fixture();
+        self.runtime_error();
+        saved
     }
     pub fn enqueue(&mut self, p: &Profile, task: Task) -> bool {
         self.enqueue_source(p, task, false)
     }
     fn enqueue_source(&mut self, p: &Profile, task: Task, automatic: bool) -> bool {
-        if self.blocked {
-            return false;
-        }
-        self.journal.jobs.push(Job {
-            id: jobs::id(),
-            provider_id: p.id.clone(),
-            provider_name: p.config.name.clone(),
-            config: p.config.clone(),
-            task,
-            state: State::Queued,
-            created: history::now(),
-            started: None,
-            finished: None,
-            detail: String::new(),
-            progress: None,
-            automatic,
-            recovery_reviewed: false,
-            retention: None,
-        });
-        if !self.save() {
-            self.journal.jobs.pop();
-            return false;
-        }
-        true
+        let saved = self.runtime.enqueue_source(p, task, automatic);
+        self.runtime_error();
+        saved
     }
     fn refresh_after_file_job(&mut self, job: &Job) {
         if job.provider_id != self.browser.provider
@@ -757,7 +587,7 @@ impl Workbench {
         }
         // Failed or cancelled transfers can still have changed remote contents.
         self.browser.selected = None;
-        if self.journal.jobs.iter().any(|queued| {
+        if self.runtime.jobs().iter().any(|queued| {
             queued.provider_id == job.provider_id
                 && queued.config == job.config
                 && queued.state.unfinished()
@@ -800,65 +630,19 @@ impl Workbench {
         });
     }
     fn launch(&mut self, index: usize, password: String, ctx: &egui::Context) {
-        let password = Zeroizing::new(password);
-        self.journal.jobs[index].state = State::Running;
-        self.journal.jobs[index].started = Some(history::now());
-        // Saving can trim older completed jobs and change vector indices.
-        let job = self.journal.jobs[index].clone();
-        if !self.save() {
-            self.journal.jobs[index].state = State::Interrupted;
-            self.journal.jobs[index].detail =
-                "Operation was not started because its journal entry could not be saved.".into();
+        let wake = ctx.clone();
+        let Some(job) = self.runtime.jobs().get(index) else {
             return;
-        }
-        self.running = Some(job.id.clone());
-        self.cancel.store(false, Ordering::Relaxed);
-        let cancel = self.cancel.clone();
-        let (tx, rx) = mpsc::sync_channel(128);
-        self.rx = Some(rx);
-        let ctx = ctx.clone();
-        let credentials = self.credentials.clone();
-        let retention = self.credential_retention;
-        self.credential_retention = Default::default();
-        let generation = credentials.generation(&job.config.repository);
-        thread::spawn(move || {
-            let updates = tx.clone();
-            let repaint = ctx.clone();
-            let resolved = if password.is_empty()
-                && job.task.needs_password()
-                && credentials.available(&job.config.repository)
-            {
-                credentials.resolve(&job.config.repository, &cancel)
-            } else {
-                Ok(password)
-            };
-            let result = resolved.and_then(|password| {
-            let result = operations::execute(
-                &job.task,
-                &operations::Runtime {
-                    config: &job.config,
-                    password: &password,
-                    rclone_config: None,
-                },
-                &cancel,
-                move |u| {
-                    let _ = updates.send(Message::Update(u));
-                    repaint.request_repaint();
-                },
-            )
-            ;
-            if result.is_ok() && job.task.needs_password()
-                && let Err(error) = credentials.validated(&job.config.repository, &password, retention, generation, &cancel) {
-                let _ = tx.send(Message::CredentialWarning(format!("The operation succeeded, but the password could not be remembered: {error}")));
-            }
-            result
-            }).map_err(|e| format!("{e:#}"));
-            if result.is_err() && job.task.needs_password() {
-                credentials.reject(&job.config.repository);
-            }
-            let _ = tx.send(Message::Done(result));
-            ctx.request_repaint();
-        });
+        };
+        let id = job.id.clone();
+        self.runtime.launch(
+            &id,
+            password,
+            &self.credentials,
+            std::mem::take(&mut self.credential_retention),
+            move || wake.request_repaint(),
+        );
+        self.runtime_error();
     }
     fn apply_destination_pick(
         &mut self,
@@ -966,104 +750,56 @@ impl Workbench {
         if let Ok(error) = self.notification_rx.try_recv() {
             self.error = Some(error);
         }
-        let mut messages = Vec::new();
-        if let Some(rx) = &self.rx {
-            for _ in 0..128 {
-                match rx.try_recv() {
-                    Ok(message) => messages.push(message),
-                    Err(mpsc::TryRecvError::Empty) => break,
-                    Err(mpsc::TryRecvError::Disconnected) => {
-                        if self.running.is_some()
-                            && !messages.iter().any(|m| matches!(m, Message::Done(_)))
-                        {
-                            messages.push(Message::Done(Err("The job worker stopped unexpectedly. Inspect partial output before trying again.".into())));
-                        }
-                        break;
-                    }
-                }
-            }
-        }
-        for message in messages {
-            let Some(index) = self
-                .journal
-                .jobs
-                .iter()
-                .position(|j| Some(&j.id) == self.running.as_ref())
-            else {
-                continue;
-            };
-            match message {
-                Message::CredentialWarning(error) => self.error = Some(error),
-                Message::Update(Update::Progress(p)) => self.journal.jobs[index].progress = Some(p),
-                Message::Update(Update::Log(line)) => {
+        for event in self.runtime.poll() {
+            match event {
+                crate::job_runtime::Event::Warning(error) => self.error = Some(error),
+                crate::job_runtime::Event::Log(line) => {
                     self.logs.push_back(line);
                     while self.logs.len() > 100 {
                         self.logs.pop_front();
                     }
                 }
-                Message::Done(result) => {
-                    let job = &mut self.journal.jobs[index];
-                    job.finished = Some(history::now());
-                    match result {
-                        Ok(output) => {
-                            job.state = State::Succeeded;
-                            match output {
-                                Output::Completed(detail) => job.detail = detail,
-                                Output::Retention(preview) => {
-                                    job.detail = format!("Preview only. {}", preview.description());
-                                    job.retention = Some(preview);
-                                }
-                                Output::Files { directory, items }
-                                    if job.provider_id == self.browser.provider
-                                        && self.browser.config.as_ref() == Some(&job.config) =>
-                                {
-                                    self.browser.directory = directory;
-                                    self.browser.items = items;
-                                    self.browser.view_key = None;
-                                    self.browser.loaded = true;
-                                    self.browser.selected = None;
-                                }
-                                Output::Snapshots(items)
-                                    if job.provider_id == self.browser.provider
-                                        && self.browser.config.as_ref() == Some(&job.config) =>
-                                {
-                                    self.browser.snapshots = items;
-                                    self.browser.snapshots_loaded = true;
-                                }
-                                Output::SnapshotFiles {
-                                    snapshot,
-                                    directory,
-                                    items,
-                                } if job.provider_id == self.browser.provider
-                                    && self.browser.config.as_ref() == Some(&job.config)
-                                    && self.browser.snapshot == snapshot =>
-                                {
-                                    self.browser.snapshot_loaded = true;
-                                    self.browser.snapshot_directory = directory;
-                                    self.browser.snapshot_items = items;
-                                }
-                                _ => {}
-                            }
-                        }
-                        Err(e) => {
-                            job.state = if self.cancel.load(Ordering::Relaxed) {
-                                State::Cancelled
-                            } else {
-                                State::Failed
-                            };
-                            job.detail = e.clone();
-                            if job.state != State::Cancelled
-                                || !matches!(job.task, Task::List { .. })
+                crate::job_runtime::Event::Finished {
+                    job,
+                    output,
+                    entry,
+                    persisted,
+                } => {
+                    if let Some(output) = output {
+                        match output {
+                            Output::Files { directory, items }
+                                if job.provider_id == self.browser.provider
+                                    && self.browser.config.as_ref() == Some(&job.config) =>
                             {
-                                self.error = Some(format!(
-                                    "{} / {}: {e}",
-                                    job.provider_name,
-                                    job.task.label()
-                                ));
+                                self.browser.directory = directory;
+                                self.browser.items = items;
+                                self.browser.view_key = None;
+                                self.browser.loaded = true;
+                                self.browser.selected = None;
                             }
+                            Output::Snapshots(items)
+                                if job.provider_id == self.browser.provider
+                                    && self.browser.config.as_ref() == Some(&job.config) =>
+                            {
+                                self.browser.snapshots = items;
+                                self.browser.snapshots_loaded = true;
+                            }
+                            Output::SnapshotFiles {
+                                snapshot,
+                                directory,
+                                items,
+                            } if job.provider_id == self.browser.provider
+                                && self.browser.config.as_ref() == Some(&job.config)
+                                && self.browser.snapshot == snapshot =>
+                            {
+                                self.browser.snapshot_loaded = true;
+                                self.browser.snapshot_directory = directory;
+                                self.browser.snapshot_items = items;
+                            }
+                            _ => {}
                         }
                     }
-                    if !job.task.read_only() || matches!(job.task, Task::Check { .. }) {
+                    if let Some(entry) = entry {
                         if self.notifications {
                             let tx = self.notification_tx.clone();
                             let ctx = ctx.clone();
@@ -1094,73 +830,37 @@ impl Workbench {
                             });
                         }
 
-                        let entry = history::Entry {
-                            time: job.finished.unwrap_or_default(),
-                            provider_id: job.provider_id.clone(),
-                            provider_name: job.provider_name.clone(),
-                            action: job.task.label().into(),
-                            source: if job.automatic { "Automatic" } else { "Manual" }.into(),
-                            outcome: job.state.label().into(),
-                            seconds: job
-                                .finished
-                                .unwrap_or_default()
-                                .saturating_sub(job.started.unwrap_or_default())
-                                as f64,
-                            detail: job.detail.chars().take(4000).collect(),
-                        };
-                        if let Err(e) =
-                            history::append(&self.path.with_file_name("history.jsonl"), &entry)
-                        {
-                            self.error = Some(format!(
-                                "Job finished, but Activity could not be saved: {e:#}"
-                            ));
-                        }
-                        self.completed.push(entry);
+                        self.completed.push(*entry);
                     }
-                    let finished = job.clone();
-                    self.running = None;
-                    self.rx = None;
-                    if self.save() {
-                        self.refresh_after_file_job(&finished);
+                    if persisted {
+                        self.refresh_after_file_job(&job);
                     }
                 }
             }
         }
         if paused
-            || self.running.is_some()
+            || self.runtime.running()
             || self.credential_task.is_some()
-            || self.blocked
+            || self.runtime.blocked()
             || self.password_job.is_some()
         {
             return;
         }
         if let Some(index) = self
-            .journal
-            .jobs
+            .runtime
+            .jobs()
             .iter()
             .position(|j| j.state == State::Queued)
         {
-            let job = &self.journal.jobs[index];
+            let job = &self.runtime.jobs()[index];
             let prompt = job.task.needs_password()
-                && !self.credentials.available(&job.config.repository)
-                && !job
-                    .config
-                    .password_file
-                    .as_ref()
-                    .is_some_and(|p| p.is_file())
-                && [
-                    "RESTIC_PASSWORD",
-                    "RESTIC_PASSWORD_FILE",
-                    "RESTIC_PASSWORD_COMMAND",
-                ]
-                .iter()
-                .all(|k| std::env::var_os(k).is_none_or(|value| value.is_empty()));
+                && crate::repository_access::needs_prompt(&job.config, &self.credentials);
             if prompt && job.automatic {
-                self.journal.jobs[index].state = State::Failed;
-                self.journal.jobs[index].finished = Some(history::now());
-                self.journal.jobs[index].detail = "Scheduled backup could not start: unlock backups or restore access to the saved keyring/password file.".into();
-                self.error = Some(self.journal.jobs[index].detail.clone());
-                self.save();
+                let id = job.id.clone();
+                let detail = "Scheduled backup could not start: unlock backups or restore access to the saved keyring/password file.";
+                self.runtime.fail_queued(&id, detail);
+                self.error = Some(detail.into());
+                self.runtime_error();
             } else if prompt {
                 self.password_job = Some(job.id.clone());
             } else {
@@ -1183,9 +883,9 @@ impl Workbench {
     }
     pub fn files(&mut self, ui: &mut egui::Ui, p: &Profile) {
         self.provider(p);
-        if !self.browser.loaded && !self.browser.requested && !self.blocked {
+        if !self.browser.loaded && !self.browser.requested && !self.runtime.blocked() {
             self.browser.requested = true;
-            if !self.journal.jobs.iter().any(|job| {
+            if !self.runtime.jobs().iter().any(|job| {
                 job.provider_id == p.id
                     && job.config == p.config
                     && job.state.unfinished()
@@ -1199,7 +899,7 @@ impl Workbench {
                 );
             }
         }
-        if self.blocked {
+        if self.runtime.blocked() {
             ui.colored_label(
                 ui.visuals().error_fg_color,
                 "Storage jobs are unavailable. Resolve the job-journal error before continuing.",
@@ -1220,8 +920,8 @@ impl Workbench {
             });
         });
         let pending = self
-            .journal
-            .jobs
+            .runtime
+            .jobs()
             .iter()
             .rev()
             .find(|job| {
@@ -1252,7 +952,7 @@ impl Workbench {
             ui.weak("You can use other pages while this folder loads.");
         }
         if pending.is_none()
-            && let Some(job) = self.journal.jobs.iter().rev().find(|job| {
+            && let Some(job) = self.runtime.jobs().iter().rev().find(|job| {
                 job.provider_id == p.id
                     && job.config == p.config
                     && matches!(job.task, Task::List { .. })
@@ -1623,7 +1323,7 @@ impl Workbench {
         action: &str,
         plan: &crate::plans::Plan,
     ) -> bool {
-        if self.blocked || self.plans_error.is_some() {
+        if self.runtime.blocked() || self.plans_error.is_some() {
             return false;
         }
         if let Err(e) = next.save(&self.path.with_file_name("plans.json")) {
@@ -1658,86 +1358,38 @@ impl Workbench {
         self.completed.push(entry);
         true
     }
-    fn save_plans(&mut self) -> bool {
-        if self.blocked || self.plans_error.is_some() {
-            return false;
-        }
-        match self.plans.save(&self.path.with_file_name("plans.json")) {
-            Ok(()) => true,
-            Err(e) => {
-                self.plans_error = Some(format!("Cannot save backup plans: {e:#}"));
-                false
-            }
-        }
+    fn plan_readiness(
+        &self,
+        plan: &crate::plans::Plan,
+        profile: &Profile,
+        paused: bool,
+    ) -> crate::scheduling::Readiness {
+        crate::scheduling::readiness(
+            plan,
+            Some(profile),
+            &self.runtime,
+            &self.credentials,
+            paused,
+            self.plans_error.is_some(),
+        )
     }
     pub fn schedule(&mut self, profiles: &[Profile], paused: bool) {
         self.scheduling_paused = paused;
-        if paused
-            || self.blocked
-            || self.plans_error.is_some()
-            || self.plan_edit.is_some()
-            || self.plan_remove.is_some()
-        {
+        if self.plans_error.is_some() || self.plan_edit.is_some() || self.plan_remove.is_some() {
             return;
         }
-        let now = history::now();
-        for index in 0..self.plans.items.len() {
-            let plan = self.plans.items[index].clone();
-            if !plan.enabled || plan.next_due > now {
-                continue;
-            }
-            let pending = self.journal.jobs.iter().any(|j| {
-                j.state.unfinished()
-                    && matches!(&j.task,Task::Backup{tag:Some(tag),..} if *tag==plan.tag())
-            });
-            if pending {
-                continue;
-            }
-            let Some(profile) = profiles.iter().find(|p| p.id == plan.provider_id) else {
-                continue;
-            };
-            if self.recovery_blocks(profile) {
-                continue;
-            }
-            if serde_json::to_value(&profile.config).ok() != serde_json::to_value(&plan.config).ok()
-            {
-                continue;
-            }
-            if !self.credentials.remembered(&plan.config.repository)
-                && !plan
-                    .config
-                    .password_file
-                    .as_ref()
-                    .is_some_and(|p| p.is_file())
-            {
-                continue;
-            }
-            // Advance before queueing: crashes never cause a burst of duplicate catch-up runs.
-            self.plans.items[index].advance(now);
-            if !self.save_plans() {
-                return;
-            }
-            if !self.enqueue_source(
-                profile,
-                Task::Backup {
-                    folders: plan.folders.clone(),
-                    tag: Some(plan.tag()),
-                },
-                true,
-            ) {
-                // No job was persisted. Preserve its due time and stop before
-                // advancing other plans while the journal is unavailable.
-                self.plans.items[index].next_due = plan.next_due;
-                // The journal failure intentionally blocks normal saves. This
-                // rollback only restores the due time already persisted above.
-                if let Err(error) = self.plans.save(&self.path.with_file_name("plans.json")) {
-                    self.plans_error = Some(format!(
-                        "The backup was not queued and its due time could not be restored: {error:#}. Reload plans and review the next scheduled time."
-                    ));
-                }
-                return;
-            }
+        if let Err(error) = crate::scheduling::dispatch_due(
+            &mut self.plans,
+            &self.path.with_file_name("plans.json"),
+            profiles,
+            &mut self.runtime,
+            &self.credentials,
+            paused,
+            history::now(),
+        ) {
+            self.plans_error = Some(format!("{error:#}"));
         }
+        self.runtime_error();
     }
     pub fn plans(&mut self, ui: &mut egui::Ui, p: &Profile, folders: &[PathBuf]) {
         if self.recovery_blocks(p) {
@@ -1780,7 +1432,9 @@ impl Workbench {
                 );
                 if ui
                     .add_enabled(
-                        !self.blocked && !folders.is_empty() && !self.plan_name.trim().is_empty(),
+                        !self.runtime.blocked()
+                            && !folders.is_empty()
+                            && !self.plan_name.trim().is_empty(),
                         egui::Button::new("Create from selected folders"),
                     )
                     .clicked()
@@ -1819,12 +1473,12 @@ impl Workbench {
                 ui.set_min_width(ui.available_width());ui.strong(&plan.name);
                 ui.label(plan.folders.iter().map(|p|p.display().to_string()).collect::<Vec<_>>().join(" · "));
                 let same = plan.config == p.config;
-                let latest = self.journal.jobs.iter().rev().find(|job|
+                let latest = self.runtime.jobs().iter().rev().find(|job|
                     job.provider_id == p.id && matches!(&job.task, Task::Backup { tag: Some(tag), .. } if tag == &plan.tag()));
-                let pending = self.journal.jobs.iter().any(|job| job.provider_id == p.id && job.state.unfinished()
+                let pending = self.runtime.jobs().iter().any(|job| job.provider_id == p.id && job.state.unfinished()
                     && matches!(&job.task, Task::Backup { tag: Some(tag), .. } if tag == &plan.tag()));
-                let (warning, readiness) = plan_readiness_with_keyring(&plan, p, self.scheduling_paused, self.blocked, self.credentials.remembered(&plan.config.repository));
-                if warning { ui.colored_label(ui.visuals().warn_fg_color, readiness); } else { ui.label(readiness); }
+                let readiness = self.plan_readiness(&plan, p, self.scheduling_paused);
+                if readiness.warning() { ui.colored_label(ui.visuals().warn_fg_color, readiness.explanation()); } else { ui.label(readiness.explanation()); }
                 if let Some(job) = latest {
                     ui.label(format!("Latest recorded backup: {} · {} · {}", job.state.label(),
                         history::timestamp(job.finished.or(job.started).unwrap_or(job.created)),
@@ -1836,21 +1490,21 @@ impl Workbench {
                 if pending { ui.label("A backup for this plan is already queued or running."); }
                 if !same {ui.colored_label(ui.visuals().warn_fg_color,"Provider configuration changed. Review and create a new plan before running this one.");}
                 ui.horizontal_wrapped(|ui|{
-                    if ui.add_enabled(same && !self.blocked && !pending,egui::Button::new("Run now")).clicked(){self.enqueue(p,Task::Backup {folders:plan.folders.clone(),tag:Some(plan.tag())});}
-                    if ui.add_enabled(same && !self.blocked,egui::Button::new("Preview retention")).clicked(){self.enqueue(p,Task::RetentionPreview {tag:plan.tag(),policy:plan.retention.clone()});}
+                    if ui.add_enabled(same && !self.runtime.blocked() && !pending,egui::Button::new("Run now")).clicked(){self.enqueue(p,Task::Backup {folders:plan.folders.clone(),tag:Some(plan.tag())});}
+                    if ui.add_enabled(same && !self.runtime.blocked(),egui::Button::new("Preview retention")).clicked(){self.enqueue(p,Task::RetentionPreview {tag:plan.tag(),policy:plan.retention.clone()});}
                 });
-                ui.label(plan_schedule_label(&plan, self.scheduling_paused, warning));
+                ui.label(readiness.schedule_label(&plan));
                 if !plan.enabled { ui.small("Run now starts one backup only. Open Edit plan and select Enable scheduled backups to turn on the recurring schedule."); }
                 ui.horizontal_wrapped(|ui|{
-                    if ui.add_enabled(same && !self.blocked,egui::Button::new("Edit plan…")).clicked(){match plan_folder_text(&plan.folders) { Ok(text) => { self.plan_folders=text;self.plan_new=false;self.plan_edit=Some(plan.clone()); }, Err(error) => self.error=Some(error.to_string()) }}
-                    if ui.add_enabled(!self.blocked,egui::Button::new("Remove plan…")).clicked(){self.plan_remove=Some(plan.clone());}
+                    if ui.add_enabled(same && !self.runtime.blocked(),egui::Button::new("Edit plan…")).clicked(){match plan_folder_text(&plan.folders) { Ok(text) => { self.plan_folders=text;self.plan_new=false;self.plan_edit=Some(plan.clone()); }, Err(error) => self.error=Some(error.to_string()) }}
+                    if ui.add_enabled(!self.runtime.blocked(),egui::Button::new("Remove plan…")).clicked(){self.plan_remove=Some(plan.clone());}
                 });
             });
         }
     }
     fn storage_analysis(&mut self, ui: &mut egui::Ui, p: &Profile) {
         ui.label("Recursively count files and their logical size in the current folder. Large scans may take time and use provider API requests. Cancel from Jobs & transfers.");
-        let pending = self.journal.jobs.iter().any(|job| {
+        let pending = self.runtime.jobs().iter().any(|job| {
             job.provider_id == p.id && job.config == p.config && job.state.unfinished()
                 && matches!(&job.task, Task::Analyze { directory, .. } if directory == &self.browser.directory)
         });
@@ -1860,7 +1514,10 @@ impl Workbench {
                 ("Analyze folders and largest files", true),
             ] {
                 if ui
-                    .add_enabled(!self.blocked && !pending, egui::Button::new(label))
+                    .add_enabled(
+                        !self.runtime.blocked() && !pending,
+                        egui::Button::new(label),
+                    )
                     .clicked()
                 {
                     self.enqueue(
@@ -1877,7 +1534,7 @@ impl Workbench {
             ui.small("A scan for this folder is queued or running. View progress or cancel it in Jobs & transfers.");
         }
         ui.small("Detailed analysis reports the largest 20 files and 20 top-level groups. Listing responses above 32 MiB fail explicitly; use totals-only analysis for very large accounts. Scans do not change storage. Logical file size is separate from provider quota.");
-        analysis_results(ui, self.journal.jobs.iter().rev().filter(|job| {
+        analysis_results(ui, self.runtime.jobs().iter().rev().filter(|job| {
             job.provider_id == p.id && job.config == p.config
                 && matches!(&job.task, Task::Analyze { directory, .. } if directory == &self.browser.directory)
         }));
@@ -1886,7 +1543,7 @@ impl Workbench {
     pub fn integrity_checks(&mut self, ui: &mut egui::Ui, profile: &Profile) {
         ui.heading("Repository integrity");
         ui.label("Check repository structure or download and verify all stored backup data.");
-        let pending = self.journal.jobs.iter().any(|job| {
+        let pending = self.runtime.jobs().iter().any(|job| {
             job.provider_id == profile.id
                 && job.config == profile.config
                 && job.state.unfinished()
@@ -1898,12 +1555,15 @@ impl Workbench {
         ] {
             ui.push_id(read_data, |ui| {
                 if ui
-                    .add_enabled(!self.blocked && !pending, egui::Button::new(button))
+                    .add_enabled(
+                        !self.runtime.blocked() && !pending,
+                        egui::Button::new(button),
+                    )
                     .clicked()
                 {
                     self.enqueue(profile, Task::Check { read_data });
                 }
-                let latest = self.journal.jobs.iter().rev().find(|job| {
+                let latest = self.runtime.jobs().iter().rev().find(|job| {
                     job.provider_id == profile.id
                         && job.config == profile.config
                         && matches!(job.task, Task::Check { read_data: mode } if mode == read_data)
@@ -1944,7 +1604,7 @@ impl Workbench {
     pub fn repository_stats(&mut self, ui: &mut egui::Ui, profile: &Profile) {
         ui.heading("Repository statistics");
         ui.label("Compare snapshot restore size with deduplicated blob data. This reads repository metadata and can take time on large repositories.");
-        let pending = self.journal.jobs.iter().any(|job| {
+        let pending = self.runtime.jobs().iter().any(|job| {
             job.provider_id == profile.id
                 && job.config == profile.config
                 && job.state.unfinished()
@@ -1952,7 +1612,7 @@ impl Workbench {
         });
         if ui
             .add_enabled(
-                !self.blocked && !pending,
+                !self.runtime.blocked() && !pending,
                 egui::Button::new("Analyze backup repository"),
             )
             .clicked()
@@ -1961,7 +1621,7 @@ impl Workbench {
         }
         analysis_results(
             ui,
-            self.journal.jobs.iter().rev().filter(|job| {
+            self.runtime.jobs().iter().rev().filter(|job| {
                 job.provider_id == profile.id
                     && job.config == profile.config
                     && matches!(job.task, Task::RepositoryStats)
@@ -1978,8 +1638,8 @@ impl Workbench {
             ui.label("Activity shows Vaultbox operations; this list shows the backups actually stored in the repository.");
         });
         let pending = self
-            .journal
-            .jobs
+            .runtime
+            .jobs()
             .iter()
             .rev()
             .find(|job| {
@@ -2013,7 +1673,7 @@ impl Workbench {
             });
         }
         if pending.is_none()
-            && let Some(job) = self.journal.jobs.iter().rev().find(|job| {
+            && let Some(job) = self.runtime.jobs().iter().rev().find(|job| {
                 job.provider_id == p.id
                     && job.config == p.config
                     && matches!(job.task, Task::Snapshots | Task::SnapshotFiles { .. })
@@ -2227,7 +1887,10 @@ impl Workbench {
         let selected = self.browser.restore_entire || !self.browser.selected_paths.is_empty();
         if ui
             .add_enabled(
-                pending.is_none() && selected && !self.blocked && !self.destination_picker.busy(),
+                pending.is_none()
+                    && selected
+                    && !self.runtime.blocked()
+                    && !self.destination_picker.busy(),
                 egui::Button::new("Review restore…"),
             )
             .clicked()
@@ -2313,23 +1976,23 @@ impl Workbench {
             }
         });
         let visible = self
-            .journal
-            .jobs
+            .runtime
+            .jobs()
             .iter()
             .filter(|job| self.job_filter.matches(job, &p.id))
             .count();
         let pending = self
-            .journal
-            .jobs
+            .runtime
+            .jobs()
             .iter()
             .filter(|job| job.state.unfinished())
             .count();
         ui.small(format!(
             "{visible} of {} retained jobs · {pending} queued or running across all providers",
-            self.journal.jobs.len()
+            self.runtime.jobs().len()
         ));
         if visible == 0 {
-            ui.label(if self.journal.jobs.is_empty() {
+            ui.label(if self.runtime.jobs().is_empty() {
                 "No jobs recorded yet."
             } else {
                 "No jobs match these filters. Clear filters to see the full retained history."
@@ -2341,20 +2004,16 @@ impl Workbench {
         let mut undo = None;
         let mut cancel = None;
         for job in self
-            .journal
-            .jobs
+            .runtime
+            .jobs()
             .iter()
             .rev()
             .filter(|job| self.job_filter.matches(job, &p.id))
         {
             let time = job.started.unwrap_or(job.created);
             let seconds = job
-                .started
-                .zip(
-                    job.finished
-                        .or_else(|| (job.state == State::Running).then(history::now)),
-                )
-                .map(|(start, end)| end.saturating_sub(start) as f64);
+                .elapsed_seconds(history::now())
+                .map(|seconds| seconds as f64);
             crate::activity_ui::row(
                 ui,
                 ui.make_persistent_id(("activity-job", &job.id)),
@@ -2520,19 +2179,12 @@ impl Workbench {
         });
     }
     fn cancel_job(&mut self, id: &str) {
-        if self.running.as_deref() == Some(id) {
-            self.cancel.store(true, Ordering::Relaxed);
-            return;
-        }
-        if let Some(j) = self.journal.jobs.iter_mut().find(|j| j.id == id) {
-            j.state = State::Cancelled;
-            j.finished = Some(history::now());
-        }
+        self.runtime.cancel(id);
         if self.password_job.as_deref() == Some(id) {
             self.password_job = None;
             self.password.zeroize();
         }
-        self.save();
+        self.runtime_error();
     }
     pub fn dialogs(&mut self, ctx: &egui::Context, _p: &Profile) {
         if let Some(mut plan) = self.plan_edit.take() {
@@ -2572,7 +2224,7 @@ impl Workbench {
         if let Some(plan) = self.plan_remove.clone() {
             crate::dialog::window("Remove backup plan?").collapsible(false).show(ctx,|ui|{
                 ui.strong(&plan.name);ui.label("Remove this schedule and its saved policy. Existing snapshots, restored files and activity history are kept.");
-                let pending=self.journal.jobs.iter().any(|j|j.state.unfinished() && matches!(&j.task,Task::Backup{tag:Some(tag),..} if *tag==plan.tag()));
+                let pending=self.runtime.jobs().iter().any(|j|j.state.unfinished() && matches!(&j.task,Task::Backup{tag:Some(tag),..} if *tag==plan.tag()));
                 if pending{ui.label("Finish or cancel this plan's queued and running backups before removing it.");}
                 if ui.add_enabled(!pending,egui::Button::new("Remove plan")).clicked(){let mut next=self.plans.clone();next.items.retain(|p|p.id!=plan.id);if self.commit_plans(next,"Remove backup plan",&plan){self.plan_remove=None;}}
                 if ui.button("Keep plan").clicked(){self.plan_remove=None;}
@@ -2687,7 +2339,7 @@ impl Workbench {
                 match preview.validate_apply() { Ok(()) => true, Err(error) => { ui.colored_label(ui.visuals().error_fg_color,error.to_string()); false } }
             } else { true };
             if destructive {ui.colored_label(ui.visuals().warn_fg_color,"This permanently removes the listed snapshots, unmounts backup browsing, and prunes unreferenced data from the repository.");ui.label("Type REMOVE SNAPSHOTS to confirm");ui.text_edit_singleline(&mut self.retention_confirmation);}else{ui.label("Existing different files will not be overwritten. Jobs continue when the window closes. Quit Vaultbox explicitly to stop the app.");}
-            ui.horizontal(|ui|{if ui.add_enabled(!self.blocked && valid_review && (!destructive || self.retention_confirmation=="REMOVE SNAPSHOTS"),egui::Button::new("Queue operation")).clicked(){match operations::validate_local_task(&review.task) { Ok(()) => { keep = !self.enqueue(&review.profile,review.task.clone()); }, Err(error) => self.error=Some(error.to_string()) }}
+            ui.horizontal(|ui|{if ui.add_enabled(!self.runtime.blocked() && valid_review && (!destructive || self.retention_confirmation=="REMOVE SNAPSHOTS"),egui::Button::new("Queue operation")).clicked(){match operations::validate_local_task(&review.task) { Ok(()) => { keep = !self.enqueue(&review.profile,review.task.clone()); }, Err(error) => self.error=Some(error.to_string()) }}
 if ui.button("Cancel").clicked(){keep=false;}});
         });
             if keep {
@@ -2695,7 +2347,7 @@ if ui.button("Cancel").clicked(){keep=false;}});
             }
         }
         if let Some(id) = self.password_job.clone() {
-            let decision = if let Some(job) = self.journal.jobs.iter().find(|j| j.id == id) {
+            let decision = if let Some(job) = self.runtime.jobs().iter().find(|j| j.id == id) {
                 self.password_prompt.show(
                     ctx,
                     &id,
@@ -2713,12 +2365,12 @@ if ui.button("Cancel").clicked(){keep=false;}});
                 self.cancel_job(&id);
             } else if submit {
                 self.credential_retention = self.password_prompt.retention;
-                if let Some(job) = self.journal.jobs.iter().find(|j| j.id == id) {
+                if let Some(job) = self.runtime.jobs().iter().find(|j| j.id == id) {
                     self.credentials.allow_unlock(&job.config.repository);
                 }
                 self.password_job = None;
                 let password = std::mem::take(&mut self.password);
-                if let Some(i) = self.journal.jobs.iter().position(|j| j.id == id) {
+                if let Some(i) = self.runtime.jobs().iter().position(|j| j.id == id) {
                     self.launch(i, password, ctx);
                 }
             }
@@ -2728,8 +2380,7 @@ if ui.button("Cancel").clicked(){keep=false;}});
 impl Drop for Workbench {
     fn drop(&mut self) {
         self.password.zeroize();
-        self.cancel.store(true, Ordering::Relaxed);
-        let _ = &self.lock;
+        self.runtime.request_cancel();
     }
 }
 
@@ -2897,16 +2548,19 @@ mod tests {
                     directory: String::new(),
                 },
             );
-            workbench.journal.jobs[0].state = State::Running;
-            workbench.running = Some(workbench.journal.jobs[0].id.clone());
-            workbench.cancel.store(cancelled, Ordering::Relaxed);
+            workbench.runtime.fixture().jobs[0].state = State::Running;
+            let id = workbench.runtime.jobs()[0].id.clone();
+            workbench.runtime.test_running(Some(id));
+            if cancelled {
+                workbench.runtime.request_cancel();
+            }
             let (tx, rx) = mpsc::channel();
-            workbench.rx = Some(rx);
+            workbench.runtime.test_receive(rx);
             tx.send(Message::Done(Err("connection interrupted".into())))
                 .unwrap();
             workbench.tick(&egui::Context::default(), true);
             assert_eq!(
-                workbench.journal.jobs[0].state,
+                workbench.runtime.fixture().jobs[0].state,
                 if cancelled {
                     State::Cancelled
                 } else {
@@ -2914,32 +2568,12 @@ mod tests {
                 }
             );
             assert_eq!(workbench.error.is_none(), cancelled);
-            assert_eq!(workbench.journal.jobs[0].detail, "connection interrupted");
+            assert_eq!(
+                workbench.runtime.fixture().jobs[0].detail,
+                "connection interrupted"
+            );
             assert!(!workbench.active());
         }
-    }
-    #[test]
-    fn paused_plan_does_not_advertise_a_due_time() {
-        let d = tempfile::tempdir().unwrap();
-        let plan = crate::plans::Plan {
-            id: "fixture".into(),
-            name: "Example".into(),
-            provider_id: "fixture".into(),
-            config: vaultbox::Config::defaults(d.path()),
-            folders: vec![d.path().into()],
-            interval_hours: 24,
-            enabled: false,
-            next_due: 123456,
-            retention: Default::default(),
-        };
-        let text = plan_schedule_label(&plan, false, false);
-        assert!(text.contains("No backup is scheduled"));
-        assert!(!text.contains("Next due"));
-        let mut plan = plan;
-        plan.enabled = true;
-        assert!(!plan_schedule_label(&plan, true, false).contains("Next due"));
-        assert!(!plan_schedule_label(&plan, false, true).contains("Next due"));
-        assert!(plan_schedule_label(&plan, false, false).contains("Next due"));
     }
     #[test]
     #[ignore = "requires installed restic; isolated local repository"]
@@ -2981,7 +2615,7 @@ mod tests {
         w.provider(&p);
         let wait = |w: &mut Workbench| {
             let deadline = Instant::now() + Duration::from_secs(20);
-            while w.running.is_some() {
+            while w.runtime.running() {
                 w.tick(&ctx, true);
                 assert!(Instant::now() < deadline);
                 thread::sleep(Duration::from_millis(10));
@@ -2990,12 +2624,12 @@ mod tests {
         w.enqueue(&p, Task::Snapshots);
         w.launch(0, "incorrect-fixture".into(), &ctx);
         wait(&mut w);
-        assert_eq!(w.journal.jobs[0].state, State::Failed);
+        assert_eq!(w.runtime.fixture().jobs[0].state, State::Failed);
         assert!(!w.credentials.available(&p.config.repository));
         w.enqueue(&p, Task::Snapshots);
         w.launch(1, "fixture-password".into(), &ctx);
         wait(&mut w);
-        assert_eq!(w.journal.jobs[1].state, State::Succeeded);
+        assert_eq!(w.runtime.fixture().jobs[1].state, State::Succeeded);
         assert!(w.credentials.available(&p.config.repository));
         assert_eq!(w.browser.snapshots.len(), 1);
         let snapshot = w.browser.snapshots[0].id.clone();
@@ -3013,7 +2647,7 @@ mod tests {
             "Browsing must reuse the validated session"
         );
         wait(&mut w);
-        assert_eq!(w.journal.jobs[2].state, State::Succeeded);
+        assert_eq!(w.runtime.fixture().jobs[2].state, State::Succeeded);
         assert_eq!(w.browser.snapshot_items.len(), 1);
         assert!(!p.config.backup_mount.exists());
         let journal = std::fs::read_to_string(path).unwrap();
@@ -3036,22 +2670,28 @@ mod tests {
             config: vaultbox::Config::defaults(dir.path()),
         };
         assert!(w.enqueue(&p, Task::Snapshots));
-        let id = w.journal.jobs.last().unwrap().id.clone();
+        let id = w.runtime.fixture().jobs.last().unwrap().id.clone();
         w.password_job = Some(id.clone());
         w.password = "fixture-secret".into();
         // A live process must never be abandoned by the quit path.
-        w.running = Some(id);
+        w.runtime.test_running(Some(id));
         assert!(!w.cancel_queued_for_quit());
         assert!(w.active());
-        w.running = None;
+        w.runtime.test_running(None);
         assert!(w.cancel_queued_for_quit());
         assert!(!w.active());
         assert!(w.password_job.is_none());
         assert!(w.password.is_empty());
-        assert_eq!(w.journal.jobs.last().unwrap().state, State::Cancelled);
+        assert_eq!(
+            w.runtime.fixture().jobs.last().unwrap().state,
+            State::Cancelled
+        );
         drop(w);
-        let w = Workbench::new(path);
-        assert_eq!(w.journal.jobs.last().unwrap().state, State::Cancelled);
+        let mut w = Workbench::new(path);
+        assert_eq!(
+            w.runtime.fixture().jobs.last().unwrap().state,
+            State::Cancelled
+        );
     }
     fn restore_frame(
         w: &mut Workbench,
@@ -3124,14 +2764,14 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         std::fs::create_dir(&path).unwrap();
         w.launch(0, "fixture-password".into(), &egui::Context::default());
-        assert!(w.blocked);
-        assert!(w.running.is_none());
+        assert!(w.runtime.blocked());
+        assert!(!w.runtime.running());
         assert!(
-            w.rx.is_none(),
+            w.runtime.test_receiver().is_none(),
             "No worker may run without durable start state"
         );
-        assert_eq!(w.journal.jobs[0].state, State::Interrupted);
-        assert!(w.journal.jobs[0].detail.contains("not started"));
+        assert_eq!(w.runtime.fixture().jobs[0].state, State::Interrupted);
+        assert!(w.runtime.fixture().jobs[0].detail.contains("not started"));
         assert!(!w.error.as_deref().unwrap().contains("fixture-password"));
     }
 
@@ -3153,27 +2793,28 @@ mod tests {
                 is_dir: false,
             }
         ));
-        let selected = w.journal.jobs[0].clone();
-        w.journal.jobs.clear();
+        let selected = w.runtime.fixture().jobs[0].clone();
+        w.runtime.fixture().jobs.clear();
         for n in 0..260 {
             let mut old = selected.clone();
             old.id = format!("old-{n}");
             old.state = State::Succeeded;
-            w.journal.jobs.push(old);
+            w.runtime.fixture().jobs.push(old);
         }
-        w.journal.jobs.push(selected.clone());
+        w.runtime.fixture().jobs.push(selected.clone());
         w.launch(260, String::new(), &egui::Context::default());
-        assert_eq!(w.journal.jobs.len(), 250);
-        assert_eq!(w.running.as_deref(), Some(selected.id.as_str()));
-        assert_eq!(w.journal.jobs.last().unwrap().id, selected.id);
+        assert_eq!(w.runtime.fixture().jobs.len(), 250);
+        assert_eq!(w.runtime.running_id(), Some(selected.id.as_str()));
+        assert_eq!(w.runtime.fixture().jobs.last().unwrap().id, selected.id);
         let saved: crate::jobs::Journal =
             serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
         assert_eq!(saved.jobs.last().unwrap().state, State::Running);
-        let result =
-            w.rx.as_ref()
-                .unwrap()
-                .recv_timeout(std::time::Duration::from_secs(5))
-                .unwrap();
+        let result = w
+            .runtime
+            .test_receiver()
+            .unwrap()
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
         assert!(matches!(result, Message::Done(Err(e)) if e.contains("Select an item")));
         assert!(!d.path().join("unused").exists());
     }
@@ -3194,8 +2835,8 @@ mod tests {
         std::fs::create_dir(d.path().join("jobs.json")).unwrap();
         click_dialog(&mut w, &p, "Queue operation");
         assert!(w.review.is_some(), "Failed enqueue must retain review");
-        assert!(w.journal.jobs.is_empty());
-        assert!(w.blocked);
+        assert!(w.runtime.fixture().jobs.is_empty());
+        assert!(w.runtime.blocked());
         assert!(
             w.error
                 .as_deref()
@@ -3204,7 +2845,7 @@ mod tests {
         );
         w.review = None;
         w.error = None;
-        w.blocked = false;
+        w.runtime.test_unblock();
         w.plans.version = 1;
         for id in ["first", "second"] {
             w.plans.items.push(crate::plans::Plan {
@@ -3220,8 +2861,8 @@ mod tests {
             });
         }
         w.schedule(&[p], false);
-        assert!(w.blocked);
-        assert!(w.journal.jobs.is_empty());
+        assert!(w.runtime.blocked());
+        assert!(w.runtime.fixture().jobs.is_empty());
         assert!(w.plans.items.iter().all(|plan| plan.next_due == 1));
         let saved = crate::plans::Plans::load(&d.path().join("plans.json")).unwrap();
         assert!(saved.items.iter().all(|plan| plan.next_due == 1));
@@ -3246,7 +2887,7 @@ mod tests {
         std::fs::write(&destination, "existing data").unwrap();
         click_dialog(&mut w, &p, "Queue operation");
         assert!(w.review.is_some());
-        assert!(w.journal.jobs.is_empty());
+        assert!(w.runtime.fixture().jobs.is_empty());
         assert!(w.error.as_deref().unwrap().contains("already exists"));
         assert_eq!(
             std::fs::read_to_string(&destination).unwrap(),
@@ -3305,8 +2946,8 @@ mod tests {
             w.enqueue(&p, Task::Snapshots);
             w.tick(&egui::Context::default(), false);
             assert!(w.password_job.is_some());
-            assert!(w.running.is_none());
-            assert_eq!(w.journal.jobs[0].state, State::Queued);
+            assert!(!w.runtime.running());
+            assert_eq!(w.runtime.fixture().jobs[0].state, State::Queued);
             return;
         }
         let output = std::process::Command::new(std::env::current_exe().unwrap())
@@ -3334,7 +2975,7 @@ mod tests {
             config: vaultbox::Config::defaults(d.path()),
         };
         w.enqueue(&p, Task::Snapshots);
-        w.journal.jobs[0].state = State::Failed;
+        w.runtime.fixture().jobs[0].state = State::Failed;
         fn labels(w: &mut Workbench, p: &Profile, expanded: bool) -> Vec<String> {
             let ctx = egui::Context::default();
             ctx.run(
@@ -3347,7 +2988,8 @@ mod tests {
                 },
                 |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
-                        let id = ui.make_persistent_id(("activity-job", &w.journal.jobs[0].id));
+                        let id = ui
+                            .make_persistent_id(("activity-job", &w.runtime.fixture().jobs[0].id));
                         let mut state =
                             egui::collapsing_header::CollapsingState::load_with_default_open(
                                 ctx, id, expanded,
@@ -3390,7 +3032,7 @@ mod tests {
             text.iter()
                 .any(|s| s.contains("No jobs match these filters"))
         );
-        assert_eq!(w.journal.jobs.len(), 1);
+        assert_eq!(w.runtime.fixture().jobs.len(), 1);
         assert!(w.review.is_none());
     }
     #[test]
@@ -3402,7 +3044,7 @@ mod tests {
             config: vaultbox::Config::defaults(d.path()),
         };
         w.enqueue(&p, Task::Snapshots);
-        let mut job = w.journal.jobs[0].clone();
+        let mut job = w.runtime.fixture().jobs[0].clone();
         let mut filter = JobFilter::default();
         assert!(filter.matches(&job, "other"));
         filter.selected_provider = true;
@@ -3434,7 +3076,7 @@ mod tests {
         filter.state = 4;
         assert!(filter.matches(&job, &p.id));
         assert_eq!(
-            w.journal.jobs[0].state,
+            w.runtime.fixture().jobs[0].state,
             State::Queued,
             "Filtering must not change jobs"
         );
@@ -3448,7 +3090,7 @@ mod tests {
             config: vaultbox::Config::defaults(d.path()),
         };
         w.enqueue(&p, Task::Check { read_data: false });
-        w.journal.jobs[0].state = State::Succeeded;
+        w.runtime.fixture().jobs[0].state = State::Succeeded;
         fn labels(w: &mut Workbench, p: &Profile) -> Vec<String> {
             let ctx = egui::Context::default();
             ctx.run(
@@ -3481,7 +3123,7 @@ mod tests {
                 .any(|s| s.starts_with("Full data check: no result"))
         );
         w.enqueue(&p, Task::Check { read_data: true });
-        w.journal.jobs[1].state = State::Failed;
+        w.runtime.fixture().jobs[1].state = State::Failed;
         let text = labels(&mut w, &p);
         assert!(
             text.iter()
@@ -3570,19 +3212,19 @@ mod tests {
             );
         }
         click(&mut w, &p, &ctx, "Analyze this folder");
-        assert_eq!(w.journal.jobs.len(), 1);
+        assert_eq!(w.runtime.fixture().jobs.len(), 1);
         click(&mut w, &p, &ctx, "Analyze folders and largest files");
         assert_eq!(
-            w.journal.jobs.len(),
+            w.runtime.fixture().jobs.len(),
             1,
             "Pending scans must not be duplicated"
         );
-        w.journal.jobs[0].state = State::Succeeded;
-        w.journal.jobs[0].detail = "Historical fixture report".into();
+        w.runtime.fixture().jobs[0].state = State::Succeeded;
+        w.runtime.fixture().jobs[0].detail = "Historical fixture report".into();
         click(&mut w, &p, &ctx, "Analyze folders and largest files");
-        assert_eq!(w.journal.jobs.len(), 2);
-        w.journal.jobs[1].state = State::Failed;
-        w.journal.jobs[1].detail = "Scan failed".into();
+        assert_eq!(w.runtime.fixture().jobs.len(), 2);
+        w.runtime.fixture().jobs[1].state = State::Failed;
+        w.runtime.fixture().jobs[1].detail = "Scan failed".into();
         let output = frame(&mut w, &p, &ctx, vec![]);
         let labels: Vec<_> = output
             .shapes
@@ -3646,7 +3288,7 @@ mod tests {
         click_restore_label(&mut w, &p, &ctx, "Review restore…");
         assert!(w.review.is_none());
         assert!(
-            w.journal.jobs.is_empty(),
+            w.runtime.fixture().jobs.is_empty(),
             "Review must never execute a restore"
         );
         click_restore_label(&mut w, &p, &ctx, "Restore the entire snapshot");
@@ -3662,8 +3304,11 @@ mod tests {
             w.review.is_none(),
             "Pending snapshot loads must block restore review"
         );
-        assert_eq!(w.journal.jobs.len(), 1);
-        assert!(matches!(w.journal.jobs[0].task, Task::SnapshotFiles { .. }));
+        assert_eq!(w.runtime.fixture().jobs.len(), 1);
+        assert!(matches!(
+            w.runtime.fixture().jobs[0].task,
+            Task::SnapshotFiles { .. }
+        ));
     }
 
     #[test]
@@ -3687,7 +3332,7 @@ mod tests {
         w.tick(&egui::Context::default(), true);
         assert_eq!(PathBuf::from(&w.input), selected);
         assert!(w.review.is_none());
-        assert!(w.journal.jobs.is_empty());
+        assert!(w.runtime.fixture().jobs.is_empty());
         assert!(!w.file_picker.busy());
         w.file_picker = crate::file_picker::Picker::completed_for_test(Ok(None));
         w.tick(&egui::Context::default(), true);
@@ -3697,7 +3342,7 @@ mod tests {
         w.tick(&egui::Context::default(), true);
         assert_eq!(w.error.as_deref(), Some("Portal unavailable"));
         assert_eq!(PathBuf::from(&w.input), selected);
-        assert!(w.journal.jobs.is_empty());
+        assert!(w.runtime.fixture().jobs.is_empty());
     }
 
     #[test]
@@ -3758,47 +3403,6 @@ mod tests {
     }
 
     #[test]
-    fn plan_readiness_distinguishes_disabled_missing_credentials_pause_and_config_change() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut p = Profile {
-            id: "preview".into(),
-            config: vaultbox::Config::defaults(dir.path()),
-        };
-        p.config.password_file = Some(dir.path().join("password"));
-        let mut plan = crate::plans::Plan {
-            id: "plan".into(),
-            name: "Documents".into(),
-            provider_id: p.id.clone(),
-            config: p.config.clone(),
-            folders: vec![dir.path().join("Documents")],
-            interval_hours: 24,
-            enabled: false,
-            next_due: 0,
-            retention: Default::default(),
-        };
-        assert_eq!(
-            plan_readiness(&plan, &p, false, false).1,
-            "Automatic backups are disabled for this plan."
-        );
-        plan.enabled = true;
-        assert!(plan_readiness(&plan, &p, false, false).0);
-        std::fs::write(p.config.password_file.as_ref().unwrap(), "fixture-only").unwrap();
-        assert!(!plan_readiness(&plan, &p, false, false).0);
-        assert!(
-            plan_readiness(&plan, &p, true, false)
-                .1
-                .contains("temporarily paused")
-        );
-        assert!(plan_readiness(&plan, &p, false, true).0);
-        p.config.repository = "changed-repository".into();
-        assert!(
-            plan_readiness(&plan, &p, false, false)
-                .1
-                .contains("connection changed")
-        );
-    }
-
-    #[test]
     fn provider_removal_checks_saved_plans_and_unfinished_jobs() {
         let dir = tempfile::tempdir().unwrap();
         let mut w = Workbench::new(dir.path().join("jobs.json"));
@@ -3814,7 +3418,7 @@ mod tests {
             },
         );
         assert!(w.check_provider_removal(&p.id).is_err());
-        w.journal.jobs[0].state = State::Succeeded;
+        w.runtime.fixture().jobs[0].state = State::Succeeded;
         assert!(w.check_provider_removal(&p.id).is_ok());
         let path = dir.path().join("plans.json");
         let mut saved = crate::plans::Plans::load(&path).unwrap();
@@ -3862,11 +3466,12 @@ mod tests {
                     directory: "/".into(),
                 },
             );
-            let job = workbench.journal.jobs.last_mut().unwrap();
+            let job = workbench.runtime.fixture().jobs.last_mut().unwrap();
             job.state = State::Running;
-            workbench.running = Some(job.id.clone());
+            let id = job.id.clone();
+            workbench.runtime.test_running(Some(id));
             let (tx, rx) = mpsc::channel();
-            workbench.rx = Some(rx);
+            workbench.runtime.test_receive(rx);
             tx.send(Message::Done(Ok(Output::SnapshotFiles {
                 snapshot: snapshot.into(),
                 directory: "/".into(),
@@ -3907,11 +3512,11 @@ mod tests {
                     is_dir: false,
                 },
             );
-            let id = workbench.journal.jobs[0].id.clone();
-            workbench.journal.jobs[0].state = State::Running;
-            workbench.running = Some(id);
+            let id = workbench.runtime.fixture().jobs[0].id.clone();
+            workbench.runtime.fixture().jobs[0].state = State::Running;
+            workbench.runtime.test_running(Some(id));
             let (tx, rx) = mpsc::channel();
-            workbench.rx = Some(rx);
+            workbench.runtime.test_receive(rx);
             tx.send(Message::Done(if failed {
                 Err("Partial move".into())
             } else {
@@ -3919,9 +3524,9 @@ mod tests {
             }))
             .unwrap();
             workbench.tick(&egui::Context::default(), true);
-            assert_eq!(workbench.journal.jobs.len(), 2);
+            assert_eq!(workbench.runtime.fixture().jobs.len(), 2);
             assert_eq!(
-                workbench.journal.jobs[0].state,
+                workbench.runtime.fixture().jobs[0].state,
                 if failed {
                     State::Failed
                 } else {
@@ -3929,25 +3534,25 @@ mod tests {
                 }
             );
             assert!(
-                matches!(&workbench.journal.jobs[1].task, Task::List { directory } if directory == "current")
+                matches!(&workbench.runtime.fixture().jobs[1].task, Task::List { directory } if directory == "current")
             );
-            assert!(workbench.journal.jobs[1].automatic);
-            let finished = workbench.journal.jobs[0].clone();
+            assert!(workbench.runtime.fixture().jobs[1].automatic);
+            let finished = workbench.runtime.fixture().jobs[0].clone();
             // An already queued navigation must win over the automatic refresh.
-            workbench.journal.jobs[1].task = Task::List {
+            workbench.runtime.fixture().jobs[1].task = Task::List {
                 directory: "elsewhere".into(),
             };
             workbench.refresh_after_file_job(&finished);
-            assert_eq!(workbench.journal.jobs.len(), 2);
+            assert_eq!(workbench.runtime.fixture().jobs.len(), 2);
             assert!(
-                matches!(&workbench.journal.jobs[1].task, Task::List { directory } if directory == "elsewhere")
+                matches!(&workbench.runtime.fixture().jobs[1].task, Task::List { directory } if directory == "elsewhere")
             );
-            workbench.journal.jobs.pop();
+            workbench.runtime.fixture().jobs.pop();
             let mut changed = profile.clone();
             changed.config.vault_remote = "other:".into();
             workbench.provider(&changed);
             workbench.refresh_after_file_job(&finished);
-            assert_eq!(workbench.journal.jobs.len(), 1);
+            assert_eq!(workbench.runtime.fixture().jobs.len(), 1);
         }
     }
 
@@ -4085,16 +3690,16 @@ mod tests {
         });
         w.schedule(std::slice::from_ref(&profile), false);
         w.schedule(std::slice::from_ref(&profile), false);
-        assert_eq!(w.journal.jobs.len(), 1);
-        assert!(w.journal.jobs[0].automatic);
+        assert_eq!(w.runtime.fixture().jobs.len(), 1);
+        assert!(w.runtime.fixture().jobs[0].automatic);
         assert!(w.plans.items[0].next_due > history::now());
-        w.journal.jobs[0].state = State::Succeeded;
+        w.runtime.fixture().jobs[0].state = State::Succeeded;
         w.plans.items[0].next_due = 1;
         let mut changed = profile;
         changed.config.repository = "different-repository".into();
         w.schedule(&[changed], false);
         assert_eq!(
-            w.journal.jobs.len(),
+            w.runtime.fixture().jobs.len(),
             1,
             "Changed provider must not be used by an old plan"
         );
@@ -4119,12 +3724,12 @@ mod tests {
                 tag: None,
             },
         );
-        let id = w.journal.jobs[0].id.clone();
-        w.journal.jobs[0].state = State::Running;
-        w.journal.jobs[0].started = Some(1);
-        w.running = Some(id.clone());
+        let id = w.runtime.fixture().jobs[0].id.clone();
+        w.runtime.fixture().jobs[0].state = State::Running;
+        w.runtime.fixture().jobs[0].started = Some(1);
+        w.runtime.test_running(Some(id.clone()));
         w.request_cancel_for_quit();
-        assert!(w.cancel.load(Ordering::Relaxed));
+        assert!(w.runtime.test_cancelled());
         assert!(
             !w.cancel_queued_for_quit(),
             "Must wait for worker completion"
@@ -4133,7 +3738,7 @@ mod tests {
         drop(w);
         let mut w = Workbench::new(path.clone());
         assert_eq!(w.recovery_count(), 1);
-        assert_eq!(w.journal.jobs[0].state, State::Interrupted);
+        assert_eq!(w.runtime.fixture().jobs[0].state, State::Interrupted);
         w.plans.items.push(crate::plans::Plan {
             id: "plan".into(),
             name: "Test".into(),
@@ -4146,7 +3751,7 @@ mod tests {
             retention: Default::default(),
         });
         w.schedule(std::slice::from_ref(&p), false);
-        assert_eq!(w.journal.jobs.len(), 1);
+        assert_eq!(w.runtime.fixture().jobs.len(), 1);
         assert_eq!(w.plans.items[0].next_due, 1);
         w.acknowledge_recovery(&id);
         assert_eq!(w.recovery_count(), 0);
@@ -4154,10 +3759,10 @@ mod tests {
         assert_eq!(persisted.jobs[0].state, State::Interrupted);
         assert!(persisted.jobs[0].recovery_reviewed);
         w.schedule(std::slice::from_ref(&p), false);
-        assert_eq!(w.journal.jobs.len(), 2);
-        assert!(w.journal.jobs[1].automatic);
+        assert_eq!(w.runtime.fixture().jobs.len(), 2);
+        assert!(w.runtime.fixture().jobs[1].automatic);
         assert!(w.cancel_queued_for_quit());
-        assert_eq!(w.journal.jobs[1].state, State::Cancelled);
+        assert_eq!(w.runtime.fixture().jobs[1].state, State::Cancelled);
     }
 
     fn click_dialog(w: &mut Workbench, p: &Profile, label: &str) {
@@ -4268,14 +3873,14 @@ mod tests {
             w.retention_confirmation = confirmation.into();
             click_dialog(&mut w, &profile, "Queue operation");
             assert!(w.review.is_some());
-            assert!(w.journal.jobs.is_empty());
+            assert!(w.runtime.fixture().jobs.is_empty());
         }
         w.retention_confirmation = "REMOVE SNAPSHOTS".into();
         click_dialog(&mut w, &profile, "Queue operation");
         assert!(w.review.is_none());
-        assert_eq!(w.journal.jobs.len(), 1);
-        assert_eq!(w.journal.jobs[0].task, task);
-        assert_eq!(w.journal.jobs[0].state, State::Queued);
+        assert_eq!(w.runtime.fixture().jobs.len(), 1);
+        assert_eq!(w.runtime.fixture().jobs[0].task, task);
+        assert_eq!(w.runtime.fixture().jobs[0].state, State::Queued);
         w.review(&profile, task);
         assert!(
             w.retention_confirmation.is_empty(),
@@ -4283,7 +3888,7 @@ mod tests {
         );
         click_dialog(&mut w, &profile, "Cancel");
         assert!(w.review.is_none());
-        assert_eq!(w.journal.jobs.len(), 1);
+        assert_eq!(w.runtime.fixture().jobs.len(), 1);
     }
     #[test]
     fn plan_dialog_buttons_save_cancel_and_guard_removal() {
@@ -4365,7 +3970,7 @@ mod tests {
         click_dialog(&mut w, &profile, "Remove plan");
         assert!(w.plan_remove.is_some());
         assert_eq!(w.plans.items.len(), 1);
-        w.journal.jobs.last_mut().unwrap().state = State::Cancelled;
+        w.runtime.fixture().jobs.last_mut().unwrap().state = State::Cancelled;
         click_dialog(&mut w, &profile, "Remove plan");
         assert!(w.plan_remove.is_none());
         assert!(
@@ -4375,7 +3980,7 @@ mod tests {
                 .is_empty()
         );
         assert_eq!(
-            w.journal.jobs.len(),
+            w.runtime.fixture().jobs.len(),
             1,
             "Removing a plan must retain job history"
         );
@@ -4439,9 +4044,9 @@ mod tests {
     fn second_window_cannot_write_queue() {
         let d = tempfile::tempdir().unwrap();
         let first = Workbench::new(d.path().join("jobs.json"));
-        assert!(!first.blocked);
+        assert!(!first.runtime.blocked());
         let mut second = Workbench::new(d.path().join("jobs.json"));
-        assert!(second.blocked);
+        assert!(second.runtime.blocked());
         second.enqueue(
             &Profile {
                 id: "p".into(),
@@ -4449,6 +4054,6 @@ mod tests {
             },
             Task::Snapshots,
         );
-        assert!(second.journal.jobs.is_empty());
+        assert!(second.runtime.jobs().is_empty());
     }
 }
