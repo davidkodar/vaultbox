@@ -345,6 +345,25 @@ impl Workbench {
             None => format!("{queued} storage jobs queued"),
         }
     }
+    pub fn running(&self) -> bool {
+        self.running.is_some()
+    }
+    pub fn cancel_queued_for_quit(&mut self) -> bool {
+        if self.running() {
+            return false;
+        }
+        let ids: Vec<_> = self
+            .journal
+            .jobs
+            .iter()
+            .filter(|job| job.state == State::Queued)
+            .map(|job| job.id.clone())
+            .collect();
+        for id in ids {
+            self.cancel_job(&id);
+        }
+        !self.blocked
+    }
     pub fn active(&self) -> bool {
         self.journal.jobs.iter().any(|j| j.state.unfinished())
     }
@@ -1885,7 +1904,7 @@ impl Workbench {
     pub fn dialogs(&mut self, ctx: &egui::Context, _p: &Profile) {
         if let Some(mut plan) = self.plan_edit.take() {
             let mut keep = true;
-            egui::Window::new("Edit backup plan").collapsible(false).default_width(560.).show(ctx,|ui| {
+            crate::dialog::window("Edit backup plan").collapsible(false).default_width(560.).show(ctx,|ui| {
                 ui.label("Plan name");ui.text_edit_singleline(&mut plan.name);
                 ui.label("Source folders — one absolute path per line");ui.add(egui::TextEdit::multiline(&mut self.plan_folders).desired_rows(3).desired_width(f32::INFINITY));
                 let credentials=plan.config.password_file.as_ref().is_some_and(|p|p.is_file());
@@ -1912,7 +1931,7 @@ impl Workbench {
             }
         }
         if let Some(plan) = self.plan_remove.clone() {
-            egui::Window::new("Remove backup plan?").collapsible(false).show(ctx,|ui|{
+            crate::dialog::window("Remove backup plan?").collapsible(false).show(ctx,|ui|{
                 ui.strong(&plan.name);ui.label("Remove this schedule and its saved policy. Existing snapshots, restored files and activity history are kept.");
                 let pending=self.journal.jobs.iter().any(|j|j.state.unfinished() && matches!(&j.task,Task::Backup{tag:Some(tag),..} if *tag==plan.tag()));
                 if pending{ui.label("Finish or cancel this plan's queued and running backups before removing it.");}
@@ -1921,7 +1940,7 @@ impl Workbench {
             });
         }
         if let Some(error) = self.error.clone() {
-            egui::Window::new("Storage job needs attention")
+            crate::dialog::window("Storage job needs attention")
                 .collapsible(false)
                 .show(ctx, |ui| {
                     ui.label(&error);
@@ -1935,7 +1954,7 @@ impl Workbench {
         }
         if let Some((profile, mut task)) = self.compose.take() {
             let mut keep = true;
-            egui::Window::new(task.label())
+            crate::dialog::window(task.label())
                 .collapsible(false)
                 .default_width(520.)
                 .show(ctx, |ui| {
@@ -2020,7 +2039,7 @@ impl Workbench {
         }
         if let Some(review) = self.review.take() {
             let mut keep = true;
-            egui::Window::new(&review.title).collapsible(false).default_width(540.).show(ctx,|ui|{
+            crate::dialog::window(&review.title).collapsible(false).default_width(540.).show(ctx,|ui|{
             ui.strong(&review.profile.config.name);ui.label(if review.task.read_only(){"Read-only operation"}else{"Review the exact source and destination before queuing this change."});
             if review.task.needs_password() { ui.label(format!("Repository: {}", review.profile.config.repository)); }
             egui::ScrollArea::vertical().id_salt("review-operation-details").max_height((ctx.screen_rect().height()*0.4).max(100.)).show(ui, |ui| task_summary(ui,&review.task));
@@ -2220,6 +2239,33 @@ fn analysis_results<'a>(ui: &mut egui::Ui, mut jobs: impl Iterator<Item = &'a cr
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn quitting_cancels_password_wait_without_starting_job() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("jobs.json");
+        let mut w = Workbench::new(path.clone());
+        let p = Profile {
+            id: "fixture".into(),
+            config: vaultbox::Config::defaults(dir.path()),
+        };
+        assert!(w.enqueue(&p, Task::Snapshots));
+        let id = w.journal.jobs.last().unwrap().id.clone();
+        w.password_job = Some(id.clone());
+        w.password = "fixture-secret".into();
+        // A live process must never be abandoned by the quit path.
+        w.running = Some(id);
+        assert!(!w.cancel_queued_for_quit());
+        assert!(w.active());
+        w.running = None;
+        assert!(w.cancel_queued_for_quit());
+        assert!(!w.active());
+        assert!(w.password_job.is_none());
+        assert!(w.password.is_empty());
+        assert_eq!(w.journal.jobs.last().unwrap().state, State::Cancelled);
+        drop(w);
+        let w = Workbench::new(path);
+        assert_eq!(w.journal.jobs.last().unwrap().state, State::Cancelled);
+    }
     fn restore_frame(
         w: &mut Workbench,
         p: &Profile,

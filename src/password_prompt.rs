@@ -30,7 +30,7 @@ impl Prompt {
             self.focused = false;
         }
         let mut decision = Decision::Pending;
-        egui::Window::new("Backup password required")
+        crate::dialog::window("Backup password required")
             .id(egui::Id::new(("repository-password", request)))
             .collapsible(false)
             .resizable(false)

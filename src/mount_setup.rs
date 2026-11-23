@@ -33,7 +33,7 @@ pub fn review_ui(
     error: Option<&str>,
 ) -> ReviewAction {
     let mut action = ReviewAction::None;
-    egui::Window::new("Review mount service").id(egui::Id::new("mount-service-review")).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO).show(ctx, |ui| {
+    crate::dialog::window("Review mount service").id(egui::Id::new("mount-service-review")).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO).show(ctx, |ui| {
         ui.set_width(560.0_f32.min((ctx.screen_rect().width() - 48.).max(240.)));
         ui.heading(if setup.editing() { "Mount cache settings" } else { "Set up a live-drive mount" });
         ui.label(if setup.editing() {

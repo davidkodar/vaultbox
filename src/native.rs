@@ -115,11 +115,7 @@ impl ApplicationHandler for Resident {
         };
         match event {
             WindowEvent::CloseRequested => {
-                if self.app.close_to_background() {
-                    self.app.hidden = true;
-                } else {
-                    self.app.quit = true;
-                }
+                self.app.quit = true;
             }
             WindowEvent::Resized(size) => {
                 if let (Some(w), Some(h)) =

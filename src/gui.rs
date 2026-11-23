@@ -1960,10 +1960,7 @@ impl Gui {
                 ui.colored_label(ui.visuals().error_fg_color, error);
             }
 
-            ui.checkbox(
-                &mut self.settings.close_to_background,
-                "Keep running in the background when the window closes",
-            );
+            ui.label("Closing the window asks whether to quit or keep running in the background.");
             ui.checkbox(
                 &mut self.schedules_paused,
                 "Pause scheduled backups for this session",
@@ -2200,7 +2197,7 @@ impl Gui {
     fn modals(&mut self, ctx: &egui::Context) {
         if let Some(mut editor) = self.editor.take() {
             let mut keep = true;
-            egui::Window::new(if editor.new {"Connect existing storage"}else{"Connection settings"})
+            crate::dialog::window(if editor.new {"Connect existing storage"}else{"Connection settings"})
                 .collapsible(false).default_width(680.).anchor(egui::Align2::CENTER_CENTER,[0.,0.]).show(ctx,|ui| {
                 ui.strong(&editor.profile.config.name);
                 ui.label("Connection details stay separate from live-drive and backup settings.");
@@ -2286,7 +2283,7 @@ impl Gui {
         }
         if let Some(id) = self.remove.clone() {
             let plans = self.workbench.provider_plan_names(&id);
-            egui::Window::new("Remove provider profile?").collapsible(false)
+            crate::dialog::window("Remove provider profile?").collapsible(false)
                 .anchor(egui::Align2::CENTER_CENTER, [0., 0.]).show(ctx, |ui| {
                     if let Some(profile) = self.catalog.profiles.iter().find(|p| p.id == id) {
                         ui.heading(&profile.config.name);
@@ -2321,7 +2318,9 @@ impl Gui {
                     });
                 });
         }
-        if let Some(action) = self.pending.as_ref() {
+        if !self.quit
+            && let Some(action) = self.pending.as_ref()
+        {
             let request = format!("{}:{}", self.c.repository, action.label());
             match self.password_prompt.show(
                 ctx,
@@ -2343,35 +2342,35 @@ impl Gui {
             }
         }
         if self.cleanup {
-            egui::Window::new("Permanently change backup history").collapsible(false).anchor(egui::Align2::CENTER_CENTER,[0.,0.]).show(ctx,|ui|{ui.strong(&self.c.name);ui.label(&self.c.repository);ui.label("These saved patterns will be removed from existing snapshots. Originals are forgotten; unreferenced data is pruned.");egui::ScrollArea::vertical().max_height(140.).show(ui,|ui|{ui.monospace(&self.original);});ui.label("Type REWRITE AND PRUNE to confirm");ui.text_edit_singleline(&mut self.confirmation);ui.horizontal(|ui|{if ui.add_enabled(self.confirmation=="REWRITE AND PRUNE",egui::Button::new("Rewrite and prune")).clicked(){self.cleanup=false;self.start(Action::Cleanup);}
+            crate::dialog::window("Permanently change backup history").collapsible(false).anchor(egui::Align2::CENTER_CENTER,[0.,0.]).show(ctx,|ui|{ui.strong(&self.c.name);ui.label(&self.c.repository);ui.label("These saved patterns will be removed from existing snapshots. Originals are forgotten; unreferenced data is pruned.");egui::ScrollArea::vertical().max_height(140.).show(ui,|ui|{ui.monospace(&self.original);});ui.label("Type REWRITE AND PRUNE to confirm");ui.text_edit_singleline(&mut self.confirmation);ui.horizontal(|ui|{if ui.add_enabled(self.confirmation=="REWRITE AND PRUNE",egui::Button::new("Rewrite and prune")).clicked(){self.cleanup=false;self.start(Action::Cleanup);}
 if ui.button("Cancel").clicked(){self.cleanup=false;}});});
         }
         if self.quit {
-            egui::Window::new("Close Vaultbox?")
+            crate::dialog::window("Close Vaultbox?")
                 .collapsible(false)
-                .anchor(egui::Align2::CENTER_CENTER, [0., 0.])
+                .resizable(false)
+                .default_width(520.)
                 .show(ctx, |ui| {
-                    ui.label(if self.busy || self.workbench.active() || self.setup_running() {
-                        "An operation is running. Wait or cancel it before closing."
-                    } else if self.excludes != self.original
-                        || self.settings != self.catalog.settings
-                        || self.has_open_setup()
-                    {
-                        "Settings or setup forms are open. Quitting discards unsaved edits and unfinished setup. Storage already created or account credentials already saved are kept."
-                    } else {
-                        "Snapshot mounts created here will be unmounted first."
-                    });
-                    ui.horizontal(|ui| {
-                        if ui
-                            .add_enabled(
-                                !self.busy && !self.workbench.active() && !self.setup_running(),
-                                egui::Button::new("Quit Vaultbox"),
-                            )
-                            .clicked()
+                    let running = self.busy || self.workbench.running() || self.setup_running();
+                    ui.heading("Quit or keep running?");
+                    ui.label("Keep running in background: backups and schedules continue. Reopen Vaultbox from the launcher or tray.");
+                    ui.label("Quit Vaultbox: stop the app and its schedules. Queued jobs and password requests are cancelled; unsaved edits are discarded. Saved backups are kept.");
+                    if running {
+                        ui.colored_label(ui.visuals().warn_fg_color, "An operation is running. Wait for it to finish, or cancel it in Jobs before quitting.");
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.add_enabled(!running, egui::Button::new("Quit Vaultbox")).clicked()
+                            && self.workbench.cancel_queued_for_quit()
                         {
+                            self.pending = None;
+                            self.password.zeroize();
                             self.send(Action::Shutdown, String::new(), false);
                         }
-                        if ui.button("Keep open").clicked() {
+                        if ui.add_enabled(self.host.is_some(), egui::Button::new("Keep running in background")).clicked() {
+                            self.quit = false;
+                            self.hidden = true;
+                        }
+                        if ui.button("Cancel").clicked() {
                             self.quit = false;
                         }
                     });
@@ -2696,9 +2695,6 @@ impl Gui {
     }
 }
 impl Gui {
-    pub(crate) fn close_to_background(&self) -> bool {
-        self.catalog.settings.close_to_background && !self.quit && self.host.is_some()
-    }
     pub(crate) fn active_work(&self) -> bool {
         self.busy || self.workbench.active() || self.wizard.is_some()
     }
@@ -2714,10 +2710,6 @@ impl Gui {
             return;
         }
         if ctx.input(|i| i.viewport().close_requested()) && !self.closed {
-            if self.catalog.settings.close_to_background && !self.quit && self.host.is_some() {
-                self.hidden = true;
-                return;
-            }
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.quit = true;
         }
@@ -2918,7 +2910,9 @@ impl Gui {
             .find(|p| p.id == self.catalog.active)
             .unwrap()
             .clone();
-        self.workbench.dialogs(ctx, &p);
+        if !self.quit {
+            self.workbench.dialogs(ctx, &p);
+        }
         self.provision_ui(ctx);
         if let Some(mut setup) = self.mount_setup.take() {
             let action =
@@ -3002,7 +2996,7 @@ impl Gui {
             return;
         };
         let mut keep = true;
-        egui::Window::new(if wizard.renewal {"Renew provider sign-in"}else{"Add storage provider"}).collapsible(false).default_width(650.).anchor(egui::Align2::CENTER_CENTER,[0.,0.]).show(ctx, |ui| {
+        crate::dialog::window(if wizard.renewal {"Renew provider sign-in"}else{"Add storage provider"}).collapsible(false).default_width(650.).anchor(egui::Align2::CENTER_CENTER,[0.,0.]).show(ctx, |ui| {
             let provider = crate::onboarding::PROVIDERS[wizard.provider];
             let step_label = if !wizard.started { "1 / Choose provider" } else if wizard.step.as_ref().is_none_or(|s|!s.state.is_empty()) { "2 / Sign in and configure" } else if !wizard.verified { "3 / Check connection" } else { "4 / Connect account" };
             ui.heading(step_label);
@@ -3088,7 +3082,7 @@ impl Gui {
             return;
         };
         let mut keep = true;
-        egui::Window::new("Set up encrypted storage").collapsible(false).default_width(620.).anchor(egui::Align2::CENTER_CENTER,[0.,0.]).show(ctx,|ui|{
+        crate::dialog::window("Set up encrypted storage").collapsible(false).default_width(620.).anchor(egui::Align2::CENTER_CENTER,[0.,0.]).show(ctx,|ui|{
             ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
             ui.strong(&wizard.source.config.name);
             let body_width = ui.available_width().min(600.);

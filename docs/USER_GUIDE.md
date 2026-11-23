@@ -140,7 +140,7 @@ uploads complete before stopping its mount service.
 By default, closing the window keeps Vaultbox running: scheduled backups,
 transfers and the queue retain their process and state. The native Wayland/X11
 event loop stays alive without a window. Reopening from the launcher reuses the
-resident instance. Settings can disable close-to-background; explicit Quit waits
+resident instance. Closing asks whether to quit or stay in the background; explicit Quit waits
 for active work and unmounts owned snapshot browsing before exit.
 
 The StatusNotifier tray menu offers Open, Jobs, Pause scheduled backups, and Quit.
@@ -246,7 +246,7 @@ rewrite succeeds. This permanently changes history. External processes still
 obey restic repository locks; no `--no-lock` or forced unlock is used.
 
 Snapshot browsing is read-only. Mounts created here are unmounted when Vaultbox
-quits normally. Closing the window with background mode enabled keeps the app
+quits normally. Choosing Keep running in background keeps the app
 and its owned mounts running. A crash or forced termination can leave a mount active; inspect it and
 recover with `fusermount -u /your/snapshot/mount`. An integrity check validates
 repository structure; it is not a complete data read or a verified restore.
@@ -491,3 +491,11 @@ the backup repository password. The outlined field receives keyboard focus
 automatically, masks input by default, and offers an explicit reveal checkbox.
 **Unlock and continue** uses the password for that operation without saving it;
 **Cancel operation** clears the entered password and cancels the request.
+
+
+Closing the app window asks whether to **Quit Vaultbox**, **Keep running in
+background**, or **Cancel**. Quitting cancels queued jobs and pending password
+requests and discards unsaved edits. Running operations must finish or be
+cancelled in Jobs first. Choosing background keeps schedules and jobs running.
+All app-owned dialogs are fixed at the center of the app window. System file
+pickers and provider sign-in windows are positioned by the desktop or browser.
