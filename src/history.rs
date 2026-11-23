@@ -115,6 +115,29 @@ pub fn timestamp(epoch: u64) -> String {
         )
     }
 }
+/// User-facing schedule time in the desktop process's local timezone.
+pub fn local_timestamp(epoch: u64) -> String {
+    let time = epoch as libc::time_t;
+    unsafe {
+        let mut result: libc::tm = std::mem::zeroed();
+        if libc::localtime_r(&time, &mut result).is_null() {
+            return timestamp(epoch);
+        }
+        let mut buffer = [0 as libc::c_char; 80];
+        if libc::strftime(
+            buffer.as_mut_ptr(),
+            buffer.len(),
+            c"%Y-%m-%d %H:%M %Z".as_ptr(),
+            &result,
+        ) == 0
+        {
+            return timestamp(epoch);
+        }
+        std::ffi::CStr::from_ptr(buffer.as_ptr())
+            .to_string_lossy()
+            .into_owned()
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;

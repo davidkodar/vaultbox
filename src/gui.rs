@@ -1419,6 +1419,7 @@ impl Gui {
         ui.separator();
         self.workbench.backup_access(ui, &profile);
         ui.add_space(8.);
+        self.workbench.backup_progress(ui, &profile);
         if self.backup_section == 2 {
             self.workbench.restores(ui, &profile);
             return;

@@ -96,6 +96,99 @@ fn plan_readiness_with_keyring(
     )
 }
 
+fn plan_schedule_label(plan: &crate::plans::Plan, paused: bool, blocked: bool) -> String {
+    if !plan.enabled {
+        format!(
+            "Automatic backups are off · Saved interval: every {} hours · No backup is scheduled",
+            plan.interval_hours
+        )
+    } else if blocked || paused {
+        format!(
+            "Schedule {} · Every {} hours · Next run waits until this is resolved",
+            if blocked {
+                "blocked"
+            } else {
+                "paused for this session"
+            },
+            plan.interval_hours
+        )
+    } else {
+        format!(
+            "Automatic backups on · Every {} hours · Next due {}",
+            plan.interval_hours,
+            history::local_timestamp(plan.next_due)
+        )
+    }
+}
+
+fn progress_ui(ui: &mut egui::Ui, progress: &jobs::Progress, binary: bool, backup: bool) {
+    if let Some(total) = progress.total.filter(|n| *n > 0) {
+        ui.add(
+            egui::ProgressBar::new((progress.bytes as f64 / total as f64).clamp(0., 1.) as f32)
+                .show_percentage(),
+        );
+        ui.label(format!(
+            "{} of {} {}",
+            vaultbox::capacity::format_bytes(Some(progress.bytes), binary),
+            vaultbox::capacity::format_bytes(Some(total), binary),
+            if backup { "processed" } else { "transferred" }
+        ));
+        if backup && progress.bytes >= total {
+            ui.label("Finishing the snapshot; waiting for restic to confirm completion.");
+        }
+    } else {
+        ui.add(
+            egui::ProgressBar::new(0.)
+                .animate(true)
+                .text("Scanning files · total size not yet known"),
+        );
+        ui.label(format!(
+            "{} processed so far",
+            vaultbox::capacity::format_bytes(Some(progress.bytes), binary)
+        ));
+    }
+    ui.horizontal_wrapped(|ui| {
+        if let Some(files) = progress.files {
+            ui.label(match progress.total_files {
+                Some(total) => format!("{files} of {total} files processed"),
+                None => format!("{files} files processed"),
+            });
+        }
+        if let Some(eta) = progress.eta.filter(|n| n.is_finite() && *n >= 0.) {
+            ui.label(format!(
+                "Estimated time remaining: {}m {}s",
+                eta as u64 / 60,
+                eta as u64 % 60
+            ));
+        }
+        if !backup && let Some(speed) = progress.speed.filter(|n| n.is_finite() && *n >= 0.) {
+            ui.label(format!(
+                "{}/s",
+                vaultbox::capacity::format_bytes(Some(speed as u64), binary)
+            ));
+        }
+    });
+    for file in progress.current_files.iter().take(3) {
+        ui.add(egui::Label::new(format!("Reading: {file}")).truncate())
+            .on_hover_text(file);
+    }
+    if progress.current_files.len() > 3 {
+        ui.small("Additional files are being read in parallel.");
+    }
+    if progress.errors > 0 {
+        ui.colored_label(
+            ui.visuals().warn_fg_color,
+            format!(
+                "{} read errors reported so far; review the final job result.",
+                progress.errors
+            ),
+        );
+    }
+    if backup {
+        ui.small("Progress measures source data processed, not upload size. Totals can change while scanning.");
+    }
+}
+
 fn file_cell(ui: &mut egui::Ui, size: [f32; 2], widget: impl egui::Widget) -> egui::Response {
     ui.allocate_ui_with_layout(
         size.into(),
@@ -317,6 +410,53 @@ impl Workbench {
             lock,
             completed: Vec::new(),
         }
+    }
+    pub fn backup_progress(&mut self, ui: &mut egui::Ui, p: &Profile) {
+        let matches = |j: &&Job| {
+            j.provider_id == p.id && j.config == p.config && matches!(j.task, Task::Backup { .. })
+        };
+        let latest = self
+            .journal
+            .jobs
+            .iter()
+            .filter(matches)
+            .find(|j| j.state == State::Running)
+            .or_else(|| {
+                self.journal
+                    .jobs
+                    .iter()
+                    .filter(matches)
+                    .find(|j| j.state == State::Queued)
+            })
+            .or_else(|| self.journal.jobs.iter().rev().find(matches))
+            .cloned();
+        let Some(job) = latest else {
+            return;
+        };
+        egui::Frame::group(ui.style()).inner_margin(12.).show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.strong(if job.state.unfinished() {"Backup in progress"} else {"Latest backup"});
+                ui.label(if self.password_job.as_deref() == Some(&job.id) {"Waiting for repository password"} else {job.state.label()});
+                ui.small(if job.automatic {"Automatic"} else {"Started manually"});
+            });
+            if let Task::Backup { folders, .. } = &job.task {
+                ui.label(format!("Source folders: {}", folders.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(" · ")));
+            }
+            if let Some(started) = job.started {
+                let elapsed = job.finished.unwrap_or_else(history::now).saturating_sub(started);
+                ui.small(format!("Elapsed: {}m {}s", elapsed / 60, elapsed % 60));
+            }
+            if job.state == State::Running {
+                if let Some(progress) = &job.progress { progress_ui(ui, progress, self.binary_units, true); }
+                else { ui.add(egui::ProgressBar::new(0.).animate(true).text("Opening repository and preparing backup…")); }
+            } else if job.state == State::Queued {
+                ui.label("Queued. This backup starts after earlier operations and any password request are resolved.");
+            }
+            if !job.detail.is_empty() { ui.label(&job.detail); }
+            if job.state.unfinished() && ui.button("Cancel this backup").clicked() { self.cancel_job(&job.id); }
+        });
+        ui.add_space(8.);
     }
     pub fn backup_access(&mut self, ui: &mut egui::Ui, p: &Profile) {
         let repo = &p.config.repository;
@@ -1518,7 +1658,8 @@ impl Workbench {
                     if ui.add_enabled(same && !self.blocked && !pending,egui::Button::new("Run now")).clicked(){self.enqueue(p,Task::Backup {folders:plan.folders.clone(),tag:Some(plan.tag())});}
                     if ui.add_enabled(same && !self.blocked,egui::Button::new("Preview retention")).clicked(){self.enqueue(p,Task::RetentionPreview {tag:plan.tag(),policy:plan.retention.clone()});}
                 });
-                ui.label(format!("{} · Every {} hours · Next due {}",if plan.enabled {"Scheduled"}else{"Paused"},plan.interval_hours,history::timestamp(plan.next_due)));
+                ui.label(plan_schedule_label(&plan, self.scheduling_paused, warning));
+                if !plan.enabled { ui.small("Run now starts one backup only. Open Edit plan and select Enable scheduled backups to turn on the recurring schedule."); }
                 ui.horizontal_wrapped(|ui|{
                     if ui.add_enabled(same && !self.blocked,egui::Button::new("Edit plan…")).clicked(){match plan_folder_text(&plan.folders) { Ok(text) => { self.plan_folders=text;self.plan_new=false;self.plan_edit=Some(plan.clone()); }, Err(error) => self.error=Some(error.to_string()) }}
                     if ui.add_enabled(!self.blocked,egui::Button::new("Remove plan…")).clicked(){self.plan_remove=Some(plan.clone());}
@@ -2013,27 +2154,8 @@ impl Workbench {
                     ui.small(if job.automatic { "Automatic" } else { "Manual" });
                     ui.small(history::timestamp(job.created));
                 });
-                if let Some(progress) = &job.progress {
-                    if let Some(total) = progress.total.filter(|n| *n > 0) {
-                        ui.add(
-                            egui::ProgressBar::new(
-                                (progress.bytes as f64 / total as f64).clamp(0., 1.) as f32,
-                            )
-                            .show_percentage(),
-                        );
-                    }
-                    ui.label(format!(
-                        "{} bytes transferred{}{}",
-                        progress.bytes,
-                        progress
-                            .speed
-                            .map(|v| format!(" · {v:.0} bytes/s"))
-                            .unwrap_or_default(),
-                        progress
-                            .eta
-                            .map(|v| format!(" · {v:.0}s remaining"))
-                            .unwrap_or_default()
-                    ));
+                if job.state == State::Running && let Some(progress) = &job.progress {
+                    progress_ui(ui, progress, self.binary_units, matches!(job.task, Task::Backup {..}));
                 }
                 if !job.detail.is_empty() {
                     ui.label(&job.detail);
@@ -2477,6 +2599,29 @@ fn analysis_results<'a>(ui: &mut egui::Ui, mut jobs: impl Iterator<Item = &'a cr
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn paused_plan_does_not_advertise_a_due_time() {
+        let d = tempfile::tempdir().unwrap();
+        let plan = crate::plans::Plan {
+            id: "fixture".into(),
+            name: "Example".into(),
+            provider_id: "fixture".into(),
+            config: vaultbox::Config::defaults(d.path()),
+            folders: vec![d.path().into()],
+            interval_hours: 24,
+            enabled: false,
+            next_due: 123456,
+            retention: Default::default(),
+        };
+        let text = plan_schedule_label(&plan, false, false);
+        assert!(text.contains("No backup is scheduled"));
+        assert!(!text.contains("Next due"));
+        let mut plan = plan;
+        plan.enabled = true;
+        assert!(!plan_schedule_label(&plan, true, false).contains("Next due"));
+        assert!(!plan_schedule_label(&plan, false, true).contains("Next due"));
+        assert!(plan_schedule_label(&plan, false, false).contains("Next due"));
+    }
     #[test]
     #[ignore = "requires installed restic; isolated local repository"]
     fn cli_snapshot_browsing_reuses_validated_session_without_mounting() {

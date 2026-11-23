@@ -226,6 +226,10 @@ pub struct Progress {
     pub total: Option<u64>,
     pub speed: Option<f64>,
     pub eta: Option<f64>,
+    pub files: Option<u64>,
+    pub total_files: Option<u64>,
+    pub current_files: Vec<String>,
+    pub errors: u64,
 }
 #[derive(Default, Serialize, Deserialize)]
 pub struct Journal {

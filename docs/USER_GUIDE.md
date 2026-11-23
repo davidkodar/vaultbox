@@ -556,3 +556,22 @@ health. Last successful repository access and the latest integrity-check result
 are displayed separately, including whether that check read all data.
 See the [restic format specification](https://restic.readthedocs.io/en/stable/100_references.html).
 Restored files are decrypted on the local computer.
+
+
+### Backup progress and schedule status
+
+Every Backups tab shows the active backup (or latest result), its source folders,
+elapsed time and cancellation control. Vaultbox requests periodic restic progress
+even without a terminal. The bar measures source bytes processed, with file
+counts, estimated remaining time and current file paths when restic supplies
+them. Before a total is known, it shows an indeterminate preparation/scanning
+state; a full bar can still be followed by finalizing the snapshot.
+
+Completed backups keep a summary with snapshot ID, processed/new/changed/unchanged
+file counts and restic's reported data sizes. Processing size is not upload size
+because restic deduplicates data. Short backups may finish before a periodic update.
+
+**Run now** performs one backup; it does not enable the recurring schedule.
+Disabled plans state that no automatic backup is scheduled and show no due date.
+Enabled schedules display their due date in the local timezone. A globally paused
+or blocked schedule explains that it is waiting instead of promising a run.

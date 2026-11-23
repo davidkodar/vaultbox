@@ -374,9 +374,35 @@ fn progress(line: &str) -> Option<Progress> {
     let bytes = stats
         .get("bytes")
         .or_else(|| stats.get("bytes_done"))
-        .or_else(|| stats.get("bytes_restored"))?
-        .as_u64()?;
+        .or_else(|| stats.get("bytes_restored"))
+        .and_then(|v| v.as_u64());
+    let bytes = match bytes {
+        Some(bytes) => bytes,
+        None if stats.get("message_type").and_then(|v| v.as_str()) == Some("status") => 0,
+        None => return None,
+    };
     Some(Progress {
+        files: stats
+            .get("files_done")
+            .or_else(|| stats.get("files_restored"))
+            .and_then(|v| v.as_u64()),
+        total_files: stats.get("total_files").and_then(|v| v.as_u64()),
+        current_files: stats
+            .get("current_files")
+            .and_then(|v| v.as_array())
+            .map(|paths| {
+                paths
+                    .iter()
+                    .filter_map(|v| v.as_str())
+                    .take(8)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default(),
+        errors: stats
+            .get("error_count")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0),
         bytes,
         total: stats
             .get("totalBytes")
@@ -389,6 +415,33 @@ fn progress(line: &str) -> Option<Progress> {
             .or_else(|| stats.get("seconds_remaining"))
             .and_then(|v| v.as_f64()),
     })
+}
+fn backup_summary(line: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(line).ok()?;
+    if v.get("message_type")?.as_str()? != "summary" {
+        return None;
+    }
+    let number = |key: &str| {
+        v.get(key)
+            .and_then(|v| v.as_u64())
+            .map(|n| n.to_string())
+            .unwrap_or_else(|| "not reported".into())
+    };
+    let size =
+        |key: &str| vaultbox::capacity::format_bytes(v.get(key).and_then(|v| v.as_u64()), false);
+    let snapshot = v
+        .get("snapshot_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("not reported");
+    Some(format!(
+        "Backup completed. Snapshot: {snapshot}\nFiles: {} processed · {} new · {} changed · {} unchanged\nData processed: {} · New data reported by restic: {}",
+        number("total_files_processed"),
+        number("files_new"),
+        number("files_changed"),
+        number("files_unmodified"),
+        size("total_bytes_processed"),
+        size("data_added")
+    ))
 }
 fn retention_preview(
     runtime: &Runtime<'_>,
@@ -479,10 +532,21 @@ pub fn execute(
                 cmd.arg("--tag").arg(tag);
             }
             cmd.arg("--").args(folders);
-            run(&mut cmd)?;
-            Ok(Output::Completed(
-                "Backup completed. The snapshot is available in the restore browser.".into(),
-            ))
+            cmd.env("RESTIC_PROGRESS_FPS", "1");
+            let summary = Arc::new(std::sync::Mutex::new(None));
+            let captured = summary.clone();
+            let notify = notify.clone();
+            process::run(&mut cmd, Duration::from_secs(86400), cancel, move |line| {
+                if let Some(report) = backup_summary(&line) {
+                    *captured.lock().unwrap() = Some(report);
+                } else if let Some(p) = progress(&line) {
+                    notify(Update::Progress(p));
+                } else {
+                    notify(Update::Log(line));
+                }
+            })?;
+            let report = summary.lock().unwrap().take().unwrap_or_else(|| "Backup completed. Open Saved backups to inspect the snapshot; this restic version did not provide a detailed summary.".into());
+            Ok(Output::Completed(report))
         }
         Task::Check { read_data } => {
             ensure!(runtime.config.backup_enabled, "Backups are not configured");
@@ -753,6 +817,27 @@ pub fn execute(
 mod tests {
     use super::*;
     #[test]
+    fn backup_progress_handles_scanning_and_current_files() {
+        let scanning = progress(r#"{"message_type":"status","total_files":12}"#).unwrap();
+        assert_eq!(scanning.bytes, 0);
+        assert!(scanning.total.is_none());
+        let p = progress(r#"{"message_type":"status","total_bytes":100,"bytes_done":40,"files_done":3,"total_files":8,"seconds_remaining":12,"current_files":["/example/photo.jpg"],"error_count":1}"#).unwrap();
+        assert_eq!(p.bytes, 40);
+        assert_eq!(p.total, Some(100));
+        assert_eq!(p.files, Some(3));
+        assert_eq!(p.total_files, Some(8));
+        assert_eq!(p.current_files, vec!["/example/photo.jpg"]);
+        assert_eq!(p.eta, Some(12.));
+        assert_eq!(p.errors, 1);
+        let report = backup_summary(r#"{"message_type":"summary","snapshot_id":"abc123","total_files_processed":8,"files_new":1,"files_changed":2,"files_unmodified":5,"total_bytes_processed":100,"data_added":30}"#).unwrap();
+        assert!(
+            report.contains("abc123")
+                && report.contains("8 processed")
+                && report.contains("5 unchanged")
+        );
+        assert!(progress(r#"{"message_type":"error","error":{"message":"bad"}}"#).is_none());
+    }
+    #[test]
     fn repository_statistics_keep_modes_and_missing_values_distinct() {
         let data = r#"{"total_size":1024,"snapshots_count":2,"total_uncompressed_size":4096}"#;
         let restore = repository_stats_report(data, false).unwrap();
@@ -983,7 +1068,7 @@ mod tests {
             &cancel,
         )
         .unwrap();
-        execute(
+        let result = execute(
             &Task::Backup {
                 folders: vec![source.clone()],
                 tag: Some("vaultbox-plan-fixture".into()),
@@ -993,6 +1078,14 @@ mod tests {
             |_| {},
         )
         .unwrap();
+        let Output::Completed(report) = result else {
+            panic!("Expected backup summary");
+        };
+        assert!(
+            report.contains("Snapshot:") && report.contains("2 processed"),
+            "{report}"
+        );
+        assert!(!report.contains("did not provide"));
         let Output::Retention(preview) = execute(
             &Task::RetentionPreview {
                 tag: "vaultbox-plan-fixture".into(),
