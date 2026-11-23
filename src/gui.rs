@@ -2802,6 +2802,14 @@ impl Gui {
                             .color(ui.visuals().weak_text_color()),
                     );
                     if ui
+                        .button("Quit Vaultbox")
+                        .on_hover_text("Choose whether to quit or keep running in the background")
+                        .clicked()
+                    {
+                        self.quit = true;
+                    }
+                    ui.separator();
+                    if ui
                         .selectable_label(self.page == 8, "Jobs & transfers")
                         .clicked()
                     {
