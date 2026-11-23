@@ -1,0 +1,477 @@
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
+use std::{
+    fs,
+    io::Write,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+};
+use vaultbox::Config;
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Task {
+    RepositoryStats,
+    RetentionApply {
+        tag: String,
+        policy: crate::plans::Retention,
+        preview: crate::retention::Preview,
+    },
+    Backup {
+        folders: Vec<PathBuf>,
+        tag: Option<String>,
+    },
+    Check {
+        read_data: bool,
+    },
+    RetentionPreview {
+        tag: String,
+        policy: crate::plans::Retention,
+    },
+    Analyze {
+        directory: String,
+        #[serde(default)]
+        detailed: bool,
+    },
+    List {
+        directory: String,
+    },
+    Upload {
+        source: PathBuf,
+        directory: String,
+    },
+    Download {
+        path: String,
+        destination: PathBuf,
+        is_dir: bool,
+    },
+    Mkdir {
+        path: String,
+    },
+    Rename {
+        source: String,
+        destination: String,
+        is_dir: bool,
+    },
+    Trash {
+        source: String,
+        destination: String,
+        is_dir: bool,
+    },
+    Snapshots,
+    SnapshotFiles {
+        snapshot: String,
+        directory: String,
+    },
+    Restore {
+        snapshot: String,
+        paths: Vec<String>,
+        destination: PathBuf,
+    },
+}
+impl Task {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::RepositoryStats => "Analyze backup repository",
+            Self::RetentionApply { .. } => "Apply retention and reclaim space",
+            Self::Backup { .. } => "Back up folders",
+            Self::Check { .. } => "Check repository integrity",
+            Self::RetentionPreview { .. } => "Preview retention",
+            Self::Analyze { detailed: true, .. } => "Analyze folders and largest files",
+            Self::Analyze { .. } => "Analyze storage",
+            Self::List { .. } => "Browse files",
+            Self::Upload { .. } => "Upload",
+            Self::Download { .. } => "Download",
+            Self::Mkdir { .. } => "Create folder",
+            Self::Rename { .. } => "Move or rename",
+            Self::Trash { .. } => "Move to Vaultbox trash",
+            Self::Snapshots => "Load snapshots",
+            Self::SnapshotFiles { .. } => "Browse snapshot",
+            Self::Restore { .. } => "Restore and verify",
+        }
+    }
+    pub fn needs_password(&self) -> bool {
+        matches!(
+            self,
+            Self::RepositoryStats
+                | Self::RetentionApply { .. }
+                | Self::Backup { .. }
+                | Self::Check { .. }
+                | Self::RetentionPreview { .. }
+                | Self::Snapshots
+                | Self::SnapshotFiles { .. }
+                | Self::Restore { .. }
+        )
+    }
+    pub fn read_only(&self) -> bool {
+        matches!(
+            self,
+            Self::RepositoryStats
+                | Self::RetentionPreview { .. }
+                | Self::Check { .. }
+                | Self::Analyze { .. }
+                | Self::List { .. }
+                | Self::Snapshots
+                | Self::SnapshotFiles { .. }
+        )
+    }
+    pub fn retryable(&self) -> bool {
+        matches!(
+            self,
+            Self::RepositoryStats
+                | Self::RetentionPreview { .. }
+                | Self::Check { .. }
+                | Self::Analyze { .. }
+                | Self::List { .. }
+                | Self::Snapshots
+                | Self::SnapshotFiles { .. }
+        )
+    }
+    pub fn recovery_guidance(&self) -> &'static str {
+        match self {
+            Self::Upload { .. } => {
+                "Inspect the remote destination before starting another upload. Some files may already exist; existing files are skipped, so repeating the upload does not verify or repair partial results."
+            }
+            Self::Download { .. } => {
+                "Inspect the local destination in Operation details. Partial files are retained. Use a new destination for another download and compare the result before removing partial data."
+            }
+            Self::Restore { .. } => {
+                "The destination may contain partial, unverified restored files. Keep it for inspection and restore again into a new folder. Only a successful verified restore confirms completion."
+            }
+            Self::Rename { .. } | Self::Trash { .. } => {
+                "Inspect both source and destination in Operation details. A move may have completed only partly. Do not repeat or undo it until you have checked both locations."
+            }
+            Self::Mkdir { .. } => {
+                "Refresh the parent folder to check whether the directory was created before trying again."
+            }
+            Self::Backup { .. } => {
+                "Refresh snapshots to check whether a snapshot was saved. Uploaded data alone does not mean the backup completed. Review the snapshot before starting another backup."
+            }
+            Self::RetentionApply { .. } => {
+                "Some snapshots may already have been removed; deletion cannot be undone. Refresh snapshots and check repository integrity. Generate a new retention preview before any further cleanup."
+            }
+            _ => "This read-only operation can be reviewed and run again to obtain a fresh result.",
+        }
+    }
+    /// Recovery may inspect results, but must never repeat a mutation.
+    pub fn recovery_inspection(&self) -> Option<Task> {
+        match self {
+            Self::Upload { directory, .. } => Some(Self::List {
+                directory: directory.clone(),
+            }),
+            Self::Mkdir { path }
+            | Self::Rename {
+                destination: path, ..
+            }
+            | Self::Trash {
+                destination: path, ..
+            } => Some(Self::List {
+                directory: path
+                    .rsplit_once('/')
+                    .map(|(parent, _)| parent)
+                    .unwrap_or("")
+                    .to_owned(),
+            }),
+            Self::Backup { .. } | Self::RetentionApply { .. } => Some(Self::Snapshots),
+            _ => None,
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub enum State {
+    Queued,
+    Running,
+    Succeeded,
+    Failed,
+    Cancelled,
+    Interrupted,
+}
+impl State {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Queued => "Queued",
+            Self::Running => "Running",
+            Self::Succeeded => "Succeeded",
+            Self::Failed => "Failed",
+            Self::Cancelled => "Cancelled",
+            Self::Interrupted => "Interrupted",
+        }
+    }
+    pub fn unfinished(self) -> bool {
+        matches!(self, Self::Queued | Self::Running)
+    }
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Job {
+    pub id: String,
+    pub provider_id: String,
+    pub provider_name: String,
+    pub config: Config,
+    pub task: Task,
+    pub state: State,
+    pub created: u64,
+    pub started: Option<u64>,
+    pub finished: Option<u64>,
+    pub detail: String,
+    #[serde(skip)]
+    pub progress: Option<Progress>,
+    #[serde(default)]
+    pub automatic: bool,
+    #[serde(default)]
+    pub retention: Option<crate::retention::Preview>,
+}
+#[derive(Clone, Debug, Default)]
+pub struct Progress {
+    pub bytes: u64,
+    pub total: Option<u64>,
+    pub speed: Option<f64>,
+    pub eta: Option<f64>,
+}
+#[derive(Default, Serialize, Deserialize)]
+pub struct Journal {
+    pub version: u32,
+    pub jobs: Vec<Job>,
+}
+impl Journal {
+    pub fn load(path: &Path) -> Result<Self> {
+        let mut journal = match fs::read_to_string(path) {
+            Ok(text) => {
+                ensure!(
+                    text.len() < 16 * 1024 * 1024,
+                    "Job journal exceeds its size limit"
+                );
+                let j: Self = serde_json::from_str(&text)
+                    .context("Job journal is damaged; it has not been overwritten")?;
+                ensure!(j.version == 1, "Unsupported job journal version");
+                j
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self {
+                version: 1,
+                jobs: Vec::new(),
+            },
+            Err(e) => return Err(e.into()),
+        };
+        for job in &mut journal.jobs {
+            if job.state.unfinished() {
+                job.state = State::Interrupted;
+                job.detail="Vaultbox closed before completion. Nothing was automatically replayed. Check the destination and retry only after reviewing the result.".into();
+            }
+        }
+        Ok(journal)
+    }
+    pub fn save(&mut self, path: &Path) -> Result<()> {
+        let mut remove = self.jobs.len().saturating_sub(250);
+        let keep: Vec<bool> = self
+            .jobs
+            .iter()
+            .map(|job| {
+                if remove > 0 && !job.state.unfinished() {
+                    remove -= 1;
+                    false
+                } else {
+                    true
+                }
+            })
+            .collect();
+        #[derive(Serialize)]
+        struct SavedJournal<'a> {
+            version: u32,
+            jobs: Vec<&'a Job>,
+        }
+        let saved = SavedJournal {
+            version: self.version,
+            jobs: self
+                .jobs
+                .iter()
+                .zip(&keep)
+                .filter_map(|(job, keep)| keep.then_some(job))
+                .collect(),
+        };
+        let parent = path
+            .parent()
+            .context("Job journal has no parent directory")?;
+        fs::create_dir_all(parent)?;
+        if let Ok(m) = fs::symlink_metadata(path) {
+            ensure!(
+                !m.file_type().is_symlink(),
+                "Refusing to replace job-journal symlink"
+            );
+        }
+        let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+        temp.as_file()
+            .set_permissions(fs::Permissions::from_mode(0o600))?;
+        serde_json::to_writer_pretty(&mut temp, &saved)?;
+        temp.write_all(b"\n")?;
+        temp.as_file().sync_all()?;
+        temp.persist(path)?;
+        fs::File::open(parent)?.sync_all()?;
+        // Commit in-memory retention only after the replacement is durable.
+        // In particular, a failed enqueue must not discard unrelated history.
+        let mut keep = keep.into_iter();
+        self.jobs.retain(|_| keep.next().unwrap());
+        Ok(())
+    }
+}
+pub fn id() -> String {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    format!(
+        "{}-{}",
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos(),
+        std::process::id()
+    )
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn failed_journal_save_does_not_prune_memory_and_success_keeps_unfinished_jobs() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("jobs.json");
+        let mut journal = Journal {
+            version: 1,
+            jobs: (0..260)
+                .map(|index| Job {
+                    id: index.to_string(),
+                    provider_id: "fixture".into(),
+                    provider_name: "Fixture".into(),
+                    config: Config::defaults(d.path()),
+                    task: Task::Snapshots,
+                    state: if index == 0 {
+                        State::Queued
+                    } else {
+                        State::Succeeded
+                    },
+                    created: 0,
+                    started: None,
+                    finished: None,
+                    detail: String::new(),
+                    progress: None,
+                    automatic: false,
+                    retention: None,
+                })
+                .collect(),
+        };
+        std::fs::create_dir(&path).unwrap();
+        assert!(journal.save(&path).is_err());
+        assert_eq!(journal.jobs.len(), 260);
+        assert_eq!(journal.jobs[1].id, "1");
+        std::fs::remove_dir(&path).unwrap();
+        journal.save(&path).unwrap();
+        assert_eq!(journal.jobs.len(), 250);
+        assert_eq!(journal.jobs[0].id, "0");
+        assert_eq!(journal.jobs[0].state, State::Queued);
+        assert_eq!(journal.jobs[1].id, "11");
+        let saved: Journal = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        assert_eq!(
+            saved.jobs.iter().map(|job| &job.id).collect::<Vec<_>>(),
+            journal.jobs.iter().map(|job| &job.id).collect::<Vec<_>>()
+        );
+    }
+    #[test]
+    fn recovery_inspects_without_replaying_mutations() {
+        let mutations = [
+            Task::Upload {
+                source: "local".into(),
+                directory: "photos".into(),
+            },
+            Task::Mkdir {
+                path: "photos/new".into(),
+            },
+            Task::Rename {
+                source: "old".into(),
+                destination: "photos/new".into(),
+                is_dir: true,
+            },
+            Task::Trash {
+                source: "old".into(),
+                destination: ".vaultbox-trash/job/old".into(),
+                is_dir: false,
+            },
+            Task::Backup {
+                folders: vec!["/tmp/source".into()],
+                tag: None,
+            },
+            Task::Download {
+                path: "remote".into(),
+                destination: "/tmp/partial".into(),
+                is_dir: false,
+            },
+            Task::Restore {
+                snapshot: "abc".into(),
+                paths: vec![],
+                destination: "/tmp/partial".into(),
+            },
+        ];
+        for task in &mutations {
+            assert!(!task.retryable());
+            assert!(!task.recovery_guidance().is_empty());
+            if let Some(inspection) = task.recovery_inspection() {
+                assert!(inspection.read_only());
+            }
+        }
+        assert_eq!(
+            mutations[0].recovery_inspection(),
+            Some(Task::List {
+                directory: "photos".into()
+            })
+        );
+        assert_eq!(
+            mutations[2].recovery_inspection(),
+            Some(Task::List {
+                directory: "photos".into()
+            })
+        );
+        assert_eq!(mutations[4].recovery_inspection(), Some(Task::Snapshots));
+        assert!(mutations[5].recovery_inspection().is_none());
+        assert!(mutations[6].recovery_inspection().is_none());
+    }
+    #[test]
+    fn older_analysis_jobs_default_to_totals_only() {
+        let task: Task =
+            serde_json::from_str(r#"{"type":"analyze","directory":"photos"}"#).unwrap();
+        assert!(matches!(
+            task,
+            Task::Analyze {
+                detailed: false,
+                ..
+            }
+        ));
+    }
+    #[test]
+    fn unfinished_jobs_are_never_replayed() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("jobs.json");
+        let mut j = Journal {
+            version: 1,
+            jobs: vec![Job {
+                id: "a".into(),
+                provider_id: "p".into(),
+                provider_name: "Test".into(),
+                config: Config::defaults(d.path()),
+                task: Task::List {
+                    directory: String::new(),
+                },
+                state: State::Running,
+                created: 0,
+                started: Some(0),
+                finished: None,
+                detail: String::new(),
+                progress: None,
+                automatic: false,
+                retention: None,
+            }],
+        };
+        j.save(&path).unwrap();
+        assert_eq!(
+            Journal::load(&path).unwrap().jobs[0].state,
+            State::Interrupted
+        );
+        assert_eq!(
+            fs::metadata(path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+}

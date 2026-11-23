@@ -1,0 +1,99 @@
+# Installation and updates
+
+[Back to README](../README.md)
+
+## Requirements
+
+Vaultbox is a Linux desktop application. Wayland and X11 are supported through
+winit/glutin and egui. A working OpenGL/EGL implementation is required; software
+rendering has been checked under Xvfb. It is not currently packaged for Windows or macOS.
+
+Build with a Rust toolchain that supports edition 2024 and the checked-in
+`Cargo.lock`. Install a C compiler/linker, pkg-config, and the development libraries
+required by the Linux Wayland/X11, keyboard and OpenGL/EGL stack. Package names vary
+by distribution; use compiler diagnostics to identify missing development packages.
+
+Install the tools needed for your workflows using your distribution's package manager:
+
+| Tool | Used for |
+| --- | --- |
+| `rclone` | Provider configuration, quota, file operations, crypt and live mounts |
+| `restic` | Backup repositories, snapshots, verified restores, retention and checks |
+| `ssh` | Existing SSH/SFTP setup and Hetzner capacity checks |
+| `mountpoint` | Mount-state inspection |
+| `fusermount` (FUSE 2) | Restic snapshot mount cleanup |
+| `fusermount3` / FUSE support | Rclone mounts where required by the installed rclone build |
+| `systemctl --user` | User mount services; a running user systemd manager is required |
+| `xdg-open`, `gio` | Default or explicitly selected graphical file manager |
+| `xdg-terminal-exec` | Optional yazi terminal launch |
+| `gdbus` / XDG desktop portal | Desktop appearance and native file selection |
+| `notify-send` | Optional completion notifications |
+
+Check **Connection & security** after installation. Tool presence alone does not
+prove that a provider, FUSE mount or backup operation works. Use versions that support
+the documented rclone/restic commands, including `restic restore --verify --overwrite never`.
+
+## Build and install for your user
+
+```sh
+cargo build --release --locked
+bin/install
+```
+
+The first build may download dependencies. `bin/install` then rebuilds offline
+and installs these files:
+
+- `~/.local/bin/vaultbox`
+- `~/.local/share/applications/vaultbox.desktop`
+- `~/.local/share/icons/hicolor/scalable/apps/vaultbox.svg`
+
+Ensure `~/.local/bin` is on your PATH for terminal commands. The installed desktop
+entry uses the absolute executable path. No storage account is created by installing.
+
+## Launch and configuration
+
+```sh
+vaultbox open
+vaultbox open settings
+vaultbox open providers
+vaultbox status --json
+```
+
+Default profile path: `$XDG_CONFIG_HOME/vaultbox/config.toml`, falling back to
+`~/.config/vaultbox/config.toml`. The GUI catalog uses the sibling `config.app.toml`.
+The initial fallback is a Hetzner template using `hetzner-box`, `hetzner-sftp:` and
+`hetzner-vault:`; configure/import your own accounts before using it.
+
+To inspect the template without replacing existing settings:
+
+```sh
+vaultbox config-example > /tmp/vaultbox-example.toml
+vaultbox --config /tmp/vaultbox-example.toml open
+```
+
+Use absolute paths inside TOML; `~` is not expanded. Do not launch a second profile
+while another resident instance is running: quit the first instance before changing
+`--config`. The resident process owns the queue and control socket.
+
+## Update
+
+Quit Vaultbox explicitly, wait for active work to finish, then update and rebuild:
+
+```sh
+git pull --ff-only
+cargo build --release --locked
+bin/install
+```
+
+Reopen the app from the launcher. Merely closing its window usually leaves the old
+resident process running. Updating does not migrate or replace remote data.
+
+## Remove the application
+
+Disable **Start at login** in Settings and quit Vaultbox. Inspect any live-drive
+services you created and stop/disable them deliberately if you no longer want them;
+removing the application does not remove or stop independently managed rclone mounts.
+Remove the three installed application files listed above.
+
+Configuration, password files, history, plans, caches, user mount units and remote
+data remain. Keep recovery secrets and verify backups before removing any of those.

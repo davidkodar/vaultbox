@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Vaultbox
+Comment=Manage encrypted storage and versioned backups
+Exec=vaultbox open
+Icon=vaultbox
+Terminal=false
+Categories=Utility;System;

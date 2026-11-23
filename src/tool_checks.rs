@@ -1,0 +1,119 @@
+//! Executable/version checks, with bounded execution and no installation side effects.
+use crate::process;
+use std::{
+    path::{Path, PathBuf},
+    process::Command,
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
+};
+use vaultbox::{CapacitySource, Config};
+struct Tool {
+    name: &'static str,
+    arg: &'static str,
+    purpose: &'static str,
+}
+fn probe(program: &Path, arg: &str, cancel: &AtomicBool) -> anyhow::Result<String> {
+    let output = process::run(
+        Command::new(program).arg(arg),
+        Duration::from_secs(3),
+        cancel,
+        |_| {},
+    )?;
+    let line = output
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .ok_or_else(|| anyhow::anyhow!("Tool returned no version information"))?;
+    Ok(line.chars().filter(|c| !c.is_control()).take(300).collect())
+}
+fn locate(name: &str) -> PathBuf {
+    // Keep the same PATH resolution semantics as the commands used by operations.
+    use std::os::unix::fs::PermissionsExt;
+    std::env::var_os("PATH")
+        .and_then(|path| {
+            std::env::split_paths(&path)
+                .map(|d| d.join(name))
+                .find(|p| {
+                    std::fs::metadata(p)
+                        .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+                })
+        })
+        .unwrap_or_else(|| PathBuf::from(name))
+}
+pub fn inspect(config: &Config, cancel: &AtomicBool) -> Vec<(bool, String)> {
+    let mut tools = vec![Tool {
+        name: "rclone",
+        arg: "version",
+        purpose: "Provider access, file transfers and encrypted drives",
+    }];
+    if config.backup_enabled {
+        tools.extend([
+            Tool {
+                name: "restic",
+                arg: "version",
+                purpose: "Backups, restores and repository checks",
+            },
+            Tool {
+                name: "fusermount",
+                arg: "--version",
+                purpose: "FUSE 2 snapshot-browser unmounts",
+            },
+        ]);
+    }
+    if config.capacity_source == CapacitySource::Ssh
+        || (config.backup_enabled && config.repository.starts_with("sftp:"))
+    {
+        tools.push(Tool {
+            name: "ssh",
+            arg: "-V",
+            purpose: "SSH quota and SFTP repository access",
+        });
+    }
+    if config.vault_enabled || config.backup_enabled {
+        tools.push(Tool {
+            name: "mountpoint",
+            arg: "--version",
+            purpose: "Mount-state detection",
+        });
+    }
+    if config.vault_enabled {
+        tools.push(Tool {
+            name: "systemctl",
+            arg: "--version",
+            purpose: "User mount-service management",
+        });
+    }
+    tools.into_iter().map(|tool|{
+        if cancel.load(Ordering::Relaxed) {return(false,format!("{}: check cancelled",tool.name));}
+        let path=locate(tool.name);
+        match probe(&path,tool.arg,cancel) {
+            Ok(version)=>(true,format!("{}\n{}\nExecutable: {}\n{}",tool.name,version,path.display(),tool.purpose)),
+            Err(error)=>(false,format!("{}: unavailable or version check failed\n{}\n{error:#}\nInstall or repair this tool with your distribution's package manager, then refresh.",tool.name,tool.purpose)),
+        }
+    }).collect()
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    #[test]
+    fn probes_execution_and_stderr_not_just_file_presence() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("fixture");
+        let cancel = AtomicBool::new(false);
+        std::fs::write(&path, "#!/bin/sh\nprintf 'fixture 1.2\\n' >&2\n").unwrap();
+        assert!(probe(&path, "--version", &cancel).is_err());
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(probe(&path, "--version", &cancel).unwrap(), "fixture 1.2");
+        std::fs::write(&path, "#!/bin/sh\necho broken >&2\nexit 7\n").unwrap();
+        assert!(
+            probe(&path, "--version", &cancel)
+                .unwrap_err()
+                .to_string()
+                .contains("broken")
+        );
+        std::fs::write(&path, "#!/bin/sh\nexit 0\n").unwrap();
+        assert!(probe(&path, "--version", &cancel).is_err());
+        cancel.store(true, Ordering::Relaxed);
+        assert!(probe(&path, "--version", &cancel).is_err());
+    }
+}

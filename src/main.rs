@@ -1,0 +1,381 @@
+mod account;
+mod background;
+mod file_picker;
+mod gui;
+mod history;
+mod jobs;
+mod mount_monitor;
+mod mount_setup;
+mod native;
+mod onboarding;
+mod operations;
+mod plans;
+mod process;
+mod provision;
+mod retention;
+mod security;
+mod service_status;
+mod startup;
+mod theme;
+mod tool_checks;
+mod workbench;
+use anyhow::{Context, Result, bail, ensure};
+use std::{
+    env, fs,
+    io::{self, Write},
+    path::{Path, PathBuf},
+    process::{Child, Command},
+    thread,
+    time::{Duration, Instant},
+};
+use vaultbox::{Config, mounted, run, save_excludes};
+
+fn ask(prompt: &str) -> Result<String> {
+    print!("{prompt}");
+    io::stdout().flush()?;
+    let mut s = String::new();
+    ensure!(io::stdin().read_line(&mut s)? > 0, "Input closed");
+    Ok(s.trim().into())
+}
+struct App {
+    config: Config,
+    mount: Option<Child>,
+}
+impl App {
+    fn unmount(&mut self) -> Result<()> {
+        if mounted(&self.config.backup_mount)? {
+            run(Command::new("fusermount")
+                .arg("-u")
+                .arg(&self.config.backup_mount))?;
+        }
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while mounted(&self.config.backup_mount)? {
+            ensure!(
+                Instant::now() < deadline,
+                "Backup mount is still active; cleanup cancelled"
+            );
+            thread::sleep(Duration::from_millis(200));
+        }
+        if let Some(mut child) = self.mount.take() {
+            while child.try_wait()?.is_none() {
+                if Instant::now() >= deadline {
+                    self.mount = Some(child);
+                    bail!("Mount process has not released its lock; cleanup cancelled");
+                }
+                thread::sleep(Duration::from_millis(200));
+            }
+        }
+        Ok(())
+    }
+    fn mount(&mut self) -> Result<()> {
+        if mounted(&self.config.backup_mount)? {
+            return Ok(());
+        }
+        if let Some(mut old) = self.mount.take() {
+            let _ = old.kill();
+            let _ = old.wait();
+        }
+        fs::create_dir_all(&self.config.backup_mount)?;
+        ensure!(
+            fs::read_dir(&self.config.backup_mount)?.next().is_none(),
+            "Backup mount directory must be empty"
+        );
+        println!("Enter the restic password if prompted. Waiting up to 120 seconds for FUSE...");
+        let mut child = self
+            .config
+            .restic()
+            .arg("mount")
+            .arg(&self.config.backup_mount)
+            .spawn()?;
+        let deadline = Instant::now() + Duration::from_secs(120);
+        loop {
+            if let Some(status) = child.try_wait()? {
+                bail!("restic mount exited: {status}");
+            }
+            match mounted(&self.config.backup_mount) {
+                Ok(true) => {
+                    self.mount = Some(child);
+                    return Ok(());
+                }
+                Ok(false) if Instant::now() < deadline => thread::sleep(Duration::from_millis(250)),
+                result => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    result?;
+                    bail!("Mount timed out; check credentials and fuse2 installation");
+                }
+            }
+        }
+    }
+    fn open(&self, path: &Path) -> Result<()> {
+        ensure!(path.exists(), "Path not available: {}", path.display());
+        run(&mut vaultbox::file_manager::command(
+            &self.config.file_manager,
+            path,
+        )?)
+    }
+
+    fn status(&self, json: bool) -> Result<()> {
+        gui::print_status(&self.config, json)
+    }
+    fn excludes(&self) -> Result<()> {
+        let path = &self.config.excludes;
+        let original =
+            fs::read_to_string(path).with_context(|| format!("Cannot read {}", path.display()))?;
+        let mut lines: Vec<String> = original.lines().map(String::from).collect();
+        loop {
+            println!("\nExcludes: {}", path.display());
+            for (i, line) in lines.iter().enumerate() {
+                println!("{}: {}", i + 1, line);
+            }
+            match ask("[a] Add  [r] Remove  [s] Save  [q] Discard: ")?.as_str() {
+                "a" => {
+                    let pattern = ask("Pattern: ")?;
+                    if !pattern.is_empty() {
+                        lines.push(pattern);
+                    }
+                }
+                "r" => {
+                    let n: usize = ask("Line number: ")?.parse()?;
+                    ensure!(n > 0 && n <= lines.len(), "Invalid line");
+                    lines.remove(n - 1);
+                }
+                "s" => {
+                    let mut text = lines.join("\n");
+                    if !lines.is_empty() {
+                        text.push('\n');
+                    }
+                    save_excludes(path, &original, &text)?;
+                    return Ok(());
+                }
+                "q" => return Ok(()),
+                _ => {}
+            }
+        }
+    }
+    fn cleanup(&mut self) -> Result<()> {
+        ensure!(self.config.excludes.is_file(), "Excludes file is missing");
+        println!(
+            "Repository: {}\nExcludes:\n{}",
+            self.config.repository,
+            fs::read_to_string(&self.config.excludes)?
+        );
+        println!(
+            "This rewrites ALL matching snapshots, removes their originals, then permanently prunes unreferenced data. Other backup browsers must also be closed."
+        );
+        if ask("Type REWRITE AND PRUNE to continue: ")? != "REWRITE AND PRUNE" {
+            return Ok(());
+        }
+        self.unmount()?;
+        run(self
+            .config
+            .restic()
+            .arg("rewrite")
+            .arg("--exclude-file")
+            .arg(&self.config.excludes)
+            .arg("--forget"))?;
+        run(self.config.restic().arg("prune"))
+    }
+    fn menu(&mut self) -> Result<()> {
+        println!("VAULTBOX / encrypted storage\nType a choice and press Enter. [?] shows help.");
+        loop {
+            println!(
+                "\n[1] Status           [2] Backup folders    [3] Edit excludes\n[4] Browse snapshots [5] Unmount snapshots [6] Open vault\n[7] Vault service    [8] Rewrite + prune   [q] Quit"
+            );
+            let choice = ask("vaultbox> ")?;
+            let result = match choice.as_str() {
+                "1" => self.status(false),
+                "2" => self.select_backup(),
+                "3" => self.excludes(),
+                "4" => self
+                    .mount()
+                    .and_then(|()| self.open(&self.config.backup_mount.join("snapshots/latest"))),
+                "5" => self.unmount(),
+                "6" => {
+                    if mounted(&self.config.vault_mount)? {
+                        self.open(&self.config.vault_mount)
+                    } else {
+                        Err(anyhow::anyhow!(
+                            "Vault is not mounted; start its service first"
+                        ))
+                    }
+                }
+                "7" => self.service(),
+                "8" => self.cleanup(),
+                "?" => {
+                    println!(
+                        "Backups stream restic output and use its hidden password prompt. Exit 3 means some files were not backed up. Snapshot mounts created here are unmounted on normal exit. Excludes affect future backups; rewrite changes existing history."
+                    );
+                    Ok(())
+                }
+                "q" => return Ok(()),
+                _ => {
+                    println!("Choose 1-8, ?, or q.");
+                    Ok(())
+                }
+            };
+            if let Err(e) = result {
+                eprintln!("Error: {e:#}");
+            }
+        }
+    }
+    fn select_backup(&self) -> Result<()> {
+        for (i, path) in self.config.folders.iter().enumerate() {
+            println!("{}: {}", i + 1, path.display());
+        }
+        let selection = ask("Folder numbers separated by spaces, or 'custom': ")?;
+        let folders = if selection == "custom" {
+            let mut paths = Vec::new();
+            loop {
+                let p = ask("Absolute folder path (blank finishes): ")?;
+                if p.is_empty() {
+                    break;
+                }
+                paths.push(PathBuf::from(p));
+            }
+            paths
+        } else {
+            selection
+                .split_whitespace()
+                .map(|s| {
+                    let i: usize = s.parse()?;
+                    self.config
+                        .folders
+                        .get(i.wrapping_sub(1))
+                        .cloned()
+                        .context("Invalid folder number")
+                })
+                .collect::<Result<Vec<_>>>()?
+        };
+        run(&mut self.config.backup(&folders)?)
+    }
+    fn service(&self) -> Result<()> {
+        let action = ask("Service action (status/start/stop/restart): ")?;
+        ensure!(
+            ["status", "start", "stop", "restart"].contains(&action.as_str()),
+            "Invalid service action"
+        );
+        run(Command::new("systemctl").args([
+            "--user",
+            "--no-pager",
+            &action,
+            &self.config.vault_service,
+        ]))
+    }
+}
+impl Drop for App {
+    fn drop(&mut self) {
+        if self.mount.is_some()
+            && let Err(e) = self.unmount()
+        {
+            eprintln!(
+                "Could not unmount backup: {e:#}. Run fusermount -u {}",
+                self.config.backup_mount.display()
+            );
+        }
+    }
+}
+fn main() -> Result<()> {
+    let home = PathBuf::from(env::var_os("HOME").context("HOME is unset")?);
+    let mut args = env::args().skip(1).collect::<Vec<_>>();
+    let mut config_path = env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".config"))
+        .join("vaultbox/config.toml");
+    if args.first().is_some_and(|s| s == "--config") {
+        ensure!(args.len() >= 2, "--config requires a path");
+        config_path = PathBuf::from(args.remove(1));
+        args.remove(0);
+    }
+    if args.first().is_some_and(|s| s == "--help" || s == "help") {
+        println!(
+            "vaultbox [--config PATH] [open | tui | status [--json] | config-example | backup PATH...]\nNo command opens the native GUI. Paths in config must be absolute."
+        );
+        return Ok(());
+    }
+    if args.first().is_some_and(|s| s == "config-example") {
+        print!("{}", toml::to_string_pretty(&Config::defaults(&home))?);
+        return Ok(());
+    }
+    if let Some(command @ ("quit" | "pause" | "resume" | "hide")) = args.first().map(String::as_str)
+    {
+        return background::forward(command);
+    }
+    let wants_gui = args.is_empty() || args.first().is_some_and(|s| s == "open");
+    let background_mode = args.first().is_some_and(|s| s == "background");
+    let config = match Config::load(&config_path, &home) {
+        Ok(config) => config,
+        Err(e) if wants_gui => {
+            return gui::startup_error(format!("{}: {e:#}", config_path.display()));
+        }
+        Err(e) => return Err(e),
+    };
+    // flock on the existing home directory serializes Vaultbox instances without creating config files.
+    let lock = fs::File::open(&home)?;
+    if let Err(e) = lock.try_lock() {
+        if wants_gui || background_mode {
+            if background_mode {
+                return Ok(());
+            }
+            let command = format!("open {}", args.get(1).map(String::as_str).unwrap_or(""));
+            for _ in 0..15 {
+                if background::forward(&command).is_ok() {
+                    return Ok(());
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+            return gui::startup_error(format!(
+                "Another Vaultbox instance may be active: {e}. Close the existing window before opening another."
+            ));
+        }
+        return Err(anyhow::anyhow!(
+            "Another Vaultbox instance may be active: {e}"
+        ));
+    }
+    if wants_gui || background_mode {
+        return gui::launch(
+            config,
+            config_path.with_extension("app.toml"),
+            config_path.clone(),
+            if background_mode {
+                Some("background")
+            } else {
+                args.get(1).map(String::as_str)
+            },
+        );
+    }
+    let (mut catalog, revision) =
+        vaultbox::catalog::Catalog::load(&config_path.with_extension("app.toml"), config)?;
+    if args.first().is_some_and(|s| s == "file-manager") {
+        if let Some(choice) = args.get(1) {
+            ensure!(
+                vaultbox::file_manager::valid_choice(choice),
+                "Unknown file manager choice"
+            );
+            let _ = vaultbox::file_manager::command(choice, &home)?;
+            catalog.settings.file_manager = choice.clone();
+            catalog.save(&config_path.with_extension("app.toml"), revision.as_deref())?;
+            println!("File manager saved: {choice}");
+        } else {
+            println!("Current: {}\nsystem\nyazi", catalog.settings.file_manager);
+            for app in vaultbox::file_manager::installed() {
+                println!("desktop:{}  {}", app.id, app.name);
+            }
+        }
+        return Ok(());
+    }
+    let mut active = catalog.active_config().clone();
+    active.file_manager = catalog.settings.file_manager;
+    let mut app = App {
+        config: active,
+        mount: None,
+    };
+    match args.first().map(String::as_str) {
+        Some("tui") => app.menu(),
+        Some("status") => app.status(args.get(1).is_some_and(|s| s == "--json")),
+        Some("backup") => run(&mut app
+            .config
+            .backup(&args[1..].iter().map(PathBuf::from).collect::<Vec<_>>())?),
+        _ => bail!("Unknown command; run vaultbox --help"),
+    }
+}

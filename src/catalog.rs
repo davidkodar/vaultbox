@@ -1,0 +1,210 @@
+use crate::Config;
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
+use std::{collections::HashSet, fs, io::Write, os::unix::fs::PermissionsExt, path::Path};
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Appearance {
+    #[default]
+    Automatic,
+    System,
+    Light,
+    Dark,
+}
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Settings {
+    pub appearance: Appearance,
+    pub binary_units: bool,
+    pub notifications: bool,
+    pub close_to_background: bool,
+    pub file_manager: String,
+    pub refresh_seconds: u32,
+    pub text_scale: f32,
+}
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            appearance: Appearance::Automatic,
+            binary_units: false,
+            notifications: false,
+            close_to_background: true,
+            file_manager: "system".into(),
+            refresh_seconds: 60,
+            text_scale: 1.,
+        }
+    }
+}
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Profile {
+    pub id: String,
+    pub config: Config,
+}
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Catalog {
+    pub version: u32,
+    pub active: String,
+    pub settings: Settings,
+    pub profiles: Vec<Profile>,
+}
+impl Catalog {
+    pub fn initial(config: Config) -> Self {
+        Self {
+            version: 1,
+            active: "provider-1".into(),
+            settings: Settings::default(),
+            profiles: vec![Profile {
+                id: "provider-1".into(),
+                config,
+            }],
+        }
+    }
+    pub fn active_config(&self) -> &Config {
+        &self
+            .profiles
+            .iter()
+            .find(|p| p.id == self.active)
+            .expect("validated active profile")
+            .config
+    }
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.version == 1,
+            "Unsupported settings version {}; update Vaultbox before opening this file",
+            self.version
+        );
+        ensure!(!self.profiles.is_empty(), "Keep at least one provider");
+        ensure!(
+            self.profiles.iter().any(|p| p.id == self.active),
+            "Active provider is missing"
+        );
+        let mut ids = HashSet::new();
+        let mut mounts = Vec::new();
+        for p in &self.profiles {
+            ensure!(
+                !p.id.is_empty() && ids.insert(&p.id),
+                "Provider IDs must be unique"
+            );
+            p.config
+                .validate()
+                .with_context(|| format!("Provider {}", p.config.name))?;
+            for mount in [
+                (p.config.vault_enabled, &p.config.vault_mount),
+                (p.config.backup_enabled, &p.config.backup_mount),
+            ]
+            .into_iter()
+            .filter_map(|(enabled, path)| enabled.then_some(path))
+            {
+                ensure!(
+                    !mounts
+                        .iter()
+                        .any(|existing: &&std::path::PathBuf| mount.starts_with(existing)
+                            || existing.starts_with(mount)),
+                    "Provider mount paths must not overlap: {}",
+                    mount.display()
+                );
+                mounts.push(mount);
+            }
+        }
+        ensure!(
+            crate::file_manager::valid_choice(&self.settings.file_manager),
+            "Unsupported file manager"
+        );
+        ensure!(
+            (15..=3600).contains(&self.settings.refresh_seconds),
+            "Refresh interval must be 15–3600 seconds"
+        );
+        ensure!(
+            self.settings.text_scale.is_finite() && (0.8..=1.6).contains(&self.settings.text_scale),
+            "Text scale must be 80–160%"
+        );
+        Ok(())
+    }
+    pub fn load(path: &Path, initial: Config) -> Result<(Self, Option<String>)> {
+        match fs::read_to_string(path) {
+            Ok(text) => {
+                let result: Self = toml::from_str(&text)
+                    .context("Cannot parse provider/settings file; it has not been overwritten")?;
+                result.validate()?;
+                Ok((result, Some(text)))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let c = Self::initial(initial);
+                c.validate()?;
+                Ok((c, None))
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+    pub fn save(&self, path: &Path, expected: Option<&str>) -> Result<String> {
+        self.validate()?;
+        let current = match fs::read_to_string(path) {
+            Ok(s) => Some(s),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        };
+        ensure!(
+            current.as_deref() == expected,
+            "Settings changed outside Vaultbox. Restart to reload; nothing was overwritten."
+        );
+        if let Ok(meta) = fs::symlink_metadata(path) {
+            ensure!(
+                !meta.file_type().is_symlink(),
+                "Settings file is a symlink; refusing to replace it"
+            );
+        }
+        let parent = path.parent().context("Missing settings directory")?;
+        fs::create_dir_all(parent)?;
+        let text = toml::to_string_pretty(self)?;
+        let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+        temp.as_file()
+            .set_permissions(fs::Permissions::from_mode(0o600))?;
+        temp.write_all(text.as_bytes())?;
+        temp.as_file().sync_all()?;
+        temp.persist(path)?;
+        fs::File::open(parent)?.sync_all()?;
+        Ok(text)
+    }
+    pub fn next_id(&self) -> String {
+        (1..)
+            .map(|n| format!("provider-{n}"))
+            .find(|id| !self.profiles.iter().any(|p| p.id == *id))
+            .unwrap()
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn atomic_private_roundtrip_and_conflict() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("app.toml");
+        let c = Catalog::initial(Config::defaults(d.path()));
+        let text = c.save(&p, None).unwrap();
+        assert_eq!(
+            fs::metadata(&p).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(Catalog::load(&p, Config::defaults(d.path())).unwrap().0, c);
+        fs::write(&p, "external").unwrap();
+        assert!(c.save(&p, Some(&text)).is_err());
+        assert_eq!(fs::read_to_string(p).unwrap(), "external");
+    }
+    #[test]
+    fn rejects_duplicate_mounts_missing_active_and_schema() {
+        let mut c = Catalog::initial(Config::defaults(Path::new("/home/test")));
+        let mut copy = c.profiles[0].clone();
+        copy.id = "other".into();
+        c.profiles.push(copy);
+        assert!(c.validate().is_err());
+        c.profiles.pop();
+        c.active = "missing".into();
+        assert!(c.validate().is_err());
+        c.active = "provider-1".into();
+        c.version = 2;
+        assert!(c.validate().is_err());
+    }
+}

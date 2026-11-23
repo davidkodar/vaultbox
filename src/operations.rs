@@ -1,0 +1,1142 @@
+use crate::{
+    jobs::{Progress, Task},
+    process,
+};
+use anyhow::{Context, Result, ensure};
+use serde::Deserialize;
+use std::{
+    fs,
+    os::unix::fs::DirBuilderExt,
+    path::Path,
+    process::Command,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+use vaultbox::Config;
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct FileItem {
+    pub path: String,
+    pub name: String,
+    pub size: i64,
+    pub is_dir: bool,
+    #[serde(default)]
+    pub mod_time: String,
+}
+#[derive(Clone, Debug, Deserialize)]
+pub struct Snapshot {
+    pub id: String,
+    #[serde(default)]
+    pub short_id: String,
+    pub time: String,
+    #[serde(default)]
+    pub hostname: String,
+    #[serde(default)]
+    pub paths: Vec<String>,
+}
+#[derive(Clone, Debug, Deserialize)]
+pub struct SnapshotItem {
+    pub path: String,
+    #[serde(rename = "type")]
+    pub kind: String,
+    #[serde(default)]
+    pub size: u64,
+}
+#[derive(Debug, Deserialize)]
+struct StorageSize {
+    count: u64,
+    bytes: u64,
+    // Older rclone releases may omit this; never assume all sizes are known.
+    sizeless: Option<u64>,
+}
+fn repository_stats_report(text: &str, raw: bool) -> Result<String> {
+    #[derive(Deserialize)]
+    struct Stats {
+        total_size: u64,
+        snapshots_count: u64,
+        total_uncompressed_size: Option<u64>,
+    }
+    let stats: Stats =
+        serde_json::from_str(text).context("Invalid repository statistics response")?;
+    let label = if raw {
+        "Referenced blob data (restic raw-data)"
+    } else {
+        "Restore size across selected snapshots (files repeated across snapshots count again)"
+    };
+    let mut report = format!(
+        "{label}: {} / {} ({} bytes), across {} snapshots.",
+        vaultbox::capacity::format_bytes(Some(stats.total_size), false),
+        vaultbox::capacity::format_bytes(Some(stats.total_size), true),
+        stats.total_size,
+        stats.snapshots_count
+    );
+    if raw && let Some(bytes) = stats.total_uncompressed_size {
+        report.push_str(&format!(
+            " Uncompressed blob data: {} ({bytes} bytes).",
+            vaultbox::capacity::format_bytes(Some(bytes), false)
+        ));
+    }
+    Ok(report)
+}
+
+fn detailed_report(text: &str) -> Result<String> {
+    let items: Vec<FileItem> =
+        serde_json::from_str(text).context("Invalid detailed storage listing")?;
+    let mut groups = std::collections::BTreeMap::<Option<&str>, (u64, u64, u64)>::new();
+    let mut bytes = 0u64;
+    let mut unknown = 0u64;
+    let mut largest = Vec::new();
+    for item in &items {
+        validate_path(&item.path)?;
+        ensure!(
+            !item.is_dir && !item.path.is_empty(),
+            "Expected file entries in detailed analysis"
+        );
+        let group = item.path.split_once('/').map(|(folder, _)| folder);
+        let totals = groups.entry(group).or_default();
+        totals.1 += 1;
+        if item.size < 0 {
+            unknown += 1;
+            totals.2 += 1;
+        } else {
+            let size = item.size as u64;
+            bytes = bytes
+                .checked_add(size)
+                .context("Storage size exceeds supported range")?;
+            totals.0 = totals
+                .0
+                .checked_add(size)
+                .context("Folder size exceeds supported range")?;
+            largest.push(item);
+        }
+    }
+    let mut groups: Vec<_> = groups.into_iter().collect();
+    groups.sort_by(|a, b| b.1.0.cmp(&a.1.0).then_with(|| a.0.cmp(&b.0)));
+    largest.sort_by(|a, b| b.size.cmp(&a.size).then_with(|| a.path.cmp(&b.path)));
+    let mut report = format!(
+        "Detailed scan: {} files; {} ({bytes} known bytes); {unknown} files with unknown size.\nLogical file sizes, not quota or physical disk usage. Unknown sizes are excluded from totals and largest-file ranking. Includes Vaultbox trash. Files can change during the scan.\n\nTop-level groups (largest 20 by known bytes):\n",
+        items.len(),
+        vaultbox::capacity::format_bytes(Some(bytes), false)
+    );
+    for (folder, (size, count, missing)) in groups.into_iter().take(20) {
+        let name = folder
+            .map(|s| format!("Folder {s:?}"))
+            .unwrap_or_else(|| "Files directly in this folder".into());
+        report.push_str(&format!(
+            "{name}: {} ({size} bytes) · {count} files · {missing} unknown sizes\n",
+            vaultbox::capacity::format_bytes(Some(size), false)
+        ));
+    }
+    report.push_str("\nLargest files (up to 20 with known size):\n");
+    for item in largest.into_iter().take(20) {
+        report.push_str(&format!(
+            "{} ({} bytes) · {:?}\n",
+            vaultbox::capacity::format_bytes(Some(item.size as u64), false),
+            item.size,
+            item.path
+        ));
+    }
+    Ok(report)
+}
+
+fn size_report(text: &str) -> Result<String> {
+    let size: StorageSize = serde_json::from_str(text).context("Invalid storage-size response")?;
+    ensure!(
+        size.sizeless.is_none_or(|n| n <= size.count),
+        "Invalid unknown-size file count"
+    );
+    let unknown = match size.sizeless {
+        Some(0) => "All listed files reported a size.".into(),
+        Some(n) => format!("{n} files have unknown sizes; the total is incomplete."),
+        None => {
+            "This rclone version did not report unknown-size files; completeness is unverified."
+                .into()
+        }
+    };
+    Ok(format!(
+        "{} files · {} / {} ({} bytes). {} Logical size of listed files, not provider quota or physical disk usage. Includes Vaultbox trash within this folder. Files can change during a scan.",
+        size.count,
+        vaultbox::capacity::format_bytes(Some(size.bytes), false),
+        vaultbox::capacity::format_bytes(Some(size.bytes), true),
+        size.bytes,
+        unknown
+    ))
+}
+#[derive(Clone, Debug)]
+pub enum Output {
+    Retention(crate::retention::Preview),
+    Files {
+        directory: String,
+        items: Vec<FileItem>,
+    },
+    Snapshots(Vec<Snapshot>),
+    SnapshotFiles {
+        snapshot: String,
+        directory: String,
+        items: Vec<SnapshotItem>,
+    },
+    Completed(String),
+}
+#[derive(Clone, Debug)]
+pub enum Update {
+    Log(String),
+    Progress(Progress),
+}
+pub struct Runtime<'a> {
+    pub config: &'a Config,
+    pub password: &'a str,
+    pub rclone_config: Option<&'a Path>,
+}
+impl Runtime<'_> {
+    fn rclone(&self, verb: &str) -> Command {
+        let mut c = Command::new("rclone");
+        c.arg(verb);
+        if let Some(path) = self.rclone_config {
+            c.arg("--config").arg(path);
+        }
+        c.args(["--contimeout", "15s", "--timeout", "2m", "--retries", "1"]);
+        c
+    }
+    fn restic(&self) -> Command {
+        let mut c = self.config.restic();
+        #[cfg(test)]
+        c.arg("--no-cache");
+        if !self.password.is_empty() {
+            c.env("RESTIC_PASSWORD", self.password);
+        }
+        c
+    }
+    fn root(&self) -> &str {
+        if self.config.vault_enabled {
+            &self.config.vault_remote
+        } else {
+            &self.config.quota_remote
+        }
+    }
+    fn remote(&self, path: &str) -> Result<String> {
+        validate_path(path)?;
+        let root = self.root();
+        ensure!(
+            root.contains(':') && !root.starts_with('-'),
+            "Invalid provider remote"
+        );
+        Ok(if root.ends_with(':') || root.ends_with('/') {
+            format!("{root}{path}")
+        } else if path.is_empty() {
+            root.into()
+        } else {
+            format!("{root}/{path}")
+        })
+    }
+    fn absent(&self, path: &str, cancel: &AtomicBool) -> Result<()> {
+        let remote = self.remote(path)?;
+        let result = process::capture(
+            self.rclone("lsjson").args(["--stat", "--", &remote]),
+            Duration::from_secs(90),
+            cancel,
+        );
+        match result {
+            Ok(text) => {
+                let value: serde_json::Value = serde_json::from_str(&text)?;
+                ensure!(
+                    value.is_null(),
+                    "Destination already exists: {path}. Choose another name; overwrites are disabled."
+                );
+                Ok(())
+            }
+            Err(e)
+                if e.downcast_ref::<process::Failure>()
+                    .is_some_and(|f| matches!(f.code, Some(3 | 4))) =>
+            {
+                Ok(())
+            }
+            Err(e) => Err(e.context("Cannot verify that the destination is unused")),
+        }
+    }
+}
+pub fn validate_path(path: &str) -> Result<()> {
+    ensure!(
+        !path.starts_with('/') && !path.contains('\0'),
+        "Remote paths must be relative and contain no NUL characters"
+    );
+    ensure!(
+        !path.split('/').any(|p| matches!(p, ".." | ".")),
+        "Parent traversal is not allowed"
+    );
+    Ok(())
+}
+pub fn child(directory: &str, name: &str) -> Result<String> {
+    validate_path(directory)?;
+    ensure!(
+        !name.is_empty()
+            && !name.contains('/')
+            && !name.contains('\0')
+            && !matches!(name, "." | ".."),
+        "Enter a single file or folder name"
+    );
+    Ok(if directory.is_empty() {
+        name.into()
+    } else {
+        format!("{directory}/{name}")
+    })
+}
+pub fn parent(path: &str) -> String {
+    path.rsplit_once('/')
+        .map(|(p, _)| p.into())
+        .unwrap_or_default()
+}
+fn validate_snapshot(id: &str) -> Result<()> {
+    ensure!(
+        (8..=64).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_hexdigit()),
+        "Select a specific snapshot ID; 'latest' is not stable enough for a reviewed restore"
+    );
+    Ok(())
+}
+fn validate_snapshot_path(path: &str) -> Result<()> {
+    ensure!(
+        path.starts_with('/')
+            && !path.contains('\0')
+            && !path.split('/').any(|s| matches!(s, "." | "..")),
+        "Snapshot paths must be absolute without parent traversal"
+    );
+    Ok(())
+}
+fn literal_glob(path: &str) -> String {
+    let mut result = String::new();
+    for c in path.chars() {
+        if matches!(c, '\\' | '*' | '?' | '[' | ']') {
+            result.push('\\');
+        }
+        result.push(c);
+    }
+    result
+}
+/// Read-only preflight for GUI review. Execution still enforces its own
+/// no-overwrite guards because local paths may change after review.
+pub fn validate_local_task(task: &Task) -> Result<()> {
+    match task {
+        Task::Upload { source, .. } => {
+            ensure!(
+                source.is_absolute() && source.is_file(),
+                "Select an existing local file to upload"
+            );
+        }
+        Task::Download { destination, .. } | Task::Restore { destination, .. } => {
+            ensure!(
+                destination.is_absolute(),
+                "Choose an absolute destination path"
+            );
+            ensure!(
+                destination.parent().is_some_and(Path::is_dir),
+                "Destination parent folder does not exist"
+            );
+            match fs::symlink_metadata(destination) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error).context("Cannot inspect the destination"),
+                Ok(_) => anyhow::bail!(
+                    "Destination already exists. Choose a new path; existing files and folders are preserved"
+                ),
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+fn fresh_directory(path: &Path) -> Result<()> {
+    ensure!(path.is_absolute(), "Destination must be absolute");
+    ensure!(
+        path.parent().is_some_and(Path::is_dir),
+        "Destination parent folder does not exist"
+    );
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(path)
+        .with_context(|| {
+            format!(
+                "Cannot create fresh destination {}. Existing folders are never overwritten.",
+                path.display()
+            )
+        })?;
+    Ok(())
+}
+fn progress(line: &str) -> Option<Progress> {
+    let v: serde_json::Value = serde_json::from_str(line).ok()?;
+    let stats = v.get("stats").unwrap_or(&v);
+    let bytes = stats
+        .get("bytes")
+        .or_else(|| stats.get("bytes_done"))
+        .or_else(|| stats.get("bytes_restored"))?
+        .as_u64()?;
+    Some(Progress {
+        bytes,
+        total: stats
+            .get("totalBytes")
+            .or_else(|| stats.get("total_bytes"))
+            .or_else(|| stats.get("bytes_total"))
+            .and_then(|v| v.as_u64()),
+        speed: stats.get("speed").and_then(|v| v.as_f64()),
+        eta: stats
+            .get("eta")
+            .or_else(|| stats.get("seconds_remaining"))
+            .and_then(|v| v.as_f64()),
+    })
+}
+fn retention_preview(
+    runtime: &Runtime<'_>,
+    cancel: &AtomicBool,
+    tag: &str,
+    policy: &crate::plans::Retention,
+) -> Result<crate::retention::Preview> {
+    policy.validate()?;
+    ensure!(
+        tag.starts_with("vaultbox-plan-")
+            && tag.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'),
+        "Invalid plan tag"
+    );
+    let mut cmd = runtime.restic();
+    cmd.args([
+        "--json",
+        "--retry-lock",
+        "15s",
+        "forget",
+        "--dry-run",
+        "--tag",
+        tag,
+    ])
+    .args(policy.args());
+    let text = process::capture(&mut cmd, Duration::from_secs(180), cancel)?;
+    crate::retention::Preview::parse(&text)
+}
+pub fn execute(
+    task: &Task,
+    runtime: &Runtime<'_>,
+    cancel: &AtomicBool,
+    notify: impl Fn(Update) + Send + Sync + 'static,
+) -> Result<Output> {
+    ensure!(
+        !cancel.load(Ordering::Relaxed),
+        "Job cancelled before starting"
+    );
+    let notify = Arc::new(notify);
+    let run = |cmd: &mut Command| -> Result<()> {
+        let notify = notify.clone();
+        process::run(cmd, Duration::from_secs(86400), cancel, move |line| {
+            if let Some(p) = progress(&line) {
+                notify(Update::Progress(p));
+            } else {
+                notify(Update::Log(line));
+            }
+        })?;
+        Ok(())
+    };
+    let transfer = |verb: &str| {
+        let mut c = runtime.rclone(verb);
+        c.args([
+            "--immutable",
+            "--ignore-existing",
+            "--checksum",
+            "--stats",
+            "1s",
+            "--stats-log-level",
+            "NOTICE",
+            "--use-json-log",
+        ]);
+        c
+    };
+    match task {
+        Task::RepositoryStats => {
+            ensure!(runtime.config.backup_enabled, "Backups are not configured");
+            let mut reports = Vec::new();
+            for (mode, raw) in [("restore-size", false), ("raw-data", true)] {
+                let text = process::capture(
+                    runtime.restic().args(["stats", "--json", "--mode", mode]),
+                    Duration::from_secs(86400),
+                    cancel,
+                )?;
+                reports.push(repository_stats_report(&text, raw)?);
+            }
+            Ok(Output::Completed(format!(
+                "{}\n\n{}\n\nUses restic's current snapshot selection (including any environment filters). These are two sequential scans; snapshots may change between them. Blob statistics exclude other repository files and unreferenced data. Neither figure is provider quota or total billed storage. This scan does not verify data integrity.",
+                reports[0], reports[1]
+            )))
+        }
+
+        Task::Backup { folders, tag } => {
+            runtime.config.backup(folders)?;
+            let mut cmd = runtime.restic();
+            cmd.args(["--json", "backup", "--exclude-file"])
+                .arg(&runtime.config.excludes);
+            if let Some(tag) = tag {
+                cmd.arg("--tag").arg(tag);
+            }
+            cmd.arg("--").args(folders);
+            run(&mut cmd)?;
+            Ok(Output::Completed(
+                "Backup completed. The snapshot is available in the restore browser.".into(),
+            ))
+        }
+        Task::Check { read_data } => {
+            ensure!(runtime.config.backup_enabled, "Backups are not configured");
+            let mut cmd = runtime.restic();
+            cmd.arg("check");
+            if *read_data {
+                cmd.arg("--read-data");
+            }
+            run(&mut cmd)?;
+            Ok(Output::Completed(
+                if *read_data {
+                    "Repository structure and all stored data passed integrity checks."
+                } else {
+                    "Repository structure passed integrity checks. Stored data was not fully read."
+                }
+                .into(),
+            ))
+        }
+        Task::RetentionPreview { tag, policy } => Ok(Output::Retention(retention_preview(
+            runtime, cancel, tag, policy,
+        )?)),
+        Task::RetentionApply {
+            tag,
+            policy,
+            preview,
+        } => {
+            preview.validate_apply()?;
+            ensure!(runtime.config.backup_enabled, "Backups are not configured");
+            if vaultbox::mounted(&runtime.config.backup_mount)? {
+                run(Command::new("fusermount")
+                    .arg("-u")
+                    .arg(&runtime.config.backup_mount))?;
+            }
+            ensure!(
+                !vaultbox::mounted(&runtime.config.backup_mount)?,
+                "Snapshot browse mount is still active; retention stopped"
+            );
+            let current = retention_preview(runtime, cancel, tag, policy)?;
+            ensure!(
+                current == *preview,
+                "Snapshots or retention decisions changed since the preview. Nothing was deleted. Generate and review a new preview."
+            );
+            let mut forget = runtime.restic();
+            forget
+                .args(["--retry-lock", "15s", "forget"])
+                .args(&preview.remove);
+            run(&mut forget).context("Snapshot removal did not complete; prune was not started")?;
+            run(runtime.restic().args(["--retry-lock","15s","prune"]))
+                .context("Reviewed snapshots were removed, but reclaiming space failed. Do not repeat deletion; inspect the repository before running prune again")?;
+            Ok(Output::Completed(format!(
+                "Removed {} reviewed snapshots and reclaimed unreferenced repository data. Kept snapshots were not removed.",
+                preview.remove.len()
+            )))
+        }
+
+        Task::Analyze {
+            directory,
+            detailed,
+        } => {
+            let remote = runtime.remote(directory)?;
+            if *detailed {
+                let text = process::capture(
+                    runtime
+                        .rclone("lsjson")
+                        .args(["--recursive", "--files-only", "--", &remote]),
+                    Duration::from_secs(86400),
+                    cancel,
+                )?;
+                return Ok(Output::Completed(detailed_report(&text)?));
+            }
+            let text = process::capture(
+                runtime.rclone("size").args(["--json", "--", &remote]),
+                Duration::from_secs(86400),
+                cancel,
+            )?;
+            Ok(Output::Completed(size_report(&text)?))
+        }
+        Task::List { directory } => {
+            let remote = runtime.remote(directory)?;
+            let text = process::capture(
+                runtime
+                    .rclone("lsjson")
+                    .args(["--max-depth", "1", "--", &remote]),
+                Duration::from_secs(120),
+                cancel,
+            )?;
+            let mut items: Vec<FileItem> =
+                serde_json::from_str(&text).context("Invalid file-list response")?;
+            for item in &items {
+                validate_path(&item.path)?;
+                ensure!(
+                    !item.path.contains('/'),
+                    "Unexpected recursive item in folder listing"
+                );
+            }
+            items.sort_by(|a, b| {
+                b.is_dir
+                    .cmp(&a.is_dir)
+                    .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            });
+            Ok(Output::Files {
+                directory: directory.clone(),
+                items,
+            })
+        }
+        Task::Upload { source, directory } => {
+            ensure!(
+                source.is_absolute() && source.is_file(),
+                "Select an existing local file to upload"
+            );
+            let name = source
+                .file_name()
+                .and_then(|p| p.to_str())
+                .context("File name is not valid UTF-8")?;
+            let path = child(directory, name)?;
+            runtime.absent(&path, cancel)?;
+            let remote = runtime.remote(&path)?;
+            run(transfer("copyto").arg("--").arg(source).arg(remote))?;
+            Ok(Output::Completed(format!(
+                "Uploaded {}. Existing different files were not overwritten.",
+                source.display()
+            )))
+        }
+        Task::Download {
+            path,
+            destination,
+            is_dir,
+        } => {
+            ensure!(!path.is_empty(), "Select an item to download");
+            let remote = runtime.remote(path)?;
+            ensure!(
+                destination.is_absolute(),
+                "Choose an absolute download destination"
+            );
+            ensure!(
+                fs::symlink_metadata(destination)
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound),
+                "Download destination already exists or cannot be inspected"
+            );
+            if *is_dir {
+                fresh_directory(destination)?;
+                run(transfer("copy")
+                    .arg("--create-empty-src-dirs")
+                    .arg("--")
+                    .arg(remote)
+                    .arg(destination))?;
+            } else {
+                ensure!(
+                    destination.parent().is_some_and(Path::is_dir),
+                    "Download parent folder does not exist"
+                );
+                run(transfer("copyto").arg("--").arg(remote).arg(destination))?;
+            }
+            Ok(Output::Completed(format!(
+                "Downloaded to {}",
+                destination.display()
+            )))
+        }
+        Task::Mkdir { path } => {
+            ensure!(!path.is_empty(), "Cannot create the remote root");
+            runtime.absent(path, cancel)?;
+            run(runtime.rclone("mkdir").arg("--").arg(runtime.remote(path)?))?;
+            Ok(Output::Completed(format!("Created {path}")))
+        }
+        Task::Rename {
+            source,
+            destination,
+            is_dir,
+        }
+        | Task::Trash {
+            source,
+            destination,
+            is_dir,
+        } => {
+            ensure!(
+                !source.is_empty() && !destination.is_empty() && source != destination,
+                "Source and destination must be different non-root paths"
+            );
+            ensure!(
+                !destination.starts_with(&format!("{source}/")),
+                "Cannot move a folder into itself"
+            );
+            runtime.absent(destination, cancel)?;
+            let from = runtime.remote(source)?;
+            let to = runtime.remote(destination)?;
+            let mut cmd = transfer(if *is_dir { "move" } else { "moveto" });
+            if *is_dir {
+                cmd.args(["--create-empty-src-dirs", "--delete-empty-src-dirs"]);
+            }
+            run(cmd.arg("--").arg(from).arg(to))?;
+            Ok(Output::Completed(format!(
+                "Moved {source} to {destination}. Review the job if interrupted; folder moves can complete partially."
+            )))
+        }
+        Task::Snapshots => {
+            ensure!(runtime.config.backup_enabled, "Backups are not configured");
+            let text = process::capture(
+                runtime.restic().args(["--json", "snapshots"]),
+                Duration::from_secs(180),
+                cancel,
+            )?;
+            let mut snapshots: Vec<Snapshot> = serde_json::from_str(&text)?;
+            snapshots.sort_by(|a, b| b.time.cmp(&a.time));
+            Ok(Output::Snapshots(snapshots))
+        }
+        Task::SnapshotFiles {
+            snapshot,
+            directory,
+        } => {
+            validate_snapshot(snapshot)?;
+            validate_snapshot_path(directory)?;
+            let text = process::capture(
+                runtime.restic().args(["--json", "ls", snapshot, directory]),
+                Duration::from_secs(180),
+                cancel,
+            )?;
+            let mut items = Vec::new();
+            for line in text.lines() {
+                let v: serde_json::Value = serde_json::from_str(line)?;
+                if v.get("struct_type").and_then(|v| v.as_str()) == Some("node") {
+                    let item: SnapshotItem = serde_json::from_value(v)?;
+                    validate_snapshot_path(&item.path)?;
+                    if item.path != *directory {
+                        items.push(item);
+                    }
+                }
+            }
+            Ok(Output::SnapshotFiles {
+                snapshot: snapshot.clone(),
+                directory: directory.clone(),
+                items,
+            })
+        }
+        Task::Restore {
+            snapshot,
+            paths,
+            destination,
+        } => {
+            ensure!(runtime.config.backup_enabled, "Backups are not configured");
+            validate_snapshot(snapshot)?;
+            for p in paths {
+                validate_snapshot_path(p)?;
+            }
+            fresh_directory(destination)?;
+            let mut c = runtime.restic();
+            c.args([
+                "--json",
+                "restore",
+                snapshot,
+                "--verify",
+                "--overwrite",
+                "never",
+                "--target",
+            ])
+            .arg(destination);
+            for p in paths {
+                c.arg("--include").arg(literal_glob(p));
+            }
+            run(&mut c)?;
+            Ok(Output::Completed(format!(
+                "Restored and verified file contents in {}. Existing source files were not changed.",
+                destination.display()
+            )))
+        }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn repository_statistics_keep_modes_and_missing_values_distinct() {
+        let data = r#"{"total_size":1024,"snapshots_count":2,"total_uncompressed_size":4096}"#;
+        let restore = repository_stats_report(data, false).unwrap();
+        assert!(restore.contains("Restore size"));
+        assert!(restore.contains("1024 bytes"));
+        assert!(!restore.contains("Uncompressed"));
+        let raw = repository_stats_report(data, true).unwrap();
+        assert!(raw.contains("Referenced blob data"));
+        assert!(raw.contains("4096 bytes"));
+        assert!(raw.contains("2 snapshots"));
+        assert!(repository_stats_report(r#"{"snapshots_count":0}"#, true).is_err());
+        assert!(repository_stats_report(r#"{"total_size":-1,"snapshots_count":0}"#, true).is_err());
+        assert!(Task::RepositoryStats.needs_password());
+        assert!(Task::RepositoryStats.read_only());
+        assert!(Task::RepositoryStats.retryable());
+    }
+
+    #[test]
+    fn detailed_analysis_groups_known_bytes_and_excludes_unknown_ranking() {
+        let listing = serde_json::json!([
+            {"Path":"root.txt","Name":"root.txt","Size":2,"IsDir":false},
+            {"Path":"photos/big.jpg","Name":"big.jpg","Size":100,"IsDir":false},
+            {"Path":"photos/small.jpg","Name":"small.jpg","Size":3,"IsDir":false},
+            {"Path":"cloud/unknown","Name":"unknown","Size":-1,"IsDir":false}
+        ])
+        .to_string();
+        let report = detailed_report(&listing).unwrap();
+        assert!(report.contains("105 known bytes"));
+        assert!(report.contains("1 files with unknown size"));
+        assert!(report.contains("103 bytes) · 2 files"));
+        let ranking = report.split("Largest files").nth(1).unwrap();
+        assert!(!ranking.contains("cloud/unknown"));
+        assert!(ranking.find("photos/big.jpg").unwrap() < ranking.find("root.txt").unwrap());
+        assert!(detailed_report(&listing.replace("root.txt", "../escape")).is_err());
+        assert!(detailed_report("not json").is_err());
+        assert!(detailed_report("[]").unwrap().contains("0 known bytes"));
+    }
+
+    #[test]
+    fn rejects_remote_root_escape_and_bad_snapshot() {
+        assert!(validate_path("../outside").is_err());
+        assert!(validate_path("/absolute").is_err());
+        assert!(child("folder", "../x").is_err());
+        assert_eq!(
+            child("folder", "photos 2026").unwrap(),
+            "folder/photos 2026"
+        );
+        assert!(validate_snapshot("latest").is_err());
+        assert_eq!(literal_glob("/a[1]*?"), "/a\\[1\\]\\*\\?");
+    }
+    #[test]
+    fn size_reports_preserve_unknown_sizes_and_exact_bytes() {
+        assert!(
+            size_report(r#"{"count":3,"bytes":199000000000,"sizeless":1}"#)
+                .unwrap()
+                .contains("1 files have unknown sizes")
+        );
+        assert!(
+            size_report(r#"{"count":0,"bytes":0}"#)
+                .unwrap()
+                .contains("completeness is unverified")
+        );
+        assert!(size_report(r#"{"count":1,"bytes":-1}"#).is_err());
+        assert!(size_report(r#"{"count":1,"bytes":0,"sizeless":2}"#).is_err());
+        assert!(
+            size_report(r#"{"count":1,"bytes":199000000000,"sizeless":0}"#)
+                .unwrap()
+                .contains("199000000000 bytes")
+        );
+    }
+    #[test]
+    fn fresh_restore_never_reuses_existing_directory() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("restore");
+        fresh_directory(&p).unwrap();
+        fs::write(p.join("important"), "keep").unwrap();
+        assert!(fresh_directory(&p).is_err());
+        assert_eq!(fs::read_to_string(p.join("important")).unwrap(), "keep");
+    }
+    #[test]
+    fn local_rclone_file_lifecycle_preserves_conflicts() {
+        let d = tempfile::tempdir().unwrap();
+        let remote = d.path().join("remote");
+        fs::create_dir(&remote).unwrap();
+        let rc = d.path().join("rclone.conf");
+        fs::write(&rc, "[fixture]\ntype = local\n").unwrap();
+        let mut config = Config::defaults(d.path());
+        config.vault_remote = format!("fixture:{}", remote.display());
+        let runtime = Runtime {
+            config: &config,
+            password: "",
+            rclone_config: Some(&rc),
+        };
+        let cancel = AtomicBool::new(false);
+        let run = |task| execute(&task, &runtime, &cancel, |_| {});
+        let source = d.path().join("file [1].txt");
+        fs::write(&source, "original").unwrap();
+        run(Task::Upload {
+            source: source.clone(),
+            directory: String::new(),
+        })
+        .unwrap();
+        match run(Task::List {
+            directory: String::new(),
+        })
+        .unwrap()
+        {
+            Output::Files { items, .. } => assert_eq!(items[0].name, "file [1].txt"),
+            _ => panic!(),
+        }
+        match run(Task::Analyze {
+            detailed: false,
+            directory: String::new(),
+        })
+        .unwrap()
+        {
+            Output::Completed(report) => {
+                assert!(report.contains("1 files"));
+                assert!(report.contains("8 bytes"));
+            }
+            _ => panic!("Expected storage analysis"),
+        }
+        match run(Task::Analyze {
+            detailed: true,
+            directory: String::new(),
+        })
+        .unwrap()
+        {
+            Output::Completed(report) => {
+                assert!(report.contains("8 known bytes"));
+                assert!(report.contains("file [1].txt"));
+                assert!(report.contains("Files directly in this folder"));
+            }
+            _ => panic!("Expected detailed analysis"),
+        }
+        fs::write(&source, "different").unwrap();
+        assert!(
+            run(Task::Upload {
+                source,
+                directory: String::new()
+            })
+            .is_err()
+        );
+        assert_eq!(
+            fs::read_to_string(remote.join("file [1].txt")).unwrap(),
+            "original"
+        );
+        run(Task::Mkdir {
+            path: "folder".into(),
+        })
+        .unwrap();
+        assert!(
+            run(Task::Mkdir {
+                path: "folder".into()
+            })
+            .is_err()
+        );
+        run(Task::Trash {
+            source: "file [1].txt".into(),
+            destination: ".vaultbox-trash/test/file [1].txt".into(),
+            is_dir: false,
+        })
+        .unwrap();
+        assert!(!remote.join("file [1].txt").exists());
+        run(Task::Rename {
+            source: ".vaultbox-trash/test/file [1].txt".into(),
+            destination: "file [1].txt".into(),
+            is_dir: false,
+        })
+        .unwrap();
+        let destination = d.path().join("download");
+        run(Task::Download {
+            path: "file [1].txt".into(),
+            destination: destination.clone(),
+            is_dir: false,
+        })
+        .unwrap();
+        assert_eq!(fs::read_to_string(&destination).unwrap(), "original");
+        assert!(
+            run(Task::Download {
+                path: "file [1].txt".into(),
+                destination,
+                is_dir: false
+            })
+            .is_err()
+        );
+        fs::write(remote.join("folder/content"), "folder file").unwrap();
+        run(Task::Rename {
+            source: "folder".into(),
+            destination: "renamed".into(),
+            is_dir: true,
+        })
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(remote.join("renamed/content")).unwrap(),
+            "folder file"
+        );
+    }
+    #[test]
+    fn local_restic_restore_selects_literal_names_and_verifies() {
+        let d = tempfile::tempdir().unwrap();
+        let mut config = Config::defaults(d.path());
+        config.repository = d.path().join("repository").display().to_string();
+        config.password_file = None;
+        fs::create_dir_all(config.excludes.parent().unwrap()).unwrap();
+        fs::write(&config.excludes, "").unwrap();
+        let password = "temporary-fixture-password";
+        let runtime = Runtime {
+            config: &config,
+            password,
+            rclone_config: None,
+        };
+        let cancel = AtomicBool::new(false);
+        process::capture(
+            runtime.restic().arg("init"),
+            Duration::from_secs(30),
+            &cancel,
+        )
+        .unwrap();
+        let source = d.path().join("source");
+        fs::create_dir(&source).unwrap();
+        let wanted = source.join("report[1]*?.txt");
+        fs::write(&wanted, "restore me").unwrap();
+        fs::write(source.join("unselected.txt"), "do not restore").unwrap();
+        process::capture(
+            runtime.restic().arg("backup").arg(&source),
+            Duration::from_secs(30),
+            &cancel,
+        )
+        .unwrap();
+        execute(
+            &Task::Backup {
+                folders: vec![source.clone()],
+                tag: Some("vaultbox-plan-fixture".into()),
+            },
+            &runtime,
+            &cancel,
+            |_| {},
+        )
+        .unwrap();
+        let Output::Retention(preview) = execute(
+            &Task::RetentionPreview {
+                tag: "vaultbox-plan-fixture".into(),
+                policy: crate::plans::Retention::default(),
+            },
+            &runtime,
+            &cancel,
+            |_| {},
+        )
+        .unwrap() else {
+            panic!()
+        };
+        assert_eq!(preview.keep.len(), 1);
+
+        execute(&Task::Check { read_data: true }, &runtime, &cancel, |_| {}).unwrap();
+        let stats = execute(&Task::RepositoryStats, &runtime, &cancel, |_| {}).unwrap();
+        let Output::Completed(report) = stats else {
+            panic!("Expected statistics report")
+        };
+        assert!(report.contains("Restore size"));
+        assert!(report.contains("Referenced blob data"));
+        assert!(report.contains("2 snapshots"));
+
+        let snapshots = execute(&Task::Snapshots, &runtime, &cancel, |_| {}).unwrap();
+        let Output::Snapshots(snapshots) = snapshots else {
+            panic!()
+        };
+        assert_eq!(
+            snapshots.len(),
+            2,
+            "Retention preview must leave every snapshot intact"
+        );
+        let snapshot = snapshots[0].id.clone();
+        let listed = execute(
+            &Task::SnapshotFiles {
+                snapshot: snapshot.clone(),
+                directory: source.display().to_string(),
+            },
+            &runtime,
+            &cancel,
+            |_| {},
+        )
+        .unwrap();
+        let Output::SnapshotFiles { items, .. } = listed else {
+            panic!()
+        };
+        assert_eq!(items.len(), 2);
+        let destination = d.path().join("restore");
+        execute(
+            &Task::Restore {
+                snapshot: snapshot.clone(),
+                paths: vec![wanted.display().to_string()],
+                destination: destination.clone(),
+            },
+            &runtime,
+            &cancel,
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(destination.join(wanted.strip_prefix("/").unwrap())).unwrap(),
+            "restore me"
+        );
+        assert!(
+            !destination
+                .join(source.strip_prefix("/").unwrap())
+                .join("unselected.txt")
+                .exists()
+        );
+        assert!(
+            execute(
+                &Task::Restore {
+                    snapshot,
+                    paths: vec![],
+                    destination
+                },
+                &runtime,
+                &cancel,
+                |_| {}
+            )
+            .is_err()
+        );
+
+        fs::create_dir_all(&config.backup_mount).unwrap();
+        let backup = Task::Backup {
+            folders: vec![source],
+            tag: Some("vaultbox-plan-fixture".into()),
+        };
+        execute(&backup, &runtime, &cancel, |_| {}).unwrap();
+        let policy = crate::plans::Retention {
+            last: 1,
+            daily: 0,
+            weekly: 0,
+            monthly: 0,
+        };
+        let task = Task::RetentionPreview {
+            tag: "vaultbox-plan-fixture".into(),
+            policy: policy.clone(),
+        };
+        let Output::Retention(stale) = execute(&task, &runtime, &cancel, |_| {}).unwrap() else {
+            panic!()
+        };
+        assert_eq!(stale.remove.len(), 1);
+        execute(&backup, &runtime, &cancel, |_| {}).unwrap();
+        let error = execute(
+            &Task::RetentionApply {
+                tag: "vaultbox-plan-fixture".into(),
+                policy: policy.clone(),
+                preview: stale,
+            },
+            &runtime,
+            &cancel,
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("changed since the preview"));
+        let Output::Snapshots(before) =
+            execute(&Task::Snapshots, &runtime, &cancel, |_| {}).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(before.len(), 4);
+        let Output::Retention(preview) = execute(&task, &runtime, &cancel, |_| {}).unwrap() else {
+            panic!()
+        };
+        assert_eq!(preview.remove.len(), 2);
+        let removed = preview.remove.clone();
+        let kept = preview.keep.clone();
+        execute(
+            &Task::RetentionApply {
+                tag: "vaultbox-plan-fixture".into(),
+                policy,
+                preview,
+            },
+            &runtime,
+            &cancel,
+            |_| {},
+        )
+        .unwrap();
+        let Output::Snapshots(after) =
+            execute(&Task::Snapshots, &runtime, &cancel, |_| {}).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(
+            after.len(),
+            2,
+            "Unrelated backup and retained plan backup must survive"
+        );
+        assert!(after.iter().all(|s| !removed.contains(&s.id)));
+        assert!(kept.iter().all(|id| after.iter().any(|s| s.id == *id)));
+    }
+}

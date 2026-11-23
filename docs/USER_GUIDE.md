@@ -1,0 +1,470 @@
+# Vaultbox user guide
+
+[Back to README](../README.md) · [Installation](INSTALLATION.md) · [Troubleshooting](TROUBLESHOOTING.md)
+
+A native Rust desktop app for encrypted storage and restic backups. The GUI runs
+on Wayland or X11 and manages existing SSH/rclone/restic setups. Hetzner Storage
+Box is the first live-tested provider.
+
+## Build and run
+
+```sh
+cargo build --release --locked
+./target/release/vaultbox
+bin/install
+```
+
+`bin/install` installs the binary, desktop entry and vector icon for the current
+user. Open **Vaultbox** from the desktop launcher. No terminal is required.
+Requires a recent Rust compiler, OpenGL/EGL, and the tools needed for enabled
+workflows: restic, rclone, openssh, mountpoint, fuse2 (`fusermount`), systemctl,
+and a file manager. System-default launching uses `xdg-open`; explicit installed
+app selections use `gio launch`. Yazi uses `xdg-terminal-exec`. Desktop appearance detection uses
+`gdbus` and the XDG appearance portal when available.
+
+## Navigation
+
+The left sidebar lists configured storage providers. Selecting one scopes
+Overview, Files, Backups, Exclusions, Activity, and Connection & security to
+that provider. Global Jobs & transfers, Settings and Manage providers sit below those pages.
+
+| Page | Behavior |
+| --- | --- |
+| Overview | Exact quota counters, explicit units, last-check timestamp, mount state and recent actions |
+| Files | Browse provider folders, upload/download files, create folders, move/rename and recoverably trash items; scan folder sizes; open or control an existing mount |
+| Backups | Select folders, run backups, browse snapshots, select paths for a verified restore to a new directory, and check repository structure |
+| Jobs & transfers | Persistent serial queue for file operations and restores, progress, cancellation, interrupted-job review and trash undo |
+| Exclusions | Edit/save/discard patterns; separately confirm destructive rewrite/prune |
+| Activity | Persistent action timeline filtered by provider, outcome and manual/automatic source |
+| Connection & security | Tool checks, SSH configuration, key permissions, rclone crypt and host-verification checks |
+| Manage providers | Add, edit, select or remove provider profiles |
+| Settings | Appearance, interface scale, capacity units, refresh interval and file manager |
+
+Provider profiles can enable capacity monitoring, encrypted live files, and
+restic backups independently. Adding a cloud profile does not require enabling
+backups. New accounts can be connected through the guided provider wizard. Live mounts
+are configured separately from account authentication. Manage providers also offers
+**Set up encryption**: a three-step wizard creates either a new rclone crypt
+folder or a restic repository through the connected rclone provider. It requires
+recovery-secret confirmation and rejects existing destinations. Backup passwords
+can optionally be saved in a private local file for scheduling; live encryption
+credentials are stored in rclone configuration using reversible obscuring.
+New encryption passwords require at least 16 Unicode characters, with no control
+characters or leading/trailing whitespace. Optional backup password files are
+written atomically with mode 0600 and never replace an existing file or symlink.
+New live workflows can create a mount service from Files → Set up a new mount service.
+If storage creation succeeds but adding its profile fails, the completion screen
+lets you retry or close and import the existing workflow later. Closing does not
+delete the created remote or repository.
+
+Removing a profile only removes its Vaultbox configuration. Remote data, keys,
+rclone configuration, mount services and activity records remain intact. Active
+profiles cannot be removed. Switching or editing a provider unmounts an owned
+backup mount first; an externally owned backup mount blocks a switch. Running
+operations cannot be switched to another provider.
+
+## Capacity and appearance
+
+SSH capacity uses `df -k` and converts 1024-byte block counts to exact bytes.
+Cloud profiles use `rclone about --json` on the underlying provider remote.
+Some providers do not implement quota reporting; missing counters are shown as
+**Unavailable**, never zero. Multiple SSH filesystem rows are rejected rather
+than guessed. Failed refreshes replace old capacity with an explicit error.
+
+Decimal units are the default: GB = 10^9 bytes and TB = 10^12 bytes. Binary units
+are optional: GiB = 2^30 bytes and TiB = 2^40 bytes. Labels use two decimal places,
+and hovering a value shows its exact byte count. Reserved space can mean used
+plus available differs from total; values are not fabricated to make them sum.
+
+Automatic appearance follows Omarchy's active `colors.toml` palette live,
+including symlink changes. On other desktops it uses the XDG portal's light/dark
+preference, falling back to the window-system preference and then dark mode.
+System-only, Light and Dark overrides are available. This does not copy arbitrary
+GTK/Qt widget themes. Fedora, CachyOS and other desktop combinations still need
+real-machine validation. The installed app has also been checked on an isolated
+X11 server with software rendering: window creation, hide/reopen in the resident
+process, and clean shutdown passed. This does not validate GNOME/KDE tray hosts.
+
+## Configuration and credentials
+
+The legacy default profile is read from `$XDG_CONFIG_HOME/vaultbox/config.toml`
+(or `~/.config/vaultbox/config.toml`) when present; otherwise the initial Hetzner
+profile is built from `$HOME`. GUI settings and profiles are saved to the sibling
+`config.app.toml`, using an atomic replacement with mode 0600. Once saved, that
+catalog's active profile is also used by CLI operations. The legacy file is not
+overwritten. `--config /path/profile.toml` uses `/path/profile.app.toml` as its
+separate catalog. Invalid files are reported, never replaced with defaults.
+
+```sh
+vaultbox config-example > /tmp/vaultbox-example.toml
+vaultbox --config /tmp/vaultbox-example.toml
+vaultbox open settings
+vaultbox open providers
+vaultbox open add-provider
+vaultbox open activity
+vaultbox status --json
+vaultbox backup /absolute/folder
+vaultbox tui
+vaultbox file-manager
+```
+
+Paths must be absolute; `~` is not expanded. For Hetzner keep the remote restic
+path relative: `sftp:hetzner-box:backups/restic-repo`. The live vault and backups
+are separate encrypted workflows sharing the provider quota.
+
+Importing a profile preserves its existing SSH and rclone configuration. Guided
+account setup and encryption provisioning explicitly save new rclone sections;
+supported account renewal updates the reviewed OAuth token. For an existing Hetzner
+setup, retain port 23, pinned rclone `host_keys`, and an empty
+`known_hosts_file` to avoid unsupported keys in rclone's parser. SSH capacity
+checks enforce strict host verification. Unlock passphrase-protected SSH keys
+with ssh-agent before opening the app. Host fingerprints must be verified with
+the provider before accepting them.
+
+The GUI prompts for the restic password when no configured password file or
+restic password environment option is available. A prompted password is passed
+only to that child process via its environment, not argv or a disk file. Owned
+secret buffers are zeroized after use and the explicit password is redacted from
+captured command output. Password-file contents are never read by Vaultbox.
+Store password files privately (mode 0600). History does not persist raw command
+output, but error details can contain file paths and provider identifiers.
+
+Rclone crypt secrets and the restic password are independent. Back them up in a
+separate password manager. SSH credentials alone cannot recover encrypted data.
+Never create replacement crypt credentials over an existing vault. The live
+drive's local VFS cache can contain plaintext; protect the local disk and let
+uploads complete before stopping its mount service.
+
+## Background operation and tray
+
+By default, closing the window keeps Vaultbox running: scheduled backups,
+transfers and the queue retain their process and state. The native Wayland/X11
+event loop stays alive without a window. Reopening from the launcher reuses the
+resident instance. Settings can disable close-to-background; explicit Quit waits
+for active work and unmounts owned snapshot browsing before exit.
+
+The StatusNotifier tray menu offers Open, Jobs, Pause scheduled backups, and Quit.
+Pause affects future scheduling for this session, not transfers already queued.
+A tray host must be enabled in the desktop's bar; GNOME commonly needs a
+StatusNotifier/AppIndicator extension. The launcher remains available when the
+bar does not display tray items. No desktop/bar configuration is rewritten.
+
+`vaultbox background` starts without a window; `vaultbox open jobs` reopens Jobs,
+and `vaultbox pause` / `vaultbox resume` control scheduling in the existing
+instance. `vaultbox hide` closes only the window. `vaultbox quit` exits cleanly when idle, or opens a confirmation when there is
+active work or unsaved state. Control uses a private user-runtime Unix socket. Settings provides an opt-in login-startup control. It creates a dedicated XDG
+autostart entry that starts Vaultbox without a window at the next graphical login.
+Disabling writes `Hidden=true` to that owned entry, preventing inherited startup
+entries from re-enabling it. Custom or externally modified entries are preserved.
+The control takes effect immediately, separately from Save settings. Startup
+requires a desktop session that processes XDG autostart; Omarchy's active
+`xdg-desktop-autostart.target` was verified. Quitting ends scheduling until the
+next launch or login; it does not disable the startup preference.
+
+## Jobs, failures and history
+
+File browsing, transfers, trash and restores use a serialized queue saved with
+mode 0600 at `$XDG_STATE_HOME/vaultbox/jobs.json`. Another window cannot own the
+same queue. Queued/running work is marked **Interrupted** after a restart and is
+never automatically replayed. Failed, cancelled and interrupted jobs explain
+how to inspect partial results. Uploads, moves and backup cleanup offer reviewed
+read-only result inspections; local downloads and restores retain their partial
+destinations and recommend using a new destination. Only read-only jobs offer reviewed retry; changed
+provider configurations require starting a fresh operation. A journal error
+blocks new jobs rather than silently losing recovery information. The most recent 250 job records, plus any older unfinished jobs, retain provider, reviewed paths, status,
+times and error details, but no prompted passwords. Jobs run while the app is running, including with its window closed.
+Diagnostic lines longer than 64 KiB are omitted as a whole so credential
+redaction cannot expose fragments across chunk boundaries. Structured command
+captures remain intact up to their separate 32 MiB limit.
+
+File actions reject existing destinations before transfers and pass
+`--ignore-existing` as an additional overwrite guard. Upload currently accepts
+one file at a time. Folder moves can finish partially when cancelled. Vaultbox
+trash is a normal `.vaultbox-trash/<operation-id>/` folder inside the selected
+remote and still consumes quota. Successful trash jobs offer a reviewed undo
+that rejects an occupied original path. External clients can still modify the
+same remote concurrently; these operations are not distributed transactions.
+
+The restore flow selects an immutable snapshot ID and literal file/folder paths,
+creates a new local directory, and runs `restic restore --verify --overwrite
+never`. No selected paths means the entire snapshot, explicitly shown in the
+review. Failed restores keep partial output for inspection. Mount and destructive maintenance actions still use the original worker and Activity view;
+they cannot run alongside the new queue. Completed file changes and restores also appear in Activity.
+
+GUI jobs run off the UI thread. Live output is bounded, failures include tool
+messages, and unknown mount state is distinct from unmounted. Status commands
+have a 20-second timeout. Backup/check/cleanup commands have a 24-hour deadline.
+Cancel requests signal the command's process group, wait up to eight seconds,
+then terminate it if necessary. Interrupted writes can leave a restic lock;
+Vaultbox never removes locks automatically. Restic exit 3 is a failed/incomplete
+backup, not a success. The legacy terminal interface remains a simpler wrapper.
+
+Startup configuration errors have a graphical error window. File-manager errors
+are shown asynchronously. Settings defaults to the desktop folder association
+and discovers installed file managers, including Strata, Dolphin and Nautilus,
+from desktop entries. An explicit app selection affects Vaultbox only. Nautilus is launched with `GDK_BACKEND=wayland` and
+`GSK_RENDERER=cairo`; an existing Nautilus process can still use its old renderer.
+Choose your working system-default file manager or another installed application
+in Settings if the GTK protocol error persists.
+
+The latest 500 completed actions are stored privately under
+`$XDG_STATE_HOME/vaultbox/history.jsonl` (default `~/.local/state/vaultbox/`).
+Records include provider, operation, source, outcome, time, duration and error
+summary. Routine status refreshes are not recorded. Automatic-source filtering
+distinguishes scheduled plan backups from manual actions. Corrupt
+history is reported and preserved. Open-file actions record successful launch;
+a later file-manager failure appears separately in the error panel. This is a
+local activity timeline, not a tamper-proof audit log or crash-recovery journal.
+
+## Backup plans
+
+The Backups page saves named plans from the selected folders. Each plan adds a
+unique restic tag, so its retention preview only considers its own snapshots.
+Plans are saved privately in `plans.json` next to the job journal. Run now,
+structure checks, full-data checks, and scheduled backups use the shared queue.
+
+Optional interval schedules run while the resident Vaultbox app is running, including with its window closed. They require a
+configured restic password file, and create one catch-up job for missed intervals.
+Pending runs are not duplicated. A provider configuration change suspends use of
+old plans; create a reviewed replacement. Plans start with scheduling disabled.
+Login startup can be enabled independently in Settings. Desktop notifications can be enabled in Settings; they require notify-send and a notification service, and omit paths and detailed errors.
+
+Retention supports latest/daily/weekly/monthly counts and uses `forget --dry-run`
+for a plan-tag-scoped preview. Results appear in Jobs & transfers. Previews never
+forget snapshots or prune data. A completed preview with removable snapshots offers
+**Review snapshot deletion** in Jobs. Applying it requires typing `REMOVE SNAPSHOTS`.
+Vaultbox unmounts backup browsing, recomputes the preview, and rejects changed
+snapshot decisions. It forgets only the full IDs reviewed, then prunes unreferenced
+repository data. A failed forget prevents prune; a failed prune reports that
+snapshot removal already happened. Interrupted deletion is never automatically retried.
+
+## Backup safety
+
+Cleanup requires typing `REWRITE AND PRUNE`. It unmounts the snapshot browser,
+rewrites snapshots with the saved exclusions and `--forget`, and prunes only if
+rewrite succeeds. This permanently changes history. External processes still
+obey restic repository locks; no `--no-lock` or forced unlock is used.
+
+Snapshot browsing is read-only. Mounts created here are unmounted when Vaultbox
+quits normally. Closing the window with background mode enabled keeps the app
+and its owned mounts running. A crash or forced termination can leave a mount active; inspect it and
+recover with `fusermount -u /your/snapshot/mount`. An integrity check validates
+repository structure; it is not a complete data read or a verified restore.
+
+## Validation and current boundaries
+
+```sh
+cargo fmt --check
+cargo clippy --offline --all-targets -- -D warnings
+cargo test --offline
+```
+
+Tests cover exact quota units, missing values, private atomic settings/history
+writes, conflicting edits, provider validation and switching, password
+redaction, command timeouts, unknown status, and cleanup sequencing. They do not
+mutate a live backup repository.
+
+This is an early desktop application, not yet a production-proven backup product.
+Important missing capabilities include SSH-key provisioning,
+credential-vault integration and broad real-provider/distro
+testing. Guided account renewal, detailed storage scans and mount cache monitoring
+are implemented with the restrictions described below. Cloud authentication flows are driven by installed rclone connectors. They have
+not been tested with real Google, Microsoft, Apple or other cloud accounts in
+this environment. Provider support and account policies can vary.
+
+## Guided account setup
+
+**Add provider** offers Google Drive, Microsoft OneDrive, iCloud Drive, Hetzner
+Storage Box, SFTP, Nextcloud/WebDAV, Dropbox, S3-compatible storage and Backblaze
+B2. The wizard uses rclone's [structured configuration protocol](https://rclone.org/commands/rclone_config_create/)
+for provider-specific questions, browser OAuth, drive selection and two-factor
+prompts. Availability depends on the installed rclone backend/version.
+
+Account setup is staged in a mode-0700 temporary directory. Rclone's configuration
+API is exposed only on a private mode-0600 Unix socket, never a TCP listener.
+Credentials and continuation state are sent in HTTP request bodies over that
+socket, not command-line arguments or activity logs. Browser sign-in is initiated
+only after the user begins setup and chooses the corresponding authorization
+step. Cancel discards local staged configuration; any access already granted at
+the provider can be revoked in that provider's account settings.
+
+After configuration, the wizard tests read access by listing root directories.
+Only after explicit confirmation does it append the new remote to the existing
+rclone configuration, preserving other sections and refusing name collisions.
+The file is saved atomically with private permissions and a concurrent-edit
+check. Existing encrypted or symlinked rclone configuration files must currently
+use the existing-setup import path. Credentials are held by rclone; Vaultbox
+profiles store only remote identifiers and settings.
+
+The final step adds the connected account to the sidebar with file browsing and capacity monitoring.
+It does **not** silently encrypt existing cloud files, create backup repositories,
+or install mount services. Live drives and backups can be configured separately
+through Edit connection. Quota reporting is unavailable on some backends even
+when their connection test succeeds.
+
+For iCloud, follow [rclone's current iCloud guidance](https://rclone.org/iclouddrive/)
+for two-factor authentication, web access and trusted-device approval. The wizard
+does not bypass Apple's security settings. SFTP setup requires an existing SSH
+key and a server public key verified through a trusted provider source.
+
+An additional integration test exercises the actual local rclone question/answer
+protocol without contacting a cloud account:
+
+```sh
+cargo test --offline onboarding::tests::local_rclone_question_protocol -- --ignored --exact
+```
+
+This test needs permission to create a local Unix socket. Ordinary tests cover
+question parsing, account-name validation, atomic config merging and collision/
+encrypted-config rejection.
+
+Folder analysis is available under **Files → Storage analysis**. Scans are queued,
+cancellable, and retained in job history. Results report exact bytes and both
+decimal and binary units. Unknown file sizes are explicitly flagged; folder totals
+are logical listed-file sizes, not account quota or physical usage. Scans include
+Vaultbox trash beneath the selected folder and are not atomic snapshots.
+
+Mount setup shows the complete proposed user unit and a 1–1024 GiB VFS cache
+limit before installation. Existing units (including units elsewhere in systemd's
+search path) and nonempty mount directories are rejected. Installation does not
+start or enable the mount: use the separate Start and Enable mount at login
+controls. Cache limits are soft and cached content can be plaintext. Existing
+custom service options are not edited by this flow. **Edit managed cache settings**
+can change the cache limit only when the unit exactly matches Vaultbox's template,
+has no systemd drop-ins, and the service is stopped and unmounted. Changed files
+or a different systemd unit path are rejected. Saving reloads systemd without
+starting the mount or changing login startup. External services remain externally
+managed; the existing Hetzner service is not automatically converted.
+
+The mount panel distinguishes missing, masked, stopped, starting, running and
+failed services, and shows systemd's login-startup state. Expand **Service
+diagnostics** to inspect or copy the last process exit and service result.
+Diagnostics read an explicit list of state properties, not service environments
+or credential values. Mount controls are disabled when service state is unknown;
+the setup action appears only when systemd confirms the service is missing.
+
+Connection & security checks the required tools by executing bounded version
+commands, not merely looking for files on PATH. Tool details include the resolved
+executable, version and feature it supports. Missing, non-executable, failing and
+empty-output commands are reported as problems. Tools unrelated to the selected
+profile's enabled workflows are omitted. Version checks do not establish full
+provider compatibility and Vaultbox never installs packages automatically.
+
+**Manage providers → Renew cloud sign-in** stages OAuth renewal for existing
+Google Drive, OneDrive and Dropbox rclone accounts. It tests read access before
+saving and permits only the token to change; changed provider options or a
+concurrent edit to the live config abort the save. Users must confirm they chose
+the original account and drive: a successful listing alone cannot prove account
+identity. Existing mounts may need restarting after pending uploads finish.
+Other backends and encrypted rclone configurations still require external renewal.
+Real cloud-account renewal has not yet been validated in this environment.
+
+Account setup and OAuth renewal save manual Activity events for successful saves,
+failed attempts and cancellation. These events exclude provider responses and
+credentials. A reserved provider ID keeps new-account events associated with the
+profile when it is added to the sidebar. **Reload history** picks up events that
+finished after a setup dialog closed. History writes are serialized with a bounded
+file lock so overlapping job and account events cannot replace one another.
+
+New Vaultbox-created mount services expose rclone monitoring only on a Unix socket
+inside the private user runtime directory, with a restrictive umask. **Files →
+Upload and cache status** shows queued/active uploads, local cache bytes and cache
+errors. Stop/restart performs a fresh check when a monitoring socket exists and
+refuses pending uploads or cache errors. This is a point-in-time check, not a
+write freeze: close applications writing to the drive first. The API does not
+report open writers. Legacy services are not rewritten and display monitoring as
+unavailable; their stop/restart controls remain available without this guard.
+
+Connection settings are grouped into **Connection**, **Live drive**, and
+**Backups** sections. Disabled workflows keep their settings but do not expose
+editable controls until enabled. All sections save together through the existing
+provider validation and conflict checks. `vaultbox open edit-provider` opens the
+selected provider's editor without saving changes.
+
+Tray/CLI Quit reviews open connection, encryption and mount-setup forms before
+exiting. Active account-setup requests must finish or be cancelled first. Closing
+to the background preserves these forms, and setup completion/history processing
+continues without a visible window. Quitting discards unsaved form changes but
+does not undo remote storage creation or credentials that were already saved.
+
+`vaultbox status --json` includes `schema_version`, `healthy`, `failed_checks`,
+structured service details and optional cache-monitor counters. It returns a
+nonzero exit status when any connection error or required tool/security check
+fails, even if capacity lookup succeeded. Existing quota/mount/check fields are
+preserved. Unavailable optional monitoring is reported separately and does not
+by itself fail overall health. Diagnostics are configuration checks, not proof
+that backups are recoverable.
+
+Backup plans support explicit **Edit plan** and **Remove plan** actions. Editing
+can rename a plan, change source folders, interval, scheduling and retention;
+changes remain drafts until Save. Snapshot tags stay stable across edits, so
+retention previews include earlier backups made by that plan. Removing a plan
+keeps snapshots and history and requires its queued/running backups to finish or
+be cancelled first. Manual create/update/remove actions appear in Activity.
+Failed saves leave the active in-memory plan unchanged.
+
+The Backups page has four views: **Back up**, **Plans**, **Restore**, and
+**Maintenance**. Folder selection carries into new plan creation. Deep links
+`vaultbox open plans`, `vaultbox open restore`, and `vaultbox open maintenance`
+open those views directly; they do not start storage operations.
+
+Plan saves compare the on-disk file with the version loaded by Vaultbox before
+replacing it. External changes stop the save and pause scheduling; use **Reload
+saved plans** after resolving the conflict. Cancel any open plan draft before
+reloading. The app does not silently merge or overwrite external plan edits.
+
+
+## Storage reports and recovery checks
+
+**Files → Storage analysis → Analyze folders and largest files** performs an
+optional recursive scan. It reports the largest 20 top-level groups and 20 files
+with known sizes, plus unknown-size counts. Results use logical sizes and include
+Vaultbox trash. Detailed listing output is limited to 32 MiB; exceeding the limit
+fails explicitly instead of presenting a partial result. Use the totals-only scan
+or choose a smaller folder for larger listings.
+
+**Backups → Maintenance → Repository statistics** compares restic restore-size
+with raw-data statistics. Files repeated across snapshots count repeatedly toward
+restore size; referenced blob data is deduplicated. Neither measure is account
+quota or total billed storage. The two scans are sequential and follow restic's
+current snapshot selection, including environment filters. Statistics do not
+replace an integrity check or a verified restore.
+
+Overview warns when reported available capacity is at most 10% (low) or 5%
+(very low), and separately when the provider explicitly reports zero free bytes.
+It uses exact reported counters from the last check. Missing capacity is not zero,
+and available space is not inferred from total minus used.
+
+Restore scope is explicit: select paths or choose **Restore the entire snapshot**.
+Selected paths can span snapshot folders and can be reviewed together before
+choosing a new destination. An empty selection does not implicitly restore all
+files. Restores still require a new destination and verify restored contents.
+
+The security audit checks that crypt content encryption is enabled and that
+`pass_bad_blocks` is disabled. That recovery-only option replaces damaged blocks
+with zeros and must not be treated as normal integrity protection. Duplicate
+account sections or options make the audit fail as ambiguous. These checks inspect
+local configuration; environment overrides and successful decryption still need
+separate verification. A mounted drive alone does not establish encryption.
+
+Provider removal is blocked while backup plans or unfinished jobs still reference
+it. Remove dependent plans first; their remote snapshots remain intact. Plan cards
+show scheduling blockers and the latest backup result available in retained job
+history. An enabled schedule is not a guarantee of successful repository access.
+
+
+Uploads offer **Choose file** through the desktop's XDG FileChooser portal.
+The request runs off the UI thread and uses the installed desktop chooser
+(including Strata when it provides the portal). Selection fills the upload form;
+it does not upload until the existing review/queue steps are completed.
+Cancellation preserves the typed path, and portal errors are shown with manual
+path entry still available. Only local file URLs are accepted. The current path
+editor requires UTF-8 filenames. Backup sources offer **Choose folder** through the same portal. Selection adds an
+existing local directory to the source list without starting a backup; existing
+entries are selected rather than duplicated. A result is discarded with an error
+if the provider changed while the chooser was open. Restore and download forms offer **Choose parent folder**. Downloads propose the
+remote item's name inside that parent; restores propose `restored-<snapshot>`.
+The resulting full path remains editable and must pass the existing no-overwrite
+checks. Picking never creates files or starts a transfer. Existing targets,
+including dangling symlinks, are rejected; stale snapshot/form results are
+rejected too. Native chooser parenting and cross-desktop testing remain pending.

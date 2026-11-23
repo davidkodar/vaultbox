@@ -1,0 +1,3236 @@
+use crate::{
+    history::{self, Entry},
+    process,
+    theme::Theme,
+};
+use anyhow::{Context, Result, bail, ensure};
+use eframe::egui::{self, RichText};
+use std::{
+    collections::VecDeque,
+    fs,
+    io::{BufRead, BufReader},
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, SyncSender},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+use vaultbox::{
+    CapacitySource, Config,
+    capacity::{CapacityBytes, format_bytes, parse_df_k, parse_rclone},
+    catalog::{Appearance, Catalog, Profile, Settings},
+    mounted, save_excludes,
+};
+use zeroize::{Zeroize, Zeroizing};
+
+fn add_backup_folder(folders: &mut Vec<(PathBuf, bool)>, path: PathBuf) -> Result<()> {
+    ensure!(
+        path.is_absolute() && path.is_dir(),
+        "Choose an existing absolute folder path."
+    );
+    if let Some((_, selected)) = folders.iter_mut().find(|(existing, _)| *existing == path) {
+        *selected = true;
+    } else {
+        folders.push((path, true));
+    }
+    Ok(())
+}
+
+#[derive(Clone)]
+enum Action {
+    AccountTypes,
+    Refresh,
+    PrepareMount,
+    EditMount,
+    InstallMount(Box<crate::mount_setup::Setup>),
+    Provision(Box<crate::provision::Spec>),
+    Startup(Box<crate::startup::Setup>, bool, Option<String>),
+    Mount,
+    Unmount,
+    Open(PathBuf),
+    Service(&'static str),
+    Snapshots,
+    Cleanup,
+    Save(String, String),
+    Catalog(Box<Catalog>),
+    Shutdown,
+}
+impl Action {
+    fn needs_password(&self) -> bool {
+        matches!(self, Self::Mount | Self::Snapshots | Self::Cleanup)
+    }
+    fn label(&self) -> &str {
+        match self {
+            Self::AccountTypes => "Inspect provider capabilities",
+            Self::Startup(_, enabled, _) => {
+                if *enabled {
+                    "Enable login startup"
+                } else {
+                    "Disable login startup"
+                }
+            }
+            Self::Provision(_) => "Create encrypted storage",
+            Self::EditMount => "Review mount cache settings",
+            Self::PrepareMount => "Review mount setup",
+            Self::InstallMount(_) => "Install mount service",
+            Self::Refresh => "Refresh connection",
+            Self::Mount => "Mount snapshot browser",
+            Self::Unmount => "Unmount snapshot browser",
+            Self::Open(_) => "Open files",
+            Self::Service(s) => s,
+            Self::Snapshots => "List snapshots",
+            Self::Cleanup => "Rewrite and prune history",
+            Self::Save(..) => "Save exclusions",
+            Self::Catalog(_) => "Save providers and settings",
+            Self::Shutdown => "Close Vaultbox",
+        }
+    }
+}
+struct Request {
+    action: Action,
+    password: Zeroizing<String>,
+    automatic: bool,
+}
+enum Event {
+    AccountTypes(std::collections::BTreeMap<String, String>),
+    Log(String),
+    StartupChanged,
+    MountPrepared(crate::mount_setup::Setup),
+    MountInstalled,
+    Provisioned(Profile),
+    Status(Status),
+    Catalog(Catalog),
+    History(Entry),
+    Warning(String),
+    Done(Result<(), String>),
+    Closed,
+}
+#[derive(Default)]
+struct Status {
+    capacity: Option<CapacityBytes>,
+    vault: Option<bool>,
+    backup: Option<bool>,
+    service: Option<String>,
+    service_details: Option<crate::service_status::ServiceStatus>,
+    mount_cache: Option<crate::mount_monitor::Stats>,
+    mount_cache_error: Option<String>,
+    checked: u64,
+    checks: Vec<(bool, String)>,
+    tools_end: usize,
+    identity_end: usize,
+    vault_end: usize,
+    errors: Vec<String>,
+}
+impl Status {
+    fn healthy(&self) -> bool {
+        self.checked != 0 && self.errors.is_empty() && self.checks.iter().all(|(ok, _)| *ok)
+    }
+    fn json_report(&self, provider: &str) -> serde_json::Value {
+        serde_json::json!({
+            "schema_version":1,"provider":provider,"healthy":self.healthy(),
+            "capacity_bytes":self.capacity,"checked_at":self.checked,
+            "vault_mounted":self.vault,"backup_mounted":self.backup,"vault_service":self.service,
+            "service_details":self.service_details,"mount_cache":self.mount_cache,
+            "mount_monitor_unavailable":self.mount_cache_error,
+            "errors":self.errors,"checks":self.checks,
+            "failed_checks":self.checks.iter().filter(|(ok,_)|!*ok).map(|(_,text)|text).collect::<Vec<_>>()
+        })
+    }
+}
+fn capture(cmd: &mut Command, cancel: &AtomicBool) -> Result<String> {
+    ensure!(!cancel.load(Ordering::Relaxed), "Operation cancelled");
+    process::run(cmd, Duration::from_secs(20), cancel, |_| {})
+}
+fn status(c: &Config, cancel: &AtomicBool) -> Status {
+    let mut s = Status {
+        checked: history::now(),
+        ..Default::default()
+    };
+    s.checks.extend(crate::tool_checks::inspect(c, cancel));
+    s.tools_end = s.checks.len();
+    let capacity = match c.capacity_source {
+        CapacitySource::Ssh => capture(
+            Command::new("ssh").args([
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "StrictHostKeyChecking=yes",
+                "-o",
+                "ConnectTimeout=8",
+                "-o",
+                "ServerAliveInterval=5",
+                "-o",
+                "ServerAliveCountMax=2",
+                &c.ssh_alias,
+                "df",
+                "-k",
+            ]),
+            cancel,
+        )
+        .and_then(|text| parse_df_k(&text)),
+        CapacitySource::Rclone => capture(
+            Command::new("rclone").args([
+                "about",
+                &c.quota_remote,
+                "--json",
+                "--contimeout",
+                "8s",
+                "--timeout",
+                "12s",
+            ]),
+            cancel,
+        )
+        .and_then(|text| parse_rclone(&text)),
+    };
+    match capacity {
+        Ok(c) => s.capacity = Some(c),
+        Err(e) => s.errors.push(format!("Capacity: {e:#}")),
+    }
+    for (path, name, slot) in [
+        (&c.vault_mount, "Live vault", &mut s.vault),
+        (&c.backup_mount, "Snapshot browser", &mut s.backup),
+    ] {
+        if (name == "Live vault" && !c.vault_enabled)
+            || (name == "Snapshot browser" && !c.backup_enabled)
+        {
+            continue;
+        }
+        match mounted(path) {
+            Ok(v) => *slot = Some(v),
+            Err(e) => s.errors.push(format!("{name} mount status: {e}")),
+        }
+    }
+    if c.vault_enabled {
+        match crate::mount_monitor::read(&c.vault_service, cancel) {
+            Ok(stats) => s.mount_cache = Some(stats),
+            Err(e) => s.mount_cache_error = Some(format!("{e:#}")),
+        }
+        match crate::service_status::ServiceStatus::read(&c.vault_service, cancel) {
+            Ok(details) => {
+                if !details.installed() || details.active == "failed" {
+                    s.errors.push(format!(
+                        "Mount service {}: {} ({})",
+                        c.vault_service,
+                        details.label(),
+                        details.result
+                    ));
+                }
+                s.service = Some(details.label().into());
+                s.service_details = Some(details);
+            }
+            Err(e) => s.errors.push(format!("Mount service: {e:#}")),
+        }
+    }
+    if c.capacity_source == CapacitySource::Ssh {
+        match capture(Command::new("ssh").args(["-G", &c.ssh_alias]), cancel) {
+            Ok(text) => {
+                let values: Vec<_> = text
+                    .lines()
+                    .filter(|l| {
+                        [
+                            "hostname ",
+                            "user ",
+                            "port ",
+                            "identityfile ",
+                            "identitiesonly ",
+                        ]
+                        .iter()
+                        .any(|k| l.starts_with(k))
+                    })
+                    .collect();
+                s.checks
+                    .push((true, format!("SSH configuration\n{}", values.join("\n"))));
+                for value in text.lines().filter_map(|l| l.strip_prefix("identityfile ")) {
+                    let path = if let Some(p) = value.strip_prefix("~/") {
+                        PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(p)
+                    } else {
+                        PathBuf::from(value)
+                    };
+                    if let Ok(m) = fs::metadata(&path) {
+                        use std::os::unix::fs::PermissionsExt;
+                        s.checks.push((
+                            m.permissions().mode() & 0o077 == 0,
+                            format!("Private permissions on SSH identity {}", path.display()),
+                        ));
+                    }
+                }
+            }
+            Err(e) => s.checks.push((false, format!("SSH configuration: {e:#}"))),
+        }
+    }
+    s.identity_end = s.checks.len();
+    if c.vault_enabled {
+        if let Ok(location) = capture(Command::new("rclone").args(["config", "file"]), cancel)
+            && let Some(path) = location.lines().last()
+        {
+            s.checks.extend(crate::security::audit_rclone(
+                Path::new(path),
+                &c.vault_remote,
+                &c.quota_remote,
+            ));
+        } else {
+            s.checks.push((false,"Cannot inspect rclone configuration. Run the rclone configuration tool to set up your existing remote.".into()));
+        }
+    }
+    s.vault_end = s.checks.len();
+    if c.backup_enabled {
+        s.checks.push((
+            c.excludes.is_file(),
+            format!("Backup exclusions: {}", c.excludes.display()),
+        ));
+        if let Some(path) = &c.password_file
+            && path.exists()
+        {
+            use std::os::unix::fs::PermissionsExt;
+            match fs::metadata(path) {
+                Ok(m) => s.checks.push((
+                    m.permissions().mode() & 0o077 == 0,
+                    format!(
+                        "Private permissions on repository password file {}",
+                        path.display()
+                    ),
+                )),
+                Err(e) => s
+                    .checks
+                    .push((false, format!("Password file metadata: {e}"))),
+            }
+        } else {
+            s.checks.push((
+            true,
+            "Repository password is requested when needed (or read from your restic environment)."
+                .into(),
+        ));
+        }
+    }
+    s
+}
+struct Worker {
+    c: Config,
+    catalog: Catalog,
+    path: PathBuf,
+    revision: Option<String>,
+    history: PathBuf,
+    mount: Option<Child>,
+    tx: SyncSender<Event>,
+    cancel: Arc<AtomicBool>,
+}
+impl Worker {
+    fn restic(&self, p: &str) -> Command {
+        let mut c = self.c.restic();
+        if !p.is_empty() {
+            c.env("RESTIC_PASSWORD", p);
+        }
+        c
+    }
+    fn run(&self, cmd: &mut Command) -> Result<()> {
+        let tx = self.tx.clone();
+        process::run(cmd, Duration::from_secs(86400), &self.cancel, move |s| {
+            let _ = tx.send(Event::Log(s));
+        })?;
+        Ok(())
+    }
+    fn unmount(&mut self) -> Result<()> {
+        if mounted(&self.c.backup_mount)? {
+            self.run(
+                Command::new("fusermount")
+                    .arg("-u")
+                    .arg(&self.c.backup_mount),
+            )?;
+        }
+        ensure!(
+            !mounted(&self.c.backup_mount)?,
+            "Backup mount is still active. Cleanup is blocked."
+        );
+        if let Some(child) = self.mount.as_mut() {
+            let until = Instant::now() + Duration::from_secs(15);
+            while child.try_wait()?.is_none() {
+                ensure!(
+                    Instant::now() < until,
+                    "Restic mount has not released its lock; retry unmount before cleanup"
+                );
+                thread::sleep(Duration::from_millis(100));
+            }
+        }
+        self.mount = None;
+        Ok(())
+    }
+    fn mount(&mut self, p: &str) -> Result<()> {
+        if mounted(&self.c.backup_mount)? {
+            return Ok(());
+        }
+        if let Some(mut child) = self.mount.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        fs::create_dir_all(&self.c.backup_mount)?;
+        ensure!(
+            fs::read_dir(&self.c.backup_mount)?.next().is_none(),
+            "Snapshot mount folder is not empty; choose an empty directory"
+        );
+        let mut cmd = self.restic(p);
+        let mut child = cmd
+            .arg("mount")
+            .arg(&self.c.backup_mount)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        for reader in [
+            Box::new(child.stdout.take().unwrap()) as Box<dyn std::io::Read + Send>,
+            Box::new(child.stderr.take().unwrap()),
+        ] {
+            let tx = self.tx.clone();
+            let secret = Zeroizing::new(p.to_owned());
+            thread::spawn(move || {
+                for line in BufReader::new(reader).lines().map_while(Result::ok) {
+                    let safe = if secret.is_empty() {
+                        line
+                    } else {
+                        line.replace(secret.as_str(), "[redacted]")
+                    };
+                    if tx.send(Event::Log(safe)).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        let until = Instant::now() + Duration::from_secs(60);
+        loop {
+            if let Some(exit) = child.try_wait()? {
+                bail!(
+                    "Snapshot mount exited: {exit}. See live output for the password or FUSE error."
+                );
+            }
+            match mounted(&self.c.backup_mount) {
+                Ok(true) => {
+                    self.mount = Some(child);
+                    return Ok(());
+                }
+                Ok(false) if Instant::now() < until && !self.cancel.load(Ordering::Relaxed) => {
+                    thread::sleep(Duration::from_millis(100))
+                }
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    bail!(
+                        "Snapshot mount timed out, failed, or was cancelled. Check the password and fuse2 installation."
+                    );
+                }
+            }
+        }
+    }
+    fn action(&mut self, r: Request) -> Result<()> {
+        let p = r.password.as_str();
+        if r.action.needs_password() || matches!(r.action, Action::Unmount | Action::Save(..)) {
+            ensure!(
+                self.c.backup_enabled,
+                "Backups are not configured for this provider"
+            );
+        }
+        if matches!(r.action, Action::Service(_)) {
+            ensure!(
+                self.c.vault_enabled,
+                "A live vault is not configured for this provider"
+            );
+        }
+        match r.action {
+            Action::AccountTypes => {
+                let path = crate::provision::config_path(&self.cancel)?;
+                let types = crate::account::backend_types(&path)?;
+                let _ = self.tx.send(Event::AccountTypes(types));
+                Ok(())
+            }
+            Action::Provision(spec) => {
+                let home = PathBuf::from(std::env::var_os("HOME").context("HOME is unset")?);
+                let config = crate::provision::config_path(&self.cancel)?;
+                let profile =
+                    crate::provision::create(&spec, p, &home, &config, self.cancel.clone())?;
+                let _ = self.tx.send(Event::Provisioned(profile));
+                Ok(())
+            }
+            Action::Startup(setup, enabled, revision) => {
+                setup.apply(enabled, revision.as_deref())?;
+                let _ = self.tx.send(Event::StartupChanged);
+                Ok(())
+            }
+            Action::EditMount => {
+                let setup = crate::mount_setup::Setup::prepare_edit(&self.c, &self.cancel)?;
+                let _ = self.tx.send(Event::MountPrepared(setup));
+                Ok(())
+            }
+            Action::PrepareMount => {
+                let setup = crate::mount_setup::Setup::prepare(&self.c, &self.cancel)?;
+                let _ = self.tx.send(Event::MountPrepared(setup));
+                Ok(())
+            }
+            Action::InstallMount(setup) => {
+                ensure!(
+                    setup.config == self.c,
+                    "Provider changed; review mount setup again"
+                );
+                setup.install(&self.cancel)?;
+                let _ = self.tx.send(Event::MountInstalled);
+                Ok(())
+            }
+            Action::Refresh => {
+                let _ = self.tx.send(Event::Status(status(&self.c, &self.cancel)));
+                Ok(())
+            }
+            Action::Mount => self.mount(p),
+            Action::Unmount => self.unmount(),
+            Action::Snapshots => self.run(self.restic(p).arg("snapshots")),
+            Action::Service(action) => {
+                if matches!(action, "stop" | "restart") {
+                    let socket = crate::mount_monitor::endpoint(&self.c.vault_service)?;
+                    if socket.try_exists()? {
+                        crate::mount_monitor::read_at(&socket, &self.cancel)?.ensure_idle()?;
+                    }
+                }
+                self.run(Command::new("systemctl").args(["--user", action, &self.c.vault_service]))
+            }
+            Action::Open(path) => {
+                let root = if path.starts_with(&self.c.backup_mount) {
+                    &self.c.backup_mount
+                } else {
+                    &self.c.vault_mount
+                };
+                ensure!(
+                    mounted(root)?,
+                    "Storage is not mounted. Start the live-vault service or mount the snapshot browser first."
+                );
+                ensure!(path.exists(), "Folder does not exist: {}", path.display());
+                let mut cmd =
+                    vaultbox::file_manager::command(&self.catalog.settings.file_manager, &path)?;
+                let mut child = cmd
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::piped())
+                    .spawn()?;
+                let tx = self.tx.clone();
+                thread::spawn(move || {
+                    let stderr = child.stderr.take().unwrap();
+                    let text = BufReader::new(stderr)
+                        .lines()
+                        .map_while(Result::ok)
+                        .take(50)
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    if let Ok(exit) = child.wait()
+                        && !exit.success()
+                    {
+                        let _ = tx.send(Event::Warning(format!(
+                            "File manager exited: {exit}\n{text}"
+                        )));
+                    }
+                });
+                Ok(())
+            }
+            Action::Save(old, new) => save_excludes(&self.c.excludes, &old, &new),
+            Action::Cleanup => {
+                ensure!(self.c.excludes.is_file(), "Exclude file is missing");
+                self.unmount()?;
+                self.run(
+                    self.restic(p)
+                        .arg("rewrite")
+                        .arg("--exclude-file")
+                        .arg(&self.c.excludes)
+                        .arg("--forget"),
+                )?;
+                ensure!(
+                    !self.cancel.load(Ordering::Relaxed),
+                    "Cleanup cancelled before prune"
+                );
+                self.run(self.restic(p).arg("prune"))
+            }
+            Action::Catalog(catalog) => {
+                catalog.validate()?;
+                if *catalog.active_config() != self.c && self.c.backup_enabled {
+                    if self.mount.is_some() {
+                        self.unmount()?;
+                    }
+                    ensure!(
+                        !mounted(&self.c.backup_mount)?,
+                        "Unmount the existing backup browser before changing providers"
+                    );
+                }
+                let revision = catalog.save(&self.path, self.revision.as_deref())?;
+                self.revision = Some(revision);
+                self.c = catalog.active_config().clone();
+                self.catalog = *catalog;
+                let _ = self.tx.send(Event::Catalog(self.catalog.clone()));
+                Ok(())
+            }
+            Action::Shutdown => {
+                if self.mount.is_some() {
+                    self.unmount()?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+pub fn launch(
+    initial: Config,
+    path: PathBuf,
+    legacy_path: PathBuf,
+    page_name: Option<&str>,
+) -> Result<()> {
+    let add_provider = page_name == Some("add-provider");
+    let page = match page_name {
+        Some("settings") => 6,
+        Some("providers" | "edit-provider") => 7,
+        Some("activity") => 4,
+        Some("backups" | "plans" | "restore" | "maintenance") => 2,
+        Some("security") => 5,
+        Some("files") => 1,
+        Some("jobs") => 8,
+        _ => 0,
+    };
+    let (catalog, revision) = match Catalog::load(&path, initial) {
+        Ok(v) => v,
+        Err(e) => return startup_error(format!("{}: {e:#}", path.display())),
+    };
+    let host = crate::background::Host::start()?;
+    let headless_ctx = egui::Context::default();
+    let mut app = Gui::new(catalog, path, revision, &headless_ctx);
+    app.startup = Some(crate::startup::Setup::for_user(legacy_path)?);
+    app.refresh_startup();
+    app.page = page;
+    app.backup_section = match page_name {
+        Some("plans") => 1,
+        Some("restore") => 2,
+        Some("maintenance") => 3,
+        _ => 0,
+    };
+    app.host = Some(host);
+    app.hidden = page_name == Some("background");
+    if page_name == Some("edit-provider")
+        && let Some(profile) = app
+            .catalog
+            .profiles
+            .iter()
+            .find(|p| p.id == app.catalog.active)
+            .cloned()
+    {
+        app.edit(profile, false);
+    }
+    if add_provider {
+        app.new_provider();
+    }
+    crate::native::run(app)
+}
+
+struct Editor {
+    section: usize,
+    profile: Profile,
+    password_file: String,
+    folders: String,
+    new: bool,
+}
+pub(crate) struct Gui {
+    provision: Option<crate::provision::Wizard>,
+    mount_setup: Option<crate::mount_setup::Setup>,
+    startup: Option<crate::startup::Setup>,
+    startup_enabled: bool,
+    startup_revision: Option<String>,
+    startup_error: Option<String>,
+    host: Option<crate::background::Host>,
+    pub(crate) hidden: bool,
+    schedules_paused: bool,
+    workbench: crate::workbench::Workbench,
+    catalog: Catalog,
+    c: Config,
+    path: PathBuf,
+    settings: Settings,
+    theme: Theme,
+    tx: mpsc::Sender<Request>,
+    rx: Receiver<Event>,
+    cancel: Arc<AtomicBool>,
+    status: Status,
+    page: usize,
+    backup_section: usize,
+    security_detail: Option<SecuritySection>,
+    busy: bool,
+    notice: String,
+    error: Option<String>,
+    logs: VecDeque<String>,
+    entries: Vec<Entry>,
+    history_path: PathBuf,
+    history_all: bool,
+    history_filter: usize,
+    history_source: usize,
+    file_managers: Vec<vaultbox::file_manager::DesktopApp>,
+    wizard: Option<crate::onboarding::Wizard>,
+    account_types: Option<std::collections::BTreeMap<String, String>>,
+    folders: Vec<(PathBuf, bool)>,
+    new_folder: String,
+    folder_picker: crate::file_picker::Picker,
+    folder_picker_target: Option<Profile>,
+    excludes: String,
+    original: String,
+    save_pending: Option<String>,
+    pending: Option<Action>,
+    password: String,
+    cleanup: bool,
+    confirmation: String,
+    pub(crate) quit: bool,
+    pub(crate) closed: bool,
+    editor: Option<Editor>,
+    remove: Option<String>,
+    refresh_after: bool,
+    last_refresh: Instant,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum SecuritySection {
+    Issues,
+    Connection,
+    Vault,
+    Backups,
+    Tools,
+}
+impl SecuritySection {
+    fn title(self) -> &'static str {
+        match self {
+            Self::Issues => "Issues to review",
+            Self::Connection => "Connection & identity",
+            Self::Vault => "Encrypted files",
+            Self::Backups => "Backup protection",
+            Self::Tools => "Local requirements",
+        }
+    }
+}
+fn security_icon(ui: &mut egui::Ui, section: SecuritySection, color: egui::Color32) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(28., 28.), egui::Sense::hover());
+    let p = ui.painter();
+    let stroke = egui::Stroke::new(1.6_f32, color);
+    let point = |x: f32, y: f32| rect.min + egui::vec2(x, y);
+    match section {
+        SecuritySection::Issues | SecuritySection::Vault => {
+            p.add(egui::Shape::closed_line(
+                vec![
+                    point(14., 3.),
+                    point(24., 7.),
+                    point(23., 17.),
+                    point(14., 25.),
+                    point(5., 17.),
+                    point(4., 7.),
+                ],
+                stroke,
+            ));
+        }
+        SecuritySection::Connection => {
+            p.circle_stroke(point(7., 14.), 4., stroke);
+            p.circle_stroke(point(21., 14.), 4., stroke);
+            p.line_segment([point(11., 14.), point(17., 14.)], stroke);
+        }
+        SecuritySection::Backups => {
+            for y in [5., 15.] {
+                p.rect_stroke(
+                    egui::Rect::from_min_size(point(4., y), egui::vec2(20., 8.)),
+                    2.,
+                    stroke,
+                );
+                p.circle_filled(point(8., y + 4.), 1.3, color);
+            }
+        }
+        SecuritySection::Tools => {
+            p.rect_stroke(
+                egui::Rect::from_min_size(point(3., 4.), egui::vec2(22., 15.)),
+                2.,
+                stroke,
+            );
+            p.line_segment([point(14., 19.), point(14., 24.)], stroke);
+            p.line_segment([point(8., 24.), point(20., 24.)], stroke);
+        }
+    }
+}
+fn security_summary(
+    ui: &mut egui::Ui,
+    section: SecuritySection,
+    state: &str,
+    rows: &[(&str, String)],
+    warning: bool,
+    selected: bool,
+) -> bool {
+    let mut clicked = false;
+    let stroke = if selected {
+        egui::Stroke::new(1.3_f32, ui.visuals().hyperlink_color)
+    } else {
+        ui.visuals().widgets.noninteractive.bg_stroke
+    };
+    egui::Frame::group(ui.style())
+        .fill(ui.visuals().faint_bg_color)
+        .stroke(stroke)
+        .inner_margin(16.)
+        .rounding(8.)
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.set_min_height(152.);
+            ui.horizontal(|ui| {
+                security_icon(ui, section, ui.visuals().hyperlink_color);
+                ui.label(RichText::new(section.title()).size(18.).strong());
+            });
+            ui.label(RichText::new(state).small().strong().color(if warning {
+                ui.visuals().warn_fg_color
+            } else {
+                ui.visuals().weak_text_color()
+            }));
+            ui.add_space(3.);
+            egui::Grid::new(("security-summary", section))
+                .num_columns(2)
+                .spacing([16., 7.])
+                .show(ui, |ui| {
+                    for (name, value) in rows {
+                        ui.label(RichText::new(*name).color(ui.visuals().weak_text_color()));
+                        ui.add(egui::Label::new(value).wrap());
+                        ui.end_row();
+                    }
+                });
+            ui.add_space(5.);
+            ui.horizontal(|ui| {
+                clicked = ui
+                    .add_sized(
+                        [140., 30.],
+                        egui::Button::new(if selected {
+                            "Hide details"
+                        } else {
+                            "Inspect details"
+                        }),
+                    )
+                    .clicked();
+            });
+        });
+    clicked
+}
+
+impl Gui {
+    fn refresh_startup(&mut self) {
+        if let Some(setup) = &self.startup {
+            match setup.inspect() {
+                Ok((enabled, revision)) => {
+                    self.startup_enabled = enabled;
+                    self.startup_revision = revision;
+                    self.startup_error = None;
+                }
+                Err(e) => self.startup_error = Some(format!("{e:#}")),
+            }
+        }
+    }
+    fn new(catalog: Catalog, path: PathBuf, revision: Option<String>, ctx: &egui::Context) -> Self {
+        let c = catalog.active_config().clone();
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+        let history_path = std::env::var_os("XDG_STATE_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".local/state"))
+            .join("vaultbox/history.jsonl");
+        let (entries, error) = match history::load(&history_path) {
+            Ok(e) => (e, None),
+            Err(e) => (Vec::new(), Some(format!("Activity history: {e:#}"))),
+        };
+        let (tx, requests) = mpsc::channel::<Request>();
+        let (events, rx) = mpsc::sync_channel(512);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let repaint = ctx.clone();
+        let mut worker = Worker {
+            c: c.clone(),
+            catalog: catalog.clone(),
+            path: path.clone(),
+            revision,
+            history: history_path.clone(),
+            mount: None,
+            tx: events.clone(),
+            cancel: cancel.clone(),
+        };
+        thread::spawn(move || {
+            for req in requests {
+                let closing = matches!(req.action, Action::Shutdown);
+                let record = !matches!(
+                    req.action,
+                    Action::Refresh | Action::Shutdown | Action::AccountTypes
+                );
+                let entry = Entry {
+                    time: history::now(),
+                    provider_id: worker.catalog.active.clone(),
+                    provider_name: worker.c.name.clone(),
+                    action: req.action.label().into(),
+                    source: if req.automatic { "Automatic" } else { "Manual" }.into(),
+                    outcome: String::new(),
+                    seconds: 0.,
+                    detail: String::new(),
+                };
+                let start = Instant::now();
+                let result = worker
+                    .action(req)
+                    .map_err(|e| format!("{} / {}: {e:#}", entry.provider_name, entry.action));
+                if record {
+                    let mut entry = entry;
+                    entry.seconds = start.elapsed().as_secs_f64();
+                    entry.outcome = if result.is_ok() {
+                        "Succeeded"
+                    } else if worker.cancel.load(Ordering::Relaxed) {
+                        "Cancelled"
+                    } else {
+                        "Failed"
+                    }
+                    .into();
+                    entry.detail = result
+                        .as_ref()
+                        .err()
+                        .map(|e| e.chars().take(4000).collect())
+                        .unwrap_or_default();
+                    if let Err(e) = history::append(&worker.history, &entry) {
+                        let _ = events.send(Event::Warning(format!(
+                            "The operation finished, but its history could not be saved: {e:#}"
+                        )));
+                    }
+                    let _ = events.send(Event::History(entry));
+                }
+                if closing && result.is_ok() {
+                    let _ = events.send(Event::Closed);
+                    repaint.request_repaint();
+                    break;
+                }
+                let _ = events.send(Event::Done(result));
+                repaint.request_repaint();
+            }
+            if worker.mount.is_some() {
+                worker.cancel.store(false, Ordering::Relaxed);
+                let _ = worker.unmount();
+            }
+        });
+        let (original, exclude_error) = match if c.backup_enabled {
+            fs::read_to_string(&c.excludes)
+        } else {
+            Ok(String::new())
+        } {
+            Ok(s) => (s, None),
+            Err(e) => (
+                String::new(),
+                Some(format!(
+                    "Cannot load exclude file {}: {e}",
+                    c.excludes.display()
+                )),
+            ),
+        };
+        let folders = c.folders.iter().map(|p| (p.clone(), p.is_dir())).collect();
+        let settings = catalog.settings.clone();
+        let mut app = Self {
+            provision: None,
+            mount_setup: None,
+            startup: None,
+            startup_enabled: false,
+            startup_revision: None,
+            startup_error: None,
+            host: None,
+            hidden: false,
+            schedules_paused: false,
+            workbench: crate::workbench::Workbench::new(history_path.with_file_name("jobs.json")),
+            catalog,
+            c,
+            path,
+            settings,
+            theme: Theme::new(),
+            tx,
+            rx,
+            cancel,
+            status: Status::default(),
+            page: 0,
+            backup_section: 0,
+            security_detail: None,
+            busy: false,
+            notice: "Ready".into(),
+            error: error.or(exclude_error),
+            logs: VecDeque::new(),
+            entries,
+            history_path,
+            history_all: false,
+            history_filter: 0,
+            history_source: 0,
+            file_managers: vaultbox::file_manager::installed(),
+            wizard: None,
+            account_types: None,
+            folders,
+            new_folder: String::new(),
+            folder_picker: Default::default(),
+            folder_picker_target: None,
+            excludes: original.clone(),
+            original,
+            save_pending: None,
+            pending: None,
+            password: String::new(),
+            cleanup: false,
+            confirmation: String::new(),
+            quit: false,
+            closed: false,
+            editor: None,
+            remove: None,
+            refresh_after: false,
+            last_refresh: Instant::now(),
+        };
+        app.send(Action::Refresh, String::new(), true);
+        app
+    }
+    fn send(&mut self, action: Action, password: String, automatic: bool) {
+        if self.busy || self.workbench.active() {
+            return;
+        }
+        self.cancel.store(false, Ordering::Relaxed);
+        self.notice = action.label().into();
+        self.refresh_after = matches!(
+            action,
+            Action::Mount
+                | Action::Unmount
+                | Action::Service(_)
+                | Action::InstallMount(_)
+                | Action::Cleanup
+                | Action::Catalog(_)
+        );
+        if matches!(action, Action::Refresh) {
+            self.last_refresh = Instant::now();
+        }
+        match self.tx.send(Request{action,password:Zeroizing::new(password),automatic}){Ok(())=>self.busy=true,Err(_)=>self.error=Some("Background worker stopped. Restart Vaultbox; inspect existing mounts before retrying.".into())}
+    }
+    fn start(&mut self, action: Action) {
+        if self.busy || self.pending.is_some() || self.workbench.active() {
+            return;
+        }
+        if action.needs_password()
+            && !self.c.password_file.as_ref().is_some_and(|p| p.is_file())
+            && [
+                "RESTIC_PASSWORD",
+                "RESTIC_PASSWORD_FILE",
+                "RESTIC_PASSWORD_COMMAND",
+            ]
+            .iter()
+            .all(|k| std::env::var_os(k).is_none_or(|value| value.is_empty()))
+        {
+            self.pending = Some(action);
+        } else {
+            self.send(action, String::new(), false);
+        }
+    }
+    fn save_catalog(&mut self, catalog: Catalog) {
+        if self.excludes != self.original {
+            self.error = Some(
+                "Save or discard your exclude edits before changing settings or providers.".into(),
+            );
+            return;
+        }
+        for removed in self
+            .catalog
+            .profiles
+            .iter()
+            .filter(|old| !catalog.profiles.iter().any(|new| new.id == old.id))
+        {
+            if let Err(error) = self.workbench.check_provider_removal(&removed.id) {
+                self.error = Some(format!("Cannot remove {}: {error:#}", removed.config.name));
+                return;
+            }
+        }
+        match catalog.validate() {
+            Ok(()) => self.start(Action::Catalog(Box::new(catalog))),
+            Err(e) => self.error = Some(format!("Cannot save: {e:#}")),
+        }
+    }
+    fn heading(ui: &mut egui::Ui, title: &str, subtitle: &str) {
+        ui.label(RichText::new(title).size(28.).strong());
+        ui.label(RichText::new(subtitle).color(ui.visuals().weak_text_color()));
+        ui.add_space(16.);
+    }
+    fn card(ui: &mut egui::Ui, body: impl FnOnce(&mut egui::Ui)) {
+        egui::Frame::group(ui.style())
+            .fill(ui.visuals().faint_bg_color)
+            .inner_margin(16.)
+            .rounding(8.)
+            .show(ui, body);
+    }
+    fn overview(&mut self, ui: &mut egui::Ui) {
+        Self::heading(ui, &self.c.name, "Storage overview");
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("Refresh now").clicked() {
+                self.start(Action::Refresh);
+            }
+            ui.label(if self.status.checked == 0 {
+                "Not checked yet".into()
+            } else {
+                format!("Last checked {}", history::timestamp(self.status.checked))
+            });
+        });
+        ui.add_space(8.);
+        Self::card(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.label(RichText::new("Storage capacity").strong());
+            let values = self.status.capacity.as_ref();
+            ui.columns(3, |cols| {
+                for (col, (label, value)) in cols.iter_mut().zip([
+                    ("TOTAL", values.and_then(|c| c.total)),
+                    ("USED", values.and_then(|c| c.used)),
+                    ("AVAILABLE", values.and_then(|c| c.free)),
+                ]) {
+                    col.label(
+                        RichText::new(label)
+                            .small()
+                            .color(col.visuals().weak_text_color()),
+                    );
+                    col.label(
+                        RichText::new(format_bytes(value, self.catalog.settings.binary_units))
+                            .size(26.)
+                            .strong(),
+                    )
+                    .on_hover_text(
+                        value.map(|n| format!("{n} bytes")).unwrap_or_else(|| {
+                            "The provider did not return this value. It is not assumed to be zero."
+                                .into()
+                        }),
+                    );
+                }
+            });
+            if let Some(fraction) = values.and_then(|c| c.fraction()) {
+                ui.add_space(8.);
+                ui.add(egui::ProgressBar::new(fraction).desired_height(8.));
+                ui.label(format!("{:.2}% used", fraction * 100.));
+            }
+            if let Some(capacity) = values {
+                use vaultbox::capacity::SpacePressure;
+                match capacity.pressure() {
+                    SpacePressure::Full => {
+                        ui.colored_label(ui.visuals().error_fg_color,
+                            "No available space reported at the last check. Uploads and backups may fail until space is available.");
+                    }
+                    SpacePressure::Critical => {
+                        ui.colored_label(ui.visuals().error_fg_color,
+                            "Very low space: 5% or less of reported capacity is available. Review usage before starting large uploads or backups.");
+                    }
+                    SpacePressure::Low => {
+                        ui.colored_label(ui.visuals().warn_fg_color,
+                            "Low space: 10% or less of reported capacity is available. Review storage usage or increase your provider quota.");
+                    }
+                    SpacePressure::Unknown => {
+                        ui.small("Low-space status is unavailable: comparable total and available capacity were not reported. Missing values are never treated as zero.");
+                    }
+                    SpacePressure::Normal => {}
+                }
+                ui.small("Warnings use the last reported available capacity: low at 10%, very low at 5%. Capacity may be shared with other apps and accounts.");
+            }
+            ui.label(
+                RichText::new(if self.catalog.settings.binary_units {
+                    "Binary units: 1 GiB = 1,073,741,824 bytes. 1 TiB = 1,024 GiB."
+                } else {
+                    "Decimal units: 1 GB = 1,000,000,000 bytes. 1 TB = 1,000 GB."
+                })
+                .small()
+                .color(ui.visuals().weak_text_color()),
+            );
+        });
+        if !self.status.errors.is_empty() {
+            Self::card(ui, |ui| {
+                ui.colored_label(ui.visuals().warn_fg_color, "Some status checks failed");
+                for error in &self.status.errors {
+                    ui.label(error);
+                }
+                if ui.button("View connection checks").clicked() {
+                    self.page = 5;
+                }
+            });
+        }
+        ui.add_space(8.);
+        ui.columns(2, |cols| {
+            Self::card(&mut cols[0], |ui| {
+                ui.heading("Live files");
+                ui.label(if self.c.vault_enabled {
+                    mount_label(self.status.vault)
+                } else {
+                    "Not configured"
+                });
+                ui.label(format!(
+                    "Mount service: {}",
+                    self.status.service.as_deref().unwrap_or("Unavailable")
+                ));
+                if ui
+                    .add_enabled(self.c.vault_enabled, egui::Button::new("Open vault"))
+                    .clicked()
+                {
+                    self.start(Action::Open(self.c.vault_mount.clone()));
+                }
+            });
+            Self::card(&mut cols[1], |ui| {
+                ui.heading("Backups");
+                ui.label(if self.c.backup_enabled {
+                    mount_label(self.status.backup)
+                } else {
+                    "Not configured"
+                });
+                ui.label("Encrypted, versioned recovery points");
+                if ui.button("Manage backups").clicked() {
+                    self.page = 2;
+                }
+            });
+        });
+        ui.add_space(16.);
+        ui.heading("Recent activity");
+        let recent: Vec<_> = self
+            .entries
+            .iter()
+            .rev()
+            .filter(|e| e.provider_id == self.catalog.active)
+            .take(3)
+            .cloned()
+            .collect();
+        if recent.is_empty() {
+            ui.label("No recorded actions yet. Your first operation will appear here.");
+        }
+        for e in recent {
+            self.entry(ui, &e);
+        }
+        if ui.button("View all activity").clicked() {
+            self.page = 4;
+        }
+    }
+    fn not_configured(&mut self, ui: &mut egui::Ui, name: &str) {
+        Self::heading(
+            ui,
+            name,
+            "This workflow is not configured for the selected provider.",
+        );
+        ui.label("You can manage capacity without enabling a live drive or backups. Connect an existing encrypted setup in the provider settings when you are ready.");
+        if ui.button("Configure provider").clicked() {
+            let p = self
+                .catalog
+                .profiles
+                .iter()
+                .find(|p| p.id == self.catalog.active)
+                .unwrap()
+                .clone();
+            self.edit(p, false);
+        }
+    }
+    fn files(&mut self, ui: &mut egui::Ui) {
+        let profile = self
+            .catalog
+            .profiles
+            .iter()
+            .find(|p| p.id == self.catalog.active)
+            .unwrap()
+            .clone();
+        self.workbench.files(ui, &profile);
+        ui.add_space(20.);
+        if !self.c.vault_enabled {
+            return;
+        }
+        Self::heading(
+            ui,
+            "Mounted drive",
+            "Open in your file manager or manage the existing mount service.",
+        );
+        Self::card(ui, |ui| {
+            ui.label(RichText::new(&self.c.vault_remote).strong());
+            ui.label(self.c.vault_mount.display().to_string());
+            ui.label(format!(
+                "{} / {}",
+                mount_label(self.status.vault),
+                self.status
+                    .service
+                    .as_deref()
+                    .unwrap_or("Status unavailable")
+            ));
+            let installed = self
+                .status
+                .service_details
+                .as_ref()
+                .is_some_and(|s| s.installed());
+            let missing = self
+                .status
+                .service_details
+                .as_ref()
+                .is_some_and(|s| s.load == "not-found");
+            if missing && ui.button("Set up mount service…").clicked() {
+                self.start(Action::PrepareMount);
+            }
+            if installed && ui.button("Edit managed cache settings…").on_hover_text("Requires a stopped, unmodified Vaultbox-generated service. Custom services are never overwritten.").clicked() {
+                self.start(Action::EditMount);
+            }
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add_enabled(
+                        self.status.vault == Some(true),
+                        egui::Button::new("Open files"),
+                    )
+                    .clicked()
+                {
+                    self.start(Action::Open(self.c.vault_mount.clone()));
+                }
+                for (action, label) in
+                    [("start", "Start"), ("stop", "Stop"), ("restart", "Restart")]
+                {
+                    if ui
+                        .add_enabled(installed, egui::Button::new(label))
+                        .clicked()
+                    {
+                        self.start(Action::Service(action));
+                    }
+                }
+                if ui.button("Refresh status").clicked() {
+                    self.start(Action::Refresh);
+                }
+            });
+            ui.collapsing("Upload and cache status",|ui| {
+                if let Some(stats)=&self.status.mount_cache {
+                    ui.label(format!("Queued: {} · Uploading: {}",stats.disk_cache.uploads_queued,stats.disk_cache.uploads_in_progress));
+                    ui.label(format!("Local cache: {} · Errored files: {}",format_bytes(Some(stats.disk_cache.bytes_used),self.settings.binary_units),stats.disk_cache.errored_files));
+                    if stats.disk_cache.out_of_space {ui.colored_label(ui.visuals().error_fg_color,"The local cache is out of space.");}
+                    ui.small(format!("Checked {}. Stop and restart recheck queued uploads. Close applications writing to the drive first; open writers are not reported by this API.",history::timestamp(self.status.checked)));
+                } else {
+                    ui.label("Pending uploads: unavailable");
+                    if let Some(error)=&self.status.mount_cache_error{ui.small(error);}
+                    ui.small("Legacy services without a private monitoring socket cannot be checked automatically. Ensure uploads have finished before stopping them.");
+                }
+            });
+            if let Some(details) = self.status.service_details.clone() {
+                ui.label(format!("Login startup: {}", details.startup));
+                ui.horizontal_wrapped(|ui| {
+                    for (action, label) in [
+                        ("enable", "Enable at login"),
+                        ("disable", "Disable at login"),
+                    ] {
+                        if ui
+                            .add_enabled(installed, egui::Button::new(label))
+                            .clicked()
+                        {
+                            self.start(Action::Service(action));
+                        }
+                    }
+                });
+                ui.collapsing("Service diagnostics",|ui|{
+                    ui.monospace(details.report());
+                    if ui.button("Copy service diagnostics").clicked(){ui.output_mut(|o|o.copied_text=details.report());}
+                    ui.small("Exit status describes the last process termination. A running service can still show a previous result. Login startup follows the user systemd session.");
+                });
+            }
+        });
+        ui.label("Let cached uploads finish before stopping or restarting the drive. The mount's VFS cache may contain plaintext on this computer.");
+        ui.label("File manager choice is in Settings. Vaultbox uses your existing service and does not rewrite its mount options.");
+    }
+    fn backups(&mut self, ui: &mut egui::Ui) {
+        if !self.c.backup_enabled {
+            self.not_configured(ui, "Backups");
+            return;
+        }
+        let profile = self
+            .catalog
+            .profiles
+            .iter()
+            .find(|p| p.id == self.catalog.active)
+            .unwrap()
+            .clone();
+        Self::heading(
+            ui,
+            "Backups",
+            "Select folders to protect, inspect snapshots, and recover files.",
+        );
+        ui.horizontal_wrapped(|ui| {
+            for (index, label) in ["Back up", "Plans", "Restore", "Maintenance"]
+                .iter()
+                .enumerate()
+            {
+                ui.selectable_value(&mut self.backup_section, index, *label);
+            }
+        });
+        ui.separator();
+        ui.add_space(8.);
+        if self.backup_section == 2 {
+            self.workbench.restores(ui, &profile);
+            return;
+        }
+        if self.backup_section == 1 {
+            let selected: Vec<_> = self
+                .folders
+                .iter()
+                .filter(|(_, s)| *s)
+                .map(|(p, _)| p.clone())
+                .collect();
+            ui.horizontal_wrapped(|ui| {
+                ui.label(format!(
+                    "{} source folders selected for a new plan",
+                    selected.len()
+                ));
+                if ui.button("Choose folders").clicked() {
+                    self.backup_section = 0;
+                }
+            });
+            self.workbench.plans(ui, &profile, &selected);
+            return;
+        }
+        if self.backup_section == 0 {
+            Self::card(ui, |ui| {
+                ui.heading("Folders to protect");
+                for (path, selected) in &mut self.folders {
+                    ui.checkbox(selected, path.display().to_string());
+                }
+                if ui
+                    .add_enabled(
+                        !self.folder_picker.busy(),
+                        egui::Button::new("Choose folder…"),
+                    )
+                    .clicked()
+                {
+                    self.folder_picker_target = Some(profile.clone());
+                    self.folder_picker.open_folder(ui.ctx());
+                }
+                if self.folder_picker.busy() {
+                    ui.label("Choose or cancel in the desktop folder picker.");
+                }
+                ui.horizontal_wrapped(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.new_folder)
+                            .desired_width(300.)
+                            .hint_text("/absolute/folder/path"),
+                    );
+                    if ui.button("Add folder").clicked() {
+                        let p = PathBuf::from(self.new_folder.trim());
+                        match add_backup_folder(&mut self.folders, p) {
+                            Ok(()) => self.new_folder.clear(),
+                            Err(error) => self.error = Some(error.to_string()),
+                        }
+                    }
+                });
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("Back up selected folders").clicked() {
+                        self.workbench.enqueue(
+                            &profile,
+                            crate::jobs::Task::Backup {
+                                folders: self
+                                    .folders
+                                    .iter()
+                                    .filter(|(_, s)| *s)
+                                    .map(|(p, _)| p.clone())
+                                    .collect(),
+                                tag: None,
+                            },
+                        );
+                    }
+                    if ui.button("Save folder selection").clicked() {
+                        let mut c = self.catalog.clone();
+                        let p = c.profiles.iter_mut().find(|p| p.id == c.active).unwrap();
+                        p.config.folders = self
+                            .folders
+                            .iter()
+                            .filter(|(_, s)| *s)
+                            .map(|(p, _)| p.clone())
+                            .collect();
+                        self.save_catalog(c);
+                    }
+                });
+            });
+            ui.add_space(10.);
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Create or manage backup plans").clicked() {
+                    self.backup_section = 1;
+                }
+                if ui.button("View backup jobs").clicked() {
+                    self.page = 8;
+                }
+            });
+            return;
+        }
+        Self::card(ui, |ui| {
+            ui.heading("Snapshot browser");
+            ui.label("Mount read-only snapshots, then copy files out to restore them.");
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("List snapshots").clicked() {
+                    self.start(Action::Snapshots);
+                }
+                if ui.button("Mount browser").clicked() {
+                    self.start(Action::Mount);
+                }
+                if ui.button("Open latest").clicked() {
+                    self.start(Action::Open(self.c.backup_mount.join("snapshots/latest")));
+                }
+                if ui.button("Unmount").clicked() {
+                    self.start(Action::Unmount);
+                }
+            });
+        });
+        ui.add_space(12.);
+        Self::card(ui, |ui| self.workbench.integrity_checks(ui, &profile));
+        ui.add_space(12.);
+        Self::card(ui, |ui| self.workbench.repository_stats(ui, &profile));
+    }
+    fn exclusions(&mut self, ui: &mut egui::Ui) {
+        if !self.c.backup_enabled {
+            self.not_configured(ui, "Backup exclusions");
+            return;
+        }
+        Self::heading(
+            ui,
+            "Exclusions",
+            "Keep unnecessary files out of future backups.",
+        );
+        ui.label(self.c.excludes.display().to_string());
+        ui.add(
+            egui::TextEdit::multiline(&mut self.excludes)
+                .code_editor()
+                .desired_width(f32::INFINITY)
+                .desired_rows(12),
+        );
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("Save patterns").clicked() {
+                self.save_pending = Some(self.excludes.clone());
+                self.start(Action::Save(self.original.clone(), self.excludes.clone()));
+            }
+            if ui.button("Discard edits").clicked() {
+                self.excludes.clone_from(&self.original);
+            }
+        });
+        ui.separator();
+        ui.heading("Change existing backup history");
+        ui.label("Rewrite removes excluded files from snapshots. Prune permanently removes data that is no longer referenced. This cannot be undone.");
+        if ui
+            .add_enabled(
+                self.original == self.excludes,
+                egui::Button::new("Review rewrite and prune"),
+            )
+            .clicked()
+        {
+            self.cleanup = true;
+            self.confirmation.clear();
+        }
+    }
+    fn entry(&self, ui: &mut egui::Ui, e: &Entry) {
+        Self::card(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.strong(&e.action);
+                ui.label(&e.outcome);
+                ui.label(format!("{:.1}s", e.seconds));
+            });
+            ui.label(
+                RichText::new(format!(
+                    "{} · {} · {}",
+                    e.provider_name,
+                    e.source,
+                    history::timestamp(e.time)
+                ))
+                .small()
+                .color(ui.visuals().weak_text_color()),
+            );
+            if !e.detail.is_empty() {
+                ui.collapsing("Error details", |ui| {
+                    ui.label(&e.detail);
+                    if ui.button("Copy details").clicked() {
+                        ui.output_mut(|o| o.copied_text = e.detail.clone());
+                    }
+                });
+            }
+        });
+    }
+    fn activity(&mut self, ui: &mut egui::Ui) {
+        Self::heading(
+            ui,
+            "Activity",
+            "One timeline for manual actions and automatic backups.",
+        );
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("Reload history").clicked() {
+                match history::load(&self.history_path) {
+                    Ok(entries) => self.entries = entries,
+                    Err(e) => self.error = Some(format!("Activity history: {e:#}")),
+                }
+            }
+            ui.checkbox(&mut self.history_all, "All providers");
+            egui::ComboBox::from_id_salt("result_filter")
+                .selected_text(
+                    ["All results", "Failed", "Succeeded", "Cancelled"][self.history_filter],
+                )
+                .show_ui(ui, |ui| {
+                    for (i, label) in ["All results", "Failed", "Succeeded", "Cancelled"]
+                        .iter()
+                        .enumerate()
+                    {
+                        ui.selectable_value(&mut self.history_filter, i, *label);
+                    }
+                });
+            egui::ComboBox::from_id_salt("source_filter")
+                .selected_text(["All sources", "Manual", "Automatic"][self.history_source])
+                .show_ui(ui, |ui| {
+                    for (i, label) in ["All sources", "Manual", "Automatic"].iter().enumerate() {
+                        ui.selectable_value(&mut self.history_source, i, *label);
+                    }
+                });
+        });
+        ui.label("The latest 500 actions are kept locally. Filter manual and automatic work separately. Routine status refreshes are not recorded.");
+        let rows: Vec<_> = self
+            .entries
+            .iter()
+            .rev()
+            .filter(|e| {
+                (self.history_all || e.provider_id == self.catalog.active)
+                    && (self.history_filter == 0
+                        || e.outcome
+                            == ["", "Failed", "Succeeded", "Cancelled"][self.history_filter])
+                    && (self.history_source == 0
+                        || e.source == ["", "Manual", "Automatic"][self.history_source])
+            })
+            .cloned()
+            .collect();
+        if rows.is_empty() {
+            ui.label("No actions match these filters.");
+        }
+        for e in rows {
+            self.entry(ui, &e);
+        }
+    }
+    fn security(&mut self, ui: &mut egui::Ui) {
+        Self::heading(
+            ui,
+            "Connection & security",
+            &format!("Protection and connection health for {}", self.c.name),
+        );
+        let checked = self.status.checked != 0;
+        let failures =
+            self.status.checks.iter().filter(|(ok, _)| !ok).count() + self.status.errors.len();
+        let passed = self.status.checks.iter().filter(|(ok, _)| *ok).count();
+        let accent = ui.visuals().hyperlink_color;
+        egui::Frame::group(ui.style())
+            .inner_margin(16.)
+            .rounding(8.)
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    security_icon(ui, SecuritySection::Issues, accent);
+                    ui.vertical(|ui| {
+                        ui.label(
+                            RichText::new(if !checked {
+                                "Ready to check your setup"
+                            } else if failures > 0 {
+                                "Your setup needs attention"
+                            } else {
+                                "Configuration checks passed"
+                            })
+                            .size(19.)
+                            .strong(),
+                        );
+                        ui.label(
+                            RichText::new(if checked {
+                                format!("{passed} checks passed · {failures} issues to review")
+                            } else {
+                                "Run a check to inspect this connection and its configuration."
+                                    .into()
+                            })
+                            .color(ui.visuals().weak_text_color()),
+                        );
+                    });
+                });
+                ui.add_space(6.);
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("Recheck connection").clicked() {
+                        self.start(Action::Refresh);
+                    }
+                    if failures > 0 && ui.button(format!("Review {failures} issues")).clicked() {
+                        self.security_detail = Some(SecuritySection::Issues);
+                    }
+                    if ui.button("Edit provider").clicked() {
+                        let profile = self
+                            .catalog
+                            .profiles
+                            .iter()
+                            .find(|p| p.id == self.catalog.active)
+                            .unwrap()
+                            .clone();
+                        self.edit(profile, false);
+                    }
+                    if ui
+                        .add_enabled(checked, egui::Button::new("Copy diagnostics"))
+                        .clicked()
+                    {
+                        let mut report = format!(
+                            "Vaultbox connection report — {}\nChecked: {}\n",
+                            self.c.name,
+                            history::timestamp(self.status.checked)
+                        );
+                        if let Some(details) = &self.status.service_details {
+                            report.push_str(&details.report());
+                            report.push('\n');
+                        }
+                        for error in &self.status.errors {
+                            report.push_str(&format!("ATTENTION: {error}\n"));
+                        }
+                        for (ok, text) in &self.status.checks {
+                            report.push_str(&format!(
+                                "{}: {text}\n",
+                                if *ok { "PASS" } else { "ATTENTION" }
+                            ));
+                        }
+                        ui.output_mut(|o| o.copied_text = report);
+                    }
+                    if checked {
+                        ui.label(
+                            RichText::new(format!(
+                                "Checked {}",
+                                history::timestamp(self.status.checked)
+                            ))
+                            .small()
+                            .color(ui.visuals().weak_text_color()),
+                        );
+                    }
+                });
+            });
+        ui.add_space(8.);
+        let sections = [
+            SecuritySection::Connection,
+            SecuritySection::Vault,
+            SecuritySection::Backups,
+            SecuritySection::Tools,
+        ];
+        let columns = if ui.available_width() >= 620. { 2 } else { 1 };
+        for row in sections.chunks(columns) {
+            ui.columns(row.len(), |cols| {
+                for (col, section) in cols.iter_mut().zip(row) {
+                    let rows = self.security_rows(*section);
+                    let enabled = match section {
+                        SecuritySection::Vault => self.c.vault_enabled,
+                        SecuritySection::Backups => self.c.backup_enabled,
+                        _ => true,
+                    };
+                    let failed = rows.iter().filter(|(ok, _)| !ok).count();
+                    let state = if !enabled {
+                        "Not configured"
+                    } else if !checked {
+                        "Not checked"
+                    } else if rows.is_empty() {
+                        "Not available"
+                    } else if failed > 0 {
+                        "Needs attention"
+                    } else {
+                        "Checks passed"
+                    };
+                    let summary = match section {
+                        SecuritySection::Connection => vec![
+                            (
+                                "Connection",
+                                if self.c.capacity_source == CapacitySource::Ssh {
+                                    "SSH / SFTP".into()
+                                } else {
+                                    "Cloud provider".into()
+                                },
+                            ),
+                            (
+                                "Account",
+                                if self.c.capacity_source == CapacitySource::Ssh {
+                                    self.c.ssh_alias.clone()
+                                } else {
+                                    self.c.quota_remote.clone()
+                                },
+                            ),
+                        ],
+                        SecuritySection::Vault => vec![
+                            (
+                                "Protection",
+                                if enabled {
+                                    "Rclone crypt configuration"
+                                } else {
+                                    "No encrypted drive connected"
+                                }
+                                .into(),
+                            ),
+                            (
+                                "Drive",
+                                if enabled {
+                                    mount_label(self.status.vault)
+                                } else {
+                                    "Optional workflow"
+                                }
+                                .into(),
+                            ),
+                        ],
+                        SecuritySection::Backups => vec![
+                            (
+                                "Protection",
+                                if enabled {
+                                    "Restic repository"
+                                } else {
+                                    "No backup repository connected"
+                                }
+                                .into(),
+                            ),
+                            (
+                                "Password",
+                                if !enabled {
+                                    "Not configured"
+                                } else if self.c.password_file.as_ref().is_some_and(|p| p.is_file())
+                                {
+                                    "Password file configured"
+                                } else {
+                                    "Prompt or existing environment"
+                                }
+                                .into(),
+                            ),
+                        ],
+                        SecuritySection::Tools => vec![
+                            (
+                                "Required tools",
+                                if checked {
+                                    format!(
+                                        "{} of {} found",
+                                        rows.iter().filter(|(ok, _)| *ok).count(),
+                                        rows.len()
+                                    )
+                                } else {
+                                    "Waiting for a check".into()
+                                },
+                            ),
+                            ("Scope", "This computer".into()),
+                        ],
+                        SecuritySection::Issues => Vec::new(),
+                    };
+                    if security_summary(
+                        col,
+                        *section,
+                        state,
+                        &summary,
+                        failed > 0,
+                        self.security_detail == Some(*section),
+                    ) {
+                        self.security_detail = if self.security_detail == Some(*section) {
+                            None
+                        } else {
+                            Some(*section)
+                        };
+                    }
+                }
+            });
+            ui.add_space(8.);
+        }
+        if let Some(section) = self.security_detail {
+            ui.add_space(4.);
+            egui::Frame::group(ui.style())
+                .inner_margin(16.)
+                .rounding(8.)
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.strong(format!("{} · details", section.title()));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("Hide details").clicked() {
+                                self.security_detail = None;
+                            }
+                        });
+                    });
+                    let rows = self.security_rows(section);
+                    if rows.is_empty() {
+                        ui.label("No checks to display for this section.");
+                    }
+                    egui::ScrollArea::vertical()
+                        .id_salt(("security-details", section))
+                        .max_height(220.)
+                        .show(ui, |ui| {
+                            for (i, (ok, text)) in rows.iter().enumerate() {
+                                if i > 0 {
+                                    ui.separator();
+                                }
+                                ui.horizontal_top(|ui| {
+                                    let color = if *ok {
+                                        ui.visuals().weak_text_color()
+                                    } else {
+                                        ui.visuals().warn_fg_color
+                                    };
+                                    ui.allocate_ui_with_layout(
+                                        egui::vec2(88., 20.),
+                                        egui::Layout::top_down(egui::Align::LEFT),
+                                        |ui| {
+                                            ui.colored_label(
+                                                color,
+                                                RichText::new(if *ok {
+                                                    "PASSED"
+                                                } else {
+                                                    "ATTENTION"
+                                                })
+                                                .small()
+                                                .strong(),
+                                            );
+                                        },
+                                    );
+                                    ui.add(egui::Label::new(text).wrap());
+                                });
+                            }
+                        });
+                });
+        }
+        ui.add_space(10.);
+        ui.label(RichText::new("These checks inspect connection and configuration—not recoverability. Keep encryption secrets in a separate password manager and test your restores.").small().color(ui.visuals().weak_text_color()));
+    }
+    fn security_rows(&self, section: SecuritySection) -> Vec<(bool, String)> {
+        match section {
+            SecuritySection::Issues => self
+                .status
+                .errors
+                .iter()
+                .map(|s| (false, s.clone()))
+                .chain(self.status.checks.iter().filter(|(ok, _)| !ok).cloned())
+                .collect(),
+            SecuritySection::Connection => {
+                let mut rows =
+                    self.status.checks[self.status.tools_end..self.status.identity_end].to_vec();
+                if self.status.capacity.is_some() {
+                    rows.insert(
+                        0,
+                        (
+                            true,
+                            "The provider responded successfully to the capacity request.".into(),
+                        ),
+                    );
+                }
+                rows.extend(self.status.errors.iter().map(|s| (false, s.clone())));
+                rows
+            }
+            SecuritySection::Vault => {
+                self.status.checks[self.status.identity_end..self.status.vault_end].to_vec()
+            }
+            SecuritySection::Backups => self.status.checks[self.status.vault_end..].to_vec(),
+            SecuritySection::Tools => self.status.checks[..self.status.tools_end].to_vec(),
+        }
+    }
+    fn settings_page(&mut self, ui: &mut egui::Ui) {
+        Self::heading(
+            ui,
+            "Settings",
+            "Preferences for this installation of Vaultbox.",
+        );
+        Self::card(ui, |ui| {
+            ui.heading("Appearance");
+            egui::ComboBox::from_id_salt("appearance")
+                .selected_text(appearance_name(self.settings.appearance))
+                .show_ui(ui, |ui| {
+                    for a in [
+                        Appearance::Automatic,
+                        Appearance::System,
+                        Appearance::Light,
+                        Appearance::Dark,
+                    ] {
+                        ui.selectable_value(&mut self.settings.appearance, a, appearance_name(a));
+                    }
+                });
+            ui.label(format!("Currently using: {}", self.theme.source));
+            ui.add(
+                egui::Slider::new(&mut self.settings.text_scale, 0.8..=1.6).text("Interface scale"),
+            );
+            ui.label("Automatic follows the active Omarchy palette. Other desktops use the appearance portal or window-system light/dark preference; arbitrary GTK/Qt widget themes are not reproduced.");
+        });
+        Self::card(ui, |ui| {
+            ui.heading("Background and notifications");
+            ui.horizontal_wrapped(|ui| {
+                ui.strong(if self.startup_enabled {
+                    "Login startup: enabled"
+                } else {
+                    "Login startup: disabled"
+                });
+                if ui
+                    .add_enabled(
+                        self.startup_error.is_none(),
+                        egui::Button::new(if self.startup_enabled {
+                            "Disable login startup"
+                        } else {
+                            "Enable login startup"
+                        }),
+                    )
+                    .clicked()
+                    && let Some(setup) = self.startup.clone()
+                {
+                    self.start(Action::Startup(
+                        Box::new(setup),
+                        !self.startup_enabled,
+                        self.startup_revision.clone(),
+                    ));
+                }
+                if ui.button("Refresh startup status").clicked() {
+                    self.refresh_startup();
+                }
+            });
+            ui.small("Starts Vaultbox without a window after you sign in. Takes effect immediately; other preferences use Save settings.");
+            if let Some(error) = &self.startup_error {
+                ui.colored_label(ui.visuals().error_fg_color, error);
+            }
+
+            ui.checkbox(
+                &mut self.settings.close_to_background,
+                "Keep running in the background when the window closes",
+            );
+            ui.checkbox(
+                &mut self.schedules_paused,
+                "Pause scheduled backups for this session",
+            );
+            ui.label("Reopen using the tray icon or launcher. Quit Vaultbox explicitly to stop the resident app. Existing transfers continue while schedules are paused.");
+            if let Some(error) = self.host.as_ref().and_then(|h| h.tray_error.as_ref()) {
+                ui.colored_label(ui.visuals().warn_fg_color, error);
+            }
+            if ui.button("Quit Vaultbox…").clicked() {
+                self.quit = true;
+            }
+
+            ui.checkbox(
+                &mut self.settings.notifications,
+                "Desktop notifications when storage jobs finish",
+            );
+            ui.small("Notifications show the provider and operation, without paths or error details. Requires notify-send and a desktop notification service.");
+        });
+        Self::card(ui, |ui| {
+            ui.heading("Storage display");
+            ui.radio_value(
+                &mut self.settings.binary_units,
+                false,
+                "Decimal · GB / TB (1 GB = 1,000,000,000 bytes)",
+            );
+            ui.radio_value(
+                &mut self.settings.binary_units,
+                true,
+                "Binary · GiB / TiB (1 GiB = 1,073,741,824 bytes)",
+            );
+            ui.add(
+                egui::Slider::new(&mut self.settings.refresh_seconds, 15..=3600)
+                    .text("Refresh interval in seconds")
+                    .logarithmic(true),
+            );
+        });
+        Self::card(ui, |ui| {
+            ui.heading("Opening files");
+            ui.radio_value(
+                &mut self.settings.file_manager,
+                "system".into(),
+                "System default file manager",
+            );
+            for app in &self.file_managers {
+                ui.radio_value(
+                    &mut self.settings.file_manager,
+                    format!("desktop:{}", app.id),
+                    &app.name,
+                );
+            }
+            ui.radio_value(
+                &mut self.settings.file_manager,
+                "yazi".into(),
+                "Yazi in a terminal",
+            );
+            if self.settings.file_manager == "nautilus" {
+                ui.label("Saved legacy preference: Nautilus. Select System default or an installed app above to change it.");
+            }
+            ui.label("System default follows your desktop's folder association. An explicit selection applies only to Vaultbox.");
+            if ui.button("Refresh installed file managers").clicked() {
+                self.file_managers = vaultbox::file_manager::installed();
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("Save settings").clicked() {
+                let mut catalog = self.catalog.clone();
+                catalog.settings = self.settings.clone();
+                self.save_catalog(catalog);
+            }
+            if ui.button("Discard changes").clicked() {
+                self.settings = self.catalog.settings.clone();
+            }
+        });
+        ui.label(format!("Settings: {}", self.path.display()));
+        ui.label(format!(
+            "Private local activity: {}",
+            self.history_path.display()
+        ));
+    }
+    fn providers(&mut self, ui: &mut egui::Ui) {
+        Self::heading(
+            ui,
+            "Storage providers",
+            "Manage connections to existing encrypted drives and backup repositories.",
+        );
+        ui.label("Use guided setup to connect a new account, or import an existing setup. Encryption and restic backup provisioning are separate from connecting a storage account.");
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("Add storage provider").clicked() {
+                self.new_provider();
+            }
+            if ui.button("Import existing setup").clicked() {
+                self.import_provider();
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("Check account capabilities").clicked() {
+                self.account_types = None;
+                self.start(Action::AccountTypes);
+            }
+            ui.small("Inspects local rclone provider types without exposing credentials. Recheck after changing accounts.");
+        });
+        for p in self.catalog.profiles.clone() {
+            Self::card(ui, |ui| {
+                ui.heading(&p.config.name);
+                ui.label(format!(
+                    "{} · {}",
+                    if p.id == self.catalog.active {
+                        "Selected"
+                    } else {
+                        "Available profile"
+                    },
+                    if p.config.vault_enabled {
+                        &p.config.vault_remote
+                    } else {
+                        &p.config.quota_remote
+                    }
+                ));
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("Set up encryption…").clicked() {
+                        match crate::provision::Wizard::new(p.clone()) {
+                            Ok(w) => self.provision = Some(w),
+                            Err(e) => self.error = Some(e.to_string()),
+                        }
+                    }
+                    if ui.button("Edit connection").clicked() {
+                        self.edit(p.clone(), false);
+                    }
+                    if p.id != self.catalog.active && ui.button("Use this provider").clicked() {
+                        let mut catalog = self.catalog.clone();
+                        catalog.active = p.id.clone();
+                        self.save_catalog(catalog);
+                    }
+                    let remote = p.config.quota_remote.split(':').next().unwrap_or("");
+                    let kind = self.account_types.as_ref().and_then(|types| types.get(remote));
+                    let supported = kind.is_some_and(|kind| crate::account::renewal_supported(kind));
+                    let explanation = match kind {
+                        Some(kind) if supported => format!("Renew the configured {kind} account in private staging."),
+                        Some(kind) => format!("Guided renewal is not available for {kind}. Manage credentials with that provider's rclone configuration."),
+                        None => "Check account capabilities first. This requires a named account in an unencrypted rclone configuration.".into(),
+                    };
+                    if ui.add_enabled(supported, egui::Button::new("Renew cloud sign-in…"))
+                        .on_disabled_hover_text(explanation.clone())
+                        .on_hover_text(explanation).clicked() {
+                        let mut wizard = crate::onboarding::Wizard::new(
+                            p.config.quota_remote.split(':').next().unwrap_or("").into(),
+                        );
+                        wizard.audit = Some(crate::onboarding::Audit {
+                            path: self.history_path.clone(),
+                            provider_id: p.id.clone(),
+                        });
+                        wizard.name = p.config.name.clone();
+                        wizard.renewal = true;
+                        self.wizard = Some(wizard);
+                    }
+                    if p.id != self.catalog.active && ui.button("Remove profile").clicked() {
+                        self.remove = Some(p.id.clone());
+                    }
+                });
+            });
+        }
+    }
+    fn edit_selected(&mut self) {
+        if self.busy
+            || self.workbench.active()
+            || self.editor.is_some()
+            || self.wizard.is_some()
+            || self.provision.is_some()
+            || self.mount_setup.is_some()
+        {
+            return;
+        }
+        if let Some(profile) = self
+            .catalog
+            .profiles
+            .iter()
+            .find(|p| p.id == self.catalog.active)
+            .cloned()
+        {
+            self.edit(profile, false);
+            self.page = 7;
+        }
+    }
+    fn edit(&mut self, p: Profile, new: bool) {
+        self.editor = Some(Editor {
+            section: 0,
+            password_file: p
+                .config
+                .password_file
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default(),
+            folders: p
+                .config
+                .folders
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect::<Vec<_>>()
+                .join("\n"),
+            profile: p,
+            new,
+        });
+    }
+    fn new_provider(&mut self) {
+        if self.excludes != self.original {
+            self.error =
+                Some("Save or discard your exclusion edits before adding a provider.".into());
+            return;
+        }
+        let id = format!("provider-{}", crate::jobs::id());
+        let mut wizard = crate::onboarding::Wizard::new(format!("vaultbox-{id}"));
+        wizard.audit = Some(crate::onboarding::Audit {
+            path: self.history_path.clone(),
+            provider_id: id,
+        });
+        self.wizard = Some(wizard);
+    }
+    fn import_provider(&mut self) {
+        let id = self.catalog.next_id();
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+        let mut c = Config::defaults(&home);
+        c.name = "New storage provider".into();
+        c.vault_enabled = false;
+        c.backup_enabled = false;
+        c.ssh_alias = String::new();
+        c.vault_remote = String::new();
+        c.quota_remote = String::new();
+        c.repository = String::new();
+        c.vault_mount = home.join("mnt").join(&id).join("vault");
+        c.backup_mount = home.join("mnt").join(&id).join("snapshots");
+        c.vault_service = format!("vaultbox-{id}.service");
+        c.password_file = None;
+        self.edit(Profile { id, config: c }, true);
+    }
+    fn modals(&mut self, ctx: &egui::Context) {
+        if let Some(mut editor) = self.editor.take() {
+            let mut keep = true;
+            egui::Window::new(if editor.new {"Connect existing storage"}else{"Connection settings"})
+                .collapsible(false).default_width(680.).anchor(egui::Align2::CENTER_CENTER,[0.,0.]).show(ctx,|ui| {
+                ui.strong(&editor.profile.config.name);
+                ui.label("Connection details stay separate from live-drive and backup settings.");
+                ui.add_space(8.);
+                ui.horizontal_wrapped(|ui| {
+                    for (i,label) in ["Connection","Live drive","Backups"].iter().enumerate() {
+                        ui.selectable_value(&mut editor.section,i,*label);
+                    }
+                });
+                ui.separator();
+                egui::ScrollArea::vertical().id_salt(("connection-editor",editor.section)).max_height(430.).show(ui,|ui| {
+                    let c=&mut editor.profile.config;
+                    match editor.section {
+                        0=>{
+                            ui.heading("Account connection");
+                            field(ui,"Display name",&mut c.name);
+                            ui.add_space(8.);
+                            field(ui,"Provider remote",&mut c.quota_remote);
+                            ui.small("Existing rclone account, for example my-drive:. This is also the underlying account for an encrypted drive.");
+                            ui.add_space(12.);
+                            ui.strong("Storage capacity");
+                            ui.horizontal_wrapped(|ui| {
+                                ui.selectable_value(&mut c.capacity_source,CapacitySource::Rclone,"Provider API");
+                                ui.selectable_value(&mut c.capacity_source,CapacitySource::Ssh,"SSH quota");
+                            });
+                            if c.capacity_source==CapacitySource::Ssh {
+                                field(ui,"SSH configuration alias",&mut c.ssh_alias);
+                                ui.small("An existing ~/.ssh/config host, such as hetzner-box. SSH keys and host verification remain managed by your SSH configuration.");
+                            }else{ui.small("Uses the provider's quota API. Providers without quota support report capacity as unavailable.");}
+                            ui.add_space(12.);
+                            ui.label("Passwords and OAuth tokens are not stored in this form. Use guided account setup or Renew cloud sign-in to manage authorization.");
+                        }
+                        1=>{
+                            ui.heading("Encrypted live drive");
+                            ui.checkbox(&mut c.vault_enabled,"Enable this workflow");
+                            ui.add_enabled_ui(c.vault_enabled,|ui| {
+                                field(ui,"Encrypted rclone remote",&mut c.vault_remote);
+                                ui.small("An existing crypt remote, for example my-vault:. Enabling this setting does not encrypt existing files.");
+                                ui.add_space(10.);
+                                path_field(ui,"Local mount folder",&mut c.vault_mount);
+                                field(ui,"User mount service",&mut c.vault_service);
+                                ui.small("Use an existing systemd user service or choose a new name ending in .service. After saving, create a missing service from Files.");
+                            });
+                        }
+                        _=>{
+                            ui.heading("Versioned backups");
+                            ui.checkbox(&mut c.backup_enabled,"Enable this workflow");
+                            ui.add_enabled_ui(c.backup_enabled,|ui| {
+                                field(ui,"Existing restic repository",&mut c.repository);
+                                ui.small("For Hetzner, use a relative path such as sftp:hetzner-box:backups/restic-repo.");
+                                field(ui,"Password file (optional)",&mut editor.password_file);
+                                ui.small("Leave blank to prompt when needed. Scheduled backups require an available password file.");
+                                ui.add_space(10.);
+                                ui.strong("Default folders");
+                                ui.label("One absolute local path per line");
+                                ui.add(egui::TextEdit::multiline(&mut editor.folders).desired_rows(3).desired_width(f32::INFINITY));
+                                ui.collapsing("Exclusions and snapshot browsing",|ui| {
+                                    path_field(ui,"Exclusions file",&mut c.excludes);
+                                    path_field(ui,"Read-only snapshot mount folder",&mut c.backup_mount);
+                                });
+                            });
+                        }
+                    }
+                });
+                ui.separator();
+                if let Some(error)=&self.error {ui.colored_label(ui.visuals().error_fg_color,error);}
+                ui.horizontal_wrapped(|ui| {
+                    if ui.add_enabled(!self.busy,egui::Button::new(if editor.new{"Save and select provider"}else{"Save changes"})).clicked(){
+                        let mut p=editor.profile.clone();
+                        p.config.password_file=if editor.password_file.trim().is_empty(){None}else{Some(PathBuf::from(editor.password_file.trim()))};
+                        p.config.folders=editor.folders.lines().filter(|s|!s.trim().is_empty()).map(|s|PathBuf::from(s.trim())).collect();
+                        let mut catalog=self.catalog.clone();
+                        if editor.new{catalog.active=p.id.clone();catalog.profiles.push(p);}else{let id=p.id.clone();*catalog.profiles.iter_mut().find(|v|v.id==id).unwrap()=p;}
+                        match catalog.validate(){Ok(())=>self.save_catalog(catalog),Err(e)=>self.error=Some(format!("Provider configuration: {e:#}"))}
+                    }
+                    if ui.add_enabled(!self.busy,egui::Button::new("Cancel")).clicked(){keep=false;}
+                    ui.small("All sections are saved together.");
+                });
+            });
+            if keep {
+                self.editor = Some(editor);
+            }
+        }
+        if let Some(id) = self.remove.clone() {
+            let plans = self.workbench.provider_plan_names(&id);
+            egui::Window::new("Remove provider profile?").collapsible(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0., 0.]).show(ctx, |ui| {
+                    if let Some(profile) = self.catalog.profiles.iter().find(|p| p.id == id) {
+                        ui.heading(&profile.config.name);
+                    }
+                    ui.label("Only Vaultbox's profile is removed. Remote files, snapshots, encryption credentials, mount services, and action history are kept.");
+                    if !plans.is_empty() {
+                        ui.label("Remove these backup plans from Backups > Plans first. Removing a plan keeps its stored snapshots.");
+                        for name in &plans { ui.label(name); }
+                        if ui.button("Review backup plans").clicked() {
+                            let mut catalog = self.catalog.clone();
+                            catalog.active = id.clone();
+                            self.save_catalog(catalog);
+                            self.page = 2;
+                            self.backup_section = 1;
+                            self.remove = None;
+                        }
+                    }
+                    ui.horizontal(|ui| {
+                        if ui.add_enabled(plans.is_empty() && !self.busy && !self.workbench.active(),
+                            egui::Button::new("Remove profile")).clicked() {
+                            match self.workbench.check_provider_removal(&id) {
+                                Ok(()) => {
+                                    let mut catalog = self.catalog.clone();
+                                    catalog.profiles.retain(|p| p.id != id);
+                                    self.save_catalog(catalog);
+                                    self.remove = None;
+                                }
+                                Err(error) => self.error = Some(format!("Cannot remove provider: {error:#}")),
+                            }
+                        }
+                        if ui.button("Cancel").clicked() { self.remove = None; }
+                    });
+                });
+        }
+        if self.pending.is_some() {
+            egui::Window::new("Unlock backup repository")
+                .collapsible(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0., 0.])
+                .show(ctx, |ui| {
+                    ui.strong(&self.c.name);
+                    ui.label("Enter the restic password for this operation. It is not saved.");
+                    ui.add(egui::TextEdit::singleline(&mut self.password).password(true));
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(!self.password.is_empty(), egui::Button::new("Continue"))
+                            .clicked()
+                        {
+                            let a = self.pending.take().unwrap();
+                            let p = std::mem::take(&mut self.password);
+                            self.send(a, p, false);
+                        }
+                        if ui.button("Cancel").clicked() {
+                            self.pending = None;
+                            self.password.zeroize();
+                        }
+                    });
+                });
+        }
+        if self.cleanup {
+            egui::Window::new("Permanently change backup history").collapsible(false).anchor(egui::Align2::CENTER_CENTER,[0.,0.]).show(ctx,|ui|{ui.strong(&self.c.name);ui.label(&self.c.repository);ui.label("These saved patterns will be removed from existing snapshots. Originals are forgotten; unreferenced data is pruned.");egui::ScrollArea::vertical().max_height(140.).show(ui,|ui|{ui.monospace(&self.original);});ui.label("Type REWRITE AND PRUNE to confirm");ui.text_edit_singleline(&mut self.confirmation);ui.horizontal(|ui|{if ui.add_enabled(self.confirmation=="REWRITE AND PRUNE",egui::Button::new("Rewrite and prune")).clicked(){self.cleanup=false;self.start(Action::Cleanup);}
+if ui.button("Cancel").clicked(){self.cleanup=false;}});});
+        }
+        if self.quit {
+            egui::Window::new("Close Vaultbox?")
+                .collapsible(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0., 0.])
+                .show(ctx, |ui| {
+                    ui.label(if self.busy || self.workbench.active() || self.setup_running() {
+                        "An operation is running. Wait or cancel it before closing."
+                    } else if self.excludes != self.original
+                        || self.settings != self.catalog.settings
+                        || self.has_open_setup()
+                    {
+                        "Settings or setup forms are open. Quitting discards unsaved edits and unfinished setup. Storage already created or account credentials already saved are kept."
+                    } else {
+                        "Snapshot mounts created here will be unmounted first."
+                    });
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(
+                                !self.busy && !self.workbench.active() && !self.setup_running(),
+                                egui::Button::new("Quit Vaultbox"),
+                            )
+                            .clicked()
+                        {
+                            self.send(Action::Shutdown, String::new(), false);
+                        }
+                        if ui.button("Keep open").clicked() {
+                            self.quit = false;
+                        }
+                    });
+                });
+        }
+    }
+}
+fn field(ui: &mut egui::Ui, label: &str, value: &mut String) {
+    ui.label(label);
+    ui.add(egui::TextEdit::singleline(value).desired_width(f32::INFINITY));
+}
+// Keep account identity, authentication and server trust visually distinct.
+fn provider_connection_fields(ui: &mut egui::Ui, wizard: &mut crate::onboarding::Wizard) {
+    ui.add_space(8.);
+    egui::Frame::group(ui.style()).show(ui, |ui| {
+        ui.strong("Account");
+        ui.columns(2, |columns| {
+            field(&mut columns[0], "Display name", &mut wizard.name);
+            field(&mut columns[1], "Connection ID", &mut wizard.remote);
+        });
+        ui.small("The name appears in your sidebar. The connection ID must be unique.");
+    });
+    if crate::onboarding::PROVIDERS[wizard.provider].backend != "sftp" {
+        return;
+    }
+    ui.add_space(6.);
+    egui::Frame::group(ui.style()).show(ui, |ui| {
+        ui.strong("Server");
+        ui.columns(2, |columns| {
+            field(&mut columns[0], "Server hostname", &mut wizard.host);
+            field(&mut columns[1], "SSH port", &mut wizard.port);
+        });
+        ui.columns(2, |columns| {
+            field(&mut columns[0], "Username", &mut wizard.user);
+            field(
+                &mut columns[1],
+                "Existing private key path",
+                &mut wizard.key_file,
+            );
+        });
+        ui.small("Your private key stays on this computer. Use an existing SSH key.");
+    });
+    ui.add_space(6.);
+    egui::Frame::group(ui.style()).show(ui, |ui| {
+        ui.strong("Server identity");
+        ui.label("Verified server public key");
+        ui.add(egui::TextEdit::singleline(&mut wizard.host_key)
+            .hint_text("ssh-ed25519 AAAA…")
+            .desired_width(f32::INFINITY));
+        ui.small("Paste the full public key from a trusted provider source. A fingerprint or an unverified scan is not enough.");
+    });
+}
+
+fn path_field(ui: &mut egui::Ui, label: &str, path: &mut PathBuf) {
+    let mut text = path.display().to_string();
+    ui.label(label);
+    if ui
+        .add(egui::TextEdit::singleline(&mut text).desired_width(f32::INFINITY))
+        .changed()
+    {
+        *path = PathBuf::from(text);
+    }
+}
+fn appearance_name(a: Appearance) -> &'static str {
+    match a {
+        Appearance::Automatic => "Automatic · Omarchy or system",
+        Appearance::System => "System light / dark",
+        Appearance::Light => "Light",
+        Appearance::Dark => "Dark",
+    }
+}
+fn mount_label(m: Option<bool>) -> &'static str {
+    match m {
+        Some(true) => "Mounted",
+        Some(false) => "Not mounted",
+        None => "Mount status unavailable",
+    }
+}
+impl Gui {
+    fn has_open_setup(&self) -> bool {
+        self.workbench.has_drafts()
+            || self.editor.is_some()
+            || self.wizard.is_some()
+            || self.provision.is_some()
+            || self.mount_setup.is_some()
+    }
+    fn setup_running(&self) -> bool {
+        self.wizard.as_ref().is_some_and(|wizard| wizard.busy)
+    }
+    pub(crate) fn poll(&mut self, ctx: &egui::Context) {
+        if let Some(result) = self.folder_picker.poll() {
+            let target = self.folder_picker_target.take();
+            match result {
+                Ok(Some(path)) => {
+                    if target
+                        .as_ref()
+                        .is_some_and(|p| p.id == self.catalog.active && p.config == self.c)
+                    {
+                        if let Err(error) = add_backup_folder(&mut self.folders, path) {
+                            self.error = Some(error.to_string());
+                        }
+                    } else {
+                        self.error = Some("The provider changed while the folder picker was open. Choose the folder again for the intended provider.".into());
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => self.error = Some(error),
+            }
+        }
+
+        // Setup workers must complete and deliver audit events even without a window.
+        if let Some(wizard) = &mut self.wizard {
+            wizard.poll();
+            self.entries.append(&mut wizard.completed);
+            if let Some(error) = wizard.history_error.take() {
+                self.error = Some(error);
+            }
+        }
+        let commands = self.host.as_ref().map(|h| h.commands()).unwrap_or_default();
+        for command in commands {
+            match command {
+                crate::background::Control::Hide => {
+                    self.hidden = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                crate::background::Control::Open(page) => {
+                    self.hidden = false;
+                    self.page = match page.as_str() {
+                        "jobs" => 8,
+                        "settings" => 6,
+                        "providers" => 7,
+                        "backups" | "plans" | "restore" | "maintenance" => 2,
+                        "files" => 1,
+                        "security" => 5,
+                        "activity" => 4,
+                        _ => self.page,
+                    };
+                    match page.as_str() {
+                        "backups" => self.backup_section = 0,
+                        "plans" => self.backup_section = 1,
+                        "restore" => self.backup_section = 2,
+                        "maintenance" => self.backup_section = 3,
+                        _ => {}
+                    }
+                    if page == "edit-provider" {
+                        self.edit_selected();
+                    }
+                    if page == "add-provider" {
+                        self.new_provider();
+                    }
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+                crate::background::Control::TogglePause => {
+                    self.schedules_paused = !self.schedules_paused
+                }
+                crate::background::Control::Pause(value) => self.schedules_paused = value,
+                crate::background::Control::Quit => {
+                    self.quit = true;
+                    if !self.busy
+                        && !self.workbench.active()
+                        && self.excludes == self.original
+                        && self.settings == self.catalog.settings
+                        && !self.has_open_setup()
+                        && self.pending.is_none()
+                    {
+                        self.send(Action::Shutdown, String::new(), false);
+                    } else {
+                        self.hidden = false;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    }
+                }
+            }
+        }
+        self.workbench.schedule(
+            &self.catalog.profiles,
+            self.schedules_paused
+                || self.busy
+                || self.pending.is_some()
+                || self.quit
+                || self.editor.is_some()
+                || self.wizard.is_some()
+                || self.provision.is_some()
+                || self.mount_setup.is_some(),
+        );
+        self.workbench
+            .set_notifications(self.catalog.settings.notifications);
+        self.workbench.set_units(self.catalog.settings.binary_units);
+        self.workbench
+            .tick(ctx, self.busy || self.pending.is_some() || self.quit);
+        self.entries.extend(self.workbench.completed());
+        if self.entries.len() > 500 {
+            self.entries.drain(..self.entries.len() - 500);
+        }
+
+        for _ in 0..100 {
+            let event = match self.rx.try_recv() {
+                Ok(event) => event,
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.busy = false;
+                    if !self.closed {
+                        self.error=Some("The background worker stopped unexpectedly. Restart Vaultbox and check existing mounts before retrying.".into());
+                    }
+                    break;
+                }
+            };
+            match event {
+                Event::Provisioned(profile) => {
+                    if let Some(wizard) = &mut self.provision {
+                        wizard.created = Some(profile);
+                        wizard.password.zeroize();
+                        wizard.confirm.zeroize();
+                        wizard.salt.zeroize();
+                    }
+                }
+                Event::MountPrepared(setup) => self.mount_setup = Some(setup),
+                Event::MountInstalled => self.mount_setup = None,
+                Event::StartupChanged => self.refresh_startup(),
+                Event::Log(line) => {
+                    self.logs.push_back(line);
+                    while self.logs.len() > 400 {
+                        self.logs.pop_front();
+                    }
+                }
+                Event::Warning(e) => self.error = Some(e),
+                Event::History(e) => {
+                    self.entries.push(e);
+                    if self.entries.len() > 500 {
+                        self.entries.remove(0);
+                    }
+                }
+                Event::AccountTypes(types) => self.account_types = Some(types),
+                Event::Status(s) => self.status = s,
+                Event::Catalog(catalog) => {
+                    if self
+                        .provision
+                        .as_ref()
+                        .and_then(|w| w.created.as_ref())
+                        .is_some_and(|p| catalog.profiles.iter().any(|v| v.id == p.id))
+                    {
+                        self.provision = None;
+                    }
+                    self.editor = None;
+                    self.wizard = None;
+                    self.c = catalog.active_config().clone();
+                    self.settings = catalog.settings.clone();
+                    self.catalog = catalog;
+                    self.status = Status::default();
+                    self.logs.clear();
+                    match if self.c.backup_enabled {
+                        fs::read_to_string(&self.c.excludes)
+                    } else {
+                        Ok(String::new())
+                    } {
+                        Ok(s) => {
+                            self.original = s.clone();
+                            self.excludes = s;
+                        }
+                        Err(e) => {
+                            self.original.clear();
+                            self.excludes.clear();
+                            self.error = Some(format!("Cannot read exclude file: {e}"));
+                        }
+                    }
+                    self.folders = self.c.folders.iter().map(|p| (p.clone(), true)).collect();
+                }
+                Event::Done(result) => {
+                    self.busy = false;
+                    match result {
+                        Ok(()) => {
+                            self.notice = "Ready".into();
+                            if let Some(saved) = self.save_pending.take() {
+                                self.original = saved;
+                            }
+                            if self.refresh_after {
+                                self.refresh_after = false;
+                                self.send(Action::Refresh, String::new(), true);
+                            }
+                        }
+                        Err(e) => {
+                            self.save_pending = None;
+                            self.refresh_after = false;
+                            self.error = Some(e);
+                            self.notice = "Operation failed".into();
+                            if self.quit {
+                                self.hidden = false;
+                            }
+                            self.quit = false;
+                        }
+                    }
+                }
+                Event::Closed => {
+                    self.closed = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+        }
+        if !self.busy
+            && self.pending.is_none()
+            && self.editor.is_none()
+            && self.wizard.is_none()
+            && !self.cleanup
+            && !self.quit
+            && self.last_refresh.elapsed()
+                > Duration::from_secs(self.catalog.settings.refresh_seconds as u64)
+        {
+            self.send(Action::Refresh, String::new(), true);
+        }
+
+        let status = if self.workbench.active() {
+            self.workbench.status()
+        } else if self.busy {
+            self.notice.clone()
+        } else if self.schedules_paused {
+            "Schedules paused".into()
+        } else {
+            "Ready".into()
+        };
+        if let Some(host) = &mut self.host {
+            host.update(status, self.schedules_paused);
+        }
+    }
+}
+impl Gui {
+    pub(crate) fn close_to_background(&self) -> bool {
+        self.catalog.settings.close_to_background && !self.quit && self.host.is_some()
+    }
+    pub(crate) fn active_work(&self) -> bool {
+        self.busy || self.workbench.active() || self.wizard.is_some()
+    }
+    pub(crate) fn reset_theme(&mut self) {
+        self.theme = Theme::new();
+    }
+    pub(crate) fn draw(&mut self, ctx: &egui::Context) {
+        self.theme
+            .apply(ctx, self.settings.appearance, self.settings.text_scale);
+        self.poll(ctx);
+        if self.hidden {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
+        if ctx.input(|i| i.viewport().close_requested()) && !self.closed {
+            if self.catalog.settings.close_to_background && !self.quit && self.host.is_some() {
+                self.hidden = true;
+                return;
+            }
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.quit = true;
+        }
+        let modal = self.workbench.has_drafts()
+            || self.mount_setup.is_some()
+            || self.provision.is_some()
+            || self.pending.is_some()
+            || self.cleanup
+            || self.quit
+            || self.editor.is_some()
+            || self.remove.is_some()
+            || self.wizard.is_some();
+        egui::SidePanel::left("navigation")
+            .exact_width(218.)
+            .show(ctx, |ui| {
+                ui.add_space(12.);
+                ui.heading(
+                    RichText::new("VAULTBOX")
+                        .size(22.)
+                        .color(ui.visuals().hyperlink_color),
+                );
+                ui.label(
+                    RichText::new("Private storage, in one place")
+                        .small()
+                        .color(ui.visuals().weak_text_color()),
+                );
+                ui.add_space(22.);
+                ui.label(RichText::new("STORAGE PROVIDERS").small().strong());
+                ui.add_enabled_ui(!self.busy && !modal && !self.workbench.active(), |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("providers-sidebar")
+                        .max_height(200.)
+                        .show(ui, |ui| {
+                            for p in self.catalog.profiles.clone() {
+                                let selected = p.id == self.catalog.active;
+                                if ui
+                                    .add_sized(
+                                        [198., 40.],
+                                        egui::SelectableLabel::new(
+                                            selected,
+                                            RichText::new(&p.config.name).color(if selected {
+                                                crate::theme::contrast(
+                                                    ui.visuals().selection.bg_fill,
+                                                )
+                                            } else {
+                                                ui.visuals().text_color()
+                                            }),
+                                        ),
+                                    )
+                                    .on_hover_text(&p.config.vault_remote)
+                                    .clicked()
+                                    && !selected
+                                {
+                                    let mut c = self.catalog.clone();
+                                    c.active = p.id;
+                                    self.save_catalog(c);
+                                    self.page = 0;
+                                }
+                            }
+                        });
+                    if ui.button("Add provider").clicked() {
+                        self.new_provider();
+                    }
+                });
+                ui.add_space(16.);
+                ui.separator();
+                ui.label(RichText::new("SELECTED STORAGE").small().strong());
+                for (i, label) in [
+                    "Overview",
+                    "Files",
+                    "Backups",
+                    "Exclusions",
+                    "Activity",
+                    "Connection & security",
+                ]
+                .iter()
+                .enumerate()
+                {
+                    if ui
+                        .add_enabled(!modal, egui::SelectableLabel::new(self.page == i, *label))
+                        .clicked()
+                    {
+                        self.page = i;
+                    }
+                }
+                ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
+                    ui.label(
+                        RichText::new("Vaultbox 0.2 · local control")
+                            .small()
+                            .color(ui.visuals().weak_text_color()),
+                    );
+                    if ui
+                        .selectable_label(self.page == 8, "Jobs & transfers")
+                        .clicked()
+                    {
+                        self.page = 8;
+                    }
+                    if ui.selectable_label(self.page == 6, "Settings").clicked() {
+                        self.page = 6;
+                    }
+                    if ui
+                        .selectable_label(self.page == 7, "Manage providers")
+                        .clicked()
+                    {
+                        self.page = 7;
+                    }
+                });
+            });
+        egui::TopBottomPanel::bottom("live-output")
+            .resizable(true)
+            .default_height(110.)
+            .min_height(42.)
+            .show(ctx, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    if self.busy {
+                        ui.spinner();
+                    }
+                    ui.strong(&self.notice);
+                    if self.workbench.active() {
+                        ui.spinner();
+                        ui.label(self.workbench.status());
+                        if ui.button("View jobs").clicked() {
+                            self.page = 8;
+                        }
+                    }
+                    if self.busy && ui.button("Cancel operation").clicked() {
+                        self.cancel.store(true, Ordering::Relaxed);
+                        self.notice = "Cancelling safely...".into();
+                    }
+                    if ui.button("Clear live output").clicked() {
+                        self.logs.clear();
+                    }
+                });
+                egui::ScrollArea::vertical()
+                    .stick_to_bottom(true)
+                    .show(ui, |ui| {
+                        for line in &self.logs {
+                            ui.monospace(line);
+                        }
+                    });
+            });
+        egui::CentralPanel::default().show(ctx, |ui| {
+            egui::ScrollArea::vertical()
+                .id_salt("main-scroll")
+                .show(ui, |ui| {
+                    ui.add_space(10.);
+                    if let Some(error) = self.error.clone() {
+                        egui::Frame::group(ui.style())
+                            .inner_margin(12.)
+                            .show(ui, |ui| {
+                                ui.colored_label(
+                                    ui.visuals().error_fg_color,
+                                    RichText::new("Attention needed").strong(),
+                                );
+                                ui.label(&error);
+                                ui.horizontal(|ui| {
+                                    if ui.button("Copy error details").clicked() {
+                                        ui.output_mut(|o| o.copied_text = error.clone());
+                                    }
+                                    if ui.button("Dismiss").clicked() {
+                                        self.error = None;
+                                    }
+                                });
+                            });
+                        ui.add_space(8.);
+                    }
+                    ui.add_enabled_ui(
+                        !self.busy
+                            && !modal
+                            && (!self.workbench.active() || matches!(self.page, 1 | 2 | 8)),
+                        |ui| match self.page {
+                            0 => self.overview(ui),
+                            1 => self.files(ui),
+                            2 => self.backups(ui),
+                            3 => self.exclusions(ui),
+                            4 => self.activity(ui),
+                            5 => self.security(ui),
+                            6 => self.settings_page(ui),
+                            8 => {
+                                let p = self
+                                    .catalog
+                                    .profiles
+                                    .iter()
+                                    .find(|p| p.id == self.catalog.active)
+                                    .unwrap()
+                                    .clone();
+                                self.workbench.jobs(ui, &p);
+                            }
+                            _ => self.providers(ui),
+                        },
+                    );
+                });
+        });
+        let p = self
+            .catalog
+            .profiles
+            .iter()
+            .find(|p| p.id == self.catalog.active)
+            .unwrap()
+            .clone();
+        self.workbench.dialogs(ctx, &p);
+        self.provision_ui(ctx);
+        if let Some(mut setup) = self.mount_setup.take() {
+            let action =
+                crate::mount_setup::review_ui(ctx, &mut setup, self.busy, self.error.as_deref());
+            if action == crate::mount_setup::ReviewAction::Save {
+                self.start(Action::InstallMount(Box::new(setup.clone())));
+            }
+            if action != crate::mount_setup::ReviewAction::Cancel {
+                self.mount_setup = Some(setup);
+            }
+        }
+        self.modals(ctx);
+        self.wizard_ui(ctx);
+        ctx.request_repaint_after(Duration::from_millis(if self.busy { 80 } else { 500 }));
+    }
+}
+
+pub fn startup_error(message: String) -> Result<()> {
+    struct ErrorWindow(String);
+    impl eframe::App for ErrorWindow {
+        fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.heading("Vaultbox could not start");
+                ui.label(&self.0);
+                ui.label("Your configuration has not been overwritten. Correct the problem and reopen Vaultbox.");
+                if ui.button("Copy error").clicked() { ui.output_mut(|o| o.copied_text = self.0.clone()); }
+                if ui.button("Close").clicked() { ctx.send_viewport_cmd(egui::ViewportCommand::Close); }
+            });
+        }
+    }
+    eframe::run_native(
+        "Vaultbox",
+        eframe::NativeOptions {
+            viewport: egui::ViewportBuilder::default()
+                .with_inner_size([640., 300.])
+                .with_app_id("vaultbox"),
+            ..Default::default()
+        },
+        Box::new(move |_| Ok(Box::new(ErrorWindow(message)))),
+    )
+    .map_err(|e| anyhow::anyhow!("Cannot show startup error: {e}"))
+}
+
+pub fn print_status(c: &Config, json: bool) -> Result<()> {
+    let s = status(c, &AtomicBool::new(false));
+    if json {
+        println!("{}", serde_json::to_string_pretty(&s.json_report(&c.name))?);
+    } else {
+        println!("{}", c.name);
+        if let Some(capacity) = &s.capacity {
+            println!(
+                "{} total / {} used / {} available (decimal units)",
+                format_bytes(capacity.total, false),
+                format_bytes(capacity.used, false),
+                format_bytes(capacity.free, false)
+            );
+        }
+        println!(
+            "Vault: {} | Backup browser: {} | Service: {}",
+            mount_label(s.vault),
+            mount_label(s.backup),
+            s.service.as_deref().unwrap_or("Unavailable")
+        );
+        for error in &s.errors {
+            eprintln!("{error}");
+        }
+        for (_, detail) in s.checks.iter().filter(|(ok, _)| !*ok) {
+            eprintln!("Check failed: {detail}");
+        }
+    }
+    ensure!(
+        s.healthy(),
+        "One or more connection, security or tool checks failed; see the status report"
+    );
+    Ok(())
+}
+
+impl Gui {
+    fn wizard_ui(&mut self, ctx: &egui::Context) {
+        let Some(mut wizard) = self.wizard.take() else {
+            return;
+        };
+        let mut keep = true;
+        egui::Window::new(if wizard.renewal {"Renew provider sign-in"}else{"Add storage provider"}).collapsible(false).default_width(650.).anchor(egui::Align2::CENTER_CENTER,[0.,0.]).show(ctx, |ui| {
+            let provider = crate::onboarding::PROVIDERS[wizard.provider];
+            let step_label = if !wizard.started { "1 / Choose provider" } else if wizard.step.as_ref().is_none_or(|s|!s.state.is_empty()) { "2 / Sign in and configure" } else if !wizard.verified { "3 / Check connection" } else { "4 / Connect account" };
+            ui.heading(step_label);
+            egui::ScrollArea::vertical().max_height(500.).show(ui, |ui| {
+                if !wizard.started && wizard.renewal {
+                    ui.strong(&wizard.name);
+                    ui.label(format!("Connection: {}",wizard.remote));
+                    ui.label("Renew Google Drive, OneDrive or Dropbox authorization in a private staging configuration. Sign in to the same account and drive. Only the OAuth token may change; provider settings and encrypted-drive references are preserved.");
+                    ui.label("Other providers currently require renewal through rclone. Running mounts may retain their old login until restarted after pending uploads finish.");
+                    if ui.button("Begin sign-in renewal").clicked() && let Err(e)=wizard.begin(){wizard.error=Some(format!("{e:#}"));}
+                } else if !wizard.started {
+                    let previous=wizard.provider;
+                    egui::ComboBox::from_id_salt("provider-kind").selected_text(provider.name).show_ui(ui, |ui| {
+                        for (i,p) in crate::onboarding::PROVIDERS.iter().enumerate() { ui.selectable_value(&mut wizard.provider,i,p.name); }
+                    });
+                    if previous!=wizard.provider { wizard.name=crate::onboarding::PROVIDERS[wizard.provider].name.into(); wizard.port=if wizard.name=="Hetzner Storage Box"{"23"}else{"22"}.into(); }
+                    let provider=crate::onboarding::PROVIDERS[wizard.provider];
+                    ui.label(provider.guide); ui.hyperlink_to("Provider setup guide",provider.url);
+                    provider_connection_fields(ui, &mut wizard);
+                    ui.label("The next steps use rclone's provider-specific questions. Account setup is staged privately and saved only after a successful connection check. Existing accounts are not overwritten.");
+                    if ui.button("Begin guided setup").clicked() && let Err(e)=wizard.begin() { wizard.error=Some(format!("{e:#}")); }
+                    if ui.button("Import an existing setup instead").clicked() { keep=false; self.import_provider(); }
+                } else {
+                    ui.strong(&wizard.name); if !wizard.renewal {ui.label(provider.guide);}
+                    if let Some(step)=&wizard.step {
+                        if !step.error.is_empty() { ui.colored_label(ui.visuals().error_fg_color,&step.error); }
+                        if !step.state.is_empty() {
+                            if let Some(question)=&step.option {
+                                ui.heading(question.name.replace('_'," ")); ui.label(&question.help);
+                                if question.exclusive && !question.examples.is_empty() {
+                                    for example in &question.examples { ui.radio_value(&mut wizard.answer,example.value.clone(),&example.help); }
+                                } else {
+                                    ui.add(egui::TextEdit::singleline(&mut wizard.answer).password(question.is_password||question.sensitive).desired_width(f32::INFINITY));
+                                    if !question.examples.is_empty() { ui.collapsing("Suggested values",|ui| { for example in &question.examples { if ui.button(format!("{} — {}",example.value,example.help)).clicked(){wizard.answer=example.value.clone();} } }); }
+                                }
+                                let can_continue=!wizard.busy&&(!question.required||!wizard.answer.trim().is_empty());
+                                if ui.add_enabled(can_continue,egui::Button::new("Continue")).clicked(){wizard.submit();}
+                            } else { ui.label("The provider returned no question. Cancel and retry if setup does not proceed."); }
+                        } else if !wizard.verified {
+                            ui.label("Account configuration is complete. Test read access before saving this connection.");
+                            if ui.add_enabled(!wizard.busy,egui::Button::new("Test connection")).clicked(){wizard.verify();}
+                        } else if !wizard.saved {
+                            ui.label(if wizard.renewal {"Connection verified. Save the renewed token to the existing account. Any concurrent configuration change will stop the save."}else{"Connection verified. This will save a new account in your rclone configuration and add a capacity-monitoring profile to Vaultbox."});
+                            ui.label("It will not move or encrypt files. Live file mounts and versioned backups are configured separately in the provider settings.");
+                            if wizard.renewal {
+                                ui.label("A successful connection test does not prove account identity. Choosing a different account can point existing encrypted-drive references at different storage.");
+                                ui.checkbox(&mut wizard.same_account,"I signed in to the original account and selected the original drive");
+                            }
+                            if let Some(path)=wizard.config_path.clone() {
+                                ui.label(format!("Account configuration: {}",path.display()));
+                                if ui.add_enabled(!wizard.busy && (!wizard.renewal || wizard.same_account),egui::Button::new(if wizard.renewal {"Save renewed sign-in"}else{"Save connected account"})).clicked(){wizard.save(path);}
+                            }
+                        } else if wizard.renewal {
+                            ui.label("Sign-in renewed. Your existing profiles and storage paths are unchanged. Close this window and recheck the connection.");
+                        } else {
+                            ui.label("The account has been saved. Add it to your provider sidebar.");
+                            if ui.add_enabled(!self.busy,egui::Button::new("Add to sidebar")).clicked(){
+                                let id=wizard.audit.as_ref().map(|a|a.provider_id.clone()).unwrap_or_else(||self.catalog.next_id());let home=PathBuf::from(std::env::var_os("HOME").unwrap_or_default());let mut c=Config::defaults(&home);
+                                c.name=wizard.name.clone();c.capacity_source=CapacitySource::Rclone;c.quota_remote=format!("{}:",wizard.remote);c.vault_remote=c.quota_remote.clone();c.vault_enabled=false;c.backup_enabled=false;c.password_file=None;c.ssh_alias.clear();c.repository.clear();c.vault_mount=home.join("mnt").join(&id).join("files");c.backup_mount=home.join("mnt").join(&id).join("snapshots");
+                                let mut catalog=self.catalog.clone();catalog.active=id.clone();catalog.profiles.push(Profile{id,config:c});self.save_catalog(catalog);self.page=0;
+                            }
+                            ui.label("If you close now, the rclone account remains available for Import existing setup.");
+                        }
+                    }
+                    if wizard.busy {ui.horizontal(|ui|{ui.spinner();ui.label("Waiting for rclone or provider authorization. Complete any browser or trusted-device prompts.");});}
+                }
+                if let Some(error)=&wizard.error { ui.colored_label(ui.visuals().error_fg_color,error); }
+                if let Some(error)=&self.error {ui.colored_label(ui.visuals().error_fg_color,error);}
+            });
+            ui.separator();
+            if ui.add_enabled(!wizard.saving, egui::Button::new(if wizard.saved {"Close"}else{"Cancel setup"})).clicked(){keep=false;}
+            if wizard.saving { ui.small("Saving account configuration. Wait for the result before closing setup."); }
+        });
+        if keep {
+            self.wizard = Some(wizard);
+        }
+    }
+}
+
+impl Gui {
+    fn provision_ui(&mut self, ctx: &egui::Context) {
+        let Some(mut wizard) = self.provision.take() else {
+            return;
+        };
+        let mut keep = true;
+        egui::Window::new("Set up encrypted storage").collapsible(false).default_width(620.).anchor(egui::Align2::CENTER_CENTER,[0.,0.]).show(ctx,|ui|{
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+            ui.strong(&wizard.source.config.name);
+            let body_width = ui.available_width().min(600.);
+            egui::ScrollArea::vertical().id_salt("encryption-setup-body").max_height((ctx.screen_rect().height()-200.).clamp(100.,500.)).show(ui, |ui| {
+            ui.set_max_width(body_width);
+            if let Some(profile)=&wizard.created {
+                ui.heading("Encrypted storage created");
+                ui.label(if wizard.kind==crate::provision::Kind::Live {"The encrypted remote is ready for file browsing. Mount setup is a separate step."}else{"The encrypted backup repository is ready. Add it to Vaultbox, then create a backup plan."});
+                ui.label(if wizard.kind==crate::provision::Kind::Live {profile.config.vault_remote.clone()}else{profile.config.repository.clone()});
+                if ui.add_enabled(!self.busy,egui::Button::new("Add workflow to Vaultbox")).clicked(){let mut catalog=self.catalog.clone();catalog.profiles.push(profile.clone());catalog.active=profile.id.clone();self.save_catalog(catalog);}
+                ui.small("If adding the workflow fails, retry or close this window and import it later using the identifier above. Closing does not delete the created storage.");
+            } else {
+                ui.label(format!("Step {} of 3",wizard.step+1));
+                match wizard.step {
+                    0=>{ui.heading("Choose the workflow");ui.radio_value(&mut wizard.kind,crate::provision::Kind::Live,"Encrypted live files");ui.radio_value(&mut wizard.kind,crate::provision::Kind::Backups,"Versioned encrypted backups");ui.label("A new workflow is created alongside your existing storage. Existing credentials, vaults, and repositories are preserved.");field(ui,"Workflow name",&mut wizard.name);field(ui,"New folder inside the provider",&mut wizard.folder);if ui.button("Continue").clicked(){wizard.step=1;}},
+                    1=>{ui.heading("Save your recovery secrets");ui.label("Use a unique password or passphrase of at least 16 characters. Save it in a separate password manager; your provider login cannot recover encrypted data.");ui.label("Password");if ui.add(egui::TextEdit::singleline(&mut wizard.password).password(true)).changed(){wizard.recovery=false;}ui.label("Confirm password");ui.add(egui::TextEdit::singleline(&mut wizard.confirm).password(true));
+                        if wizard.kind==crate::provision::Kind::Live {ui.label("Recovery salt — save this together with the password");if ui.add(egui::TextEdit::singleline(&mut wizard.salt).password(true)).changed(){wizard.recovery=false;}
+                        if ui.button("Copy recovery salt").clicked(){ui.output_mut(|o|o.copied_text=wizard.salt.clone());}ui.small("The salt is part of your recovery material. Clipboard managers may retain copied values. Rclone stores encryption secrets in its private configuration using reversible obscuring; protect this computer.");}
+                        else{ui.checkbox(&mut wizard.remember,"Remember the backup password on this computer for scheduling");ui.small("When selected, the password is stored in a private local file, not a system keyring. Protect your user account and disk.");}
+                        if !wizard.password.is_empty() && let Err(error) = crate::provision::validate_password(&wizard.password) { ui.colored_label(ui.visuals().error_fg_color, error.to_string()); }
+                        ui.checkbox(&mut wizard.recovery,"I have saved all recovery secrets separately");
+                        if ui.add_enabled(crate::provision::validate_password(&wizard.password).is_ok() && wizard.password==wizard.confirm && wizard.recovery,egui::Button::new("Review destination")).clicked(){wizard.step=2;}
+                    },
+                    _=>{ui.heading("Review creation");ui.label(&wizard.name);ui.label(format!("Provider: {}",wizard.source.config.quota_remote));ui.label(format!("New folder: {}",wizard.folder));ui.label("The destination must not already exist. Vaultbox will reject an existing folder rather than initialize over it.");
+                        if ui.add_enabled(!self.busy,egui::Button::new("Create encrypted storage")).clicked(){match wizard.spec(){Ok(spec)=>self.send(Action::Provision(Box::new(spec)),wizard.password.clone(),false),Err(e)=>self.error=Some(e.to_string())}}
+                    }
+                }
+            }
+            if let Some(error)=&self.error {ui.colored_label(ui.visuals().error_fg_color,error);}
+            });
+            ui.separator();
+            ui.horizontal(|ui| {
+                if wizard.created.is_none() && wizard.step>0 && ui.add_enabled(!self.busy,egui::Button::new("Back")).clicked(){wizard.step-=1;}
+                if ui.add_enabled(!self.busy,egui::Button::new(if wizard.created.is_some() {"Close"} else {"Cancel setup"})).clicked(){keep=false;}
+                if self.busy {ui.spinner();ui.label("Working…");}
+            });
+        });
+        if keep {
+            self.provision = Some(wizard);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn worker(dir: &Path) -> Worker {
+        let config = Config::defaults(dir);
+        fs::create_dir_all(&config.backup_mount).unwrap();
+        let (tx, _) = mpsc::sync_channel(32);
+        Worker {
+            c: config.clone(),
+            catalog: Catalog::initial(config),
+            path: dir.join("app.toml"),
+            revision: None,
+            history: dir.join("history"),
+            mount: None,
+            tx,
+            cancel: Arc::new(AtomicBool::new(false)),
+        }
+    }
+    #[test]
+    fn backup_folder_selection_reselects_without_duplicates_and_rejects_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("Folder with spaces");
+        fs::create_dir(&folder).unwrap();
+        let mut folders = vec![(folder.clone(), false)];
+        add_backup_folder(&mut folders, folder.clone()).unwrap();
+        assert_eq!(folders, vec![(folder, true)]);
+        let file = dir.path().join("file");
+        fs::write(&file, "fixture").unwrap();
+        assert!(add_backup_folder(&mut folders, file).is_err());
+        assert!(add_backup_folder(&mut folders, PathBuf::from("relative")).is_err());
+        assert_eq!(folders.len(), 1);
+    }
+
+    #[test]
+    fn provider_switch_persists_only_validated_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = worker(dir.path());
+        let mut catalog = w.catalog.clone();
+        let mut p = catalog.profiles[0].clone();
+        p.id = "second".into();
+        p.config.name = "Second provider".into();
+        p.config.vault_mount = dir.path().join("second-vault");
+        p.config.backup_mount = dir.path().join("second-backup");
+        catalog.profiles.push(p);
+        catalog.active = "second".into();
+        w.action(Request {
+            action: Action::Catalog(Box::new(catalog)),
+            password: Zeroizing::new(String::new()),
+            automatic: false,
+        })
+        .unwrap();
+        assert_eq!(w.c.name, "Second provider");
+        let saved = Catalog::load(&w.path, Config::defaults(dir.path()))
+            .unwrap()
+            .0;
+        assert_eq!(saved.active, "second");
+    }
+    #[test]
+    fn failed_settings_save_preserves_live_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = worker(dir.path());
+        fs::write(&w.path, "external update").unwrap();
+        let before = w.c.clone();
+        let mut next = w.catalog.clone();
+        next.settings.binary_units = true;
+        assert!(
+            w.action(Request {
+                action: Action::Catalog(Box::new(next)),
+                password: Zeroizing::new(String::new()),
+                automatic: false
+            })
+            .is_err()
+        );
+        assert_eq!(w.c, before);
+        assert!(!w.catalog.settings.binary_units);
+    }
+    #[test]
+    fn status_health_includes_failed_checks_without_quota_errors() {
+        let mut status = Status {
+            checked: 1,
+            checks: vec![(true, "Tool works".into())],
+            ..Default::default()
+        };
+        assert!(status.healthy());
+        status
+            .checks
+            .push((false, "Host verification missing".into()));
+        assert!(!status.healthy());
+        let report = status.json_report("Fixture");
+        assert_eq!(report["healthy"], false);
+        assert_eq!(report["failed_checks"][0], "Host verification missing");
+        assert!(report["vault_mounted"].is_null());
+        assert!(report["mount_cache"].is_null());
+        status.checks.pop();
+        status.mount_cache_error = Some("Legacy service has no monitoring socket".into());
+        assert!(status.healthy());
+        status.errors.push("Quota request failed".into());
+        assert!(!status.healthy());
+        assert!(!Status::default().healthy());
+    }
+    #[test]
+    fn unknown_mount_is_not_reported_as_unmounted() {
+        assert_ne!(mount_label(None), mount_label(Some(false)));
+    }
+}
