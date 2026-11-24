@@ -774,3 +774,21 @@ review before schedules resume. This does not wake the computer or run after log
 Network failures during an actual backup remain visible failures; Vaultbox does
 not infer internet reachability or silently replay a potentially partial operation.
 Review the result and run again, or allow the next scheduled attempt.
+
+## Backup source preflight
+
+Before starting restic, Vaultbox checks every selected source folder and the
+exclusions file. Missing folders, paths that are files instead of directories,
+relative paths, broken links and directory-access failures are reported together.
+The exclusions file must be a readable regular file. A failed check starts no
+restic backup; Activity offers **Open backups** and preserves the affected paths
+and operating-system errors in Technical details. Correct the paths or access and
+start a new run. Scheduled runs use the same check and record a failure rather
+than silently dropping an unavailable source.
+
+Empty folders and working folder symlinks are valid. This is a shallow access
+check, not a full scan or a guarantee that every child file is readable. A source
+can change after checking; restic still reports errors encountered during backup.
+An unmounted drive can leave an ordinary empty directory behind: this check does
+not establish removable-drive identity or prove the expected filesystem is mounted.
+Confirm the drive is connected before relying on a backup of it.

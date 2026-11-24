@@ -33,7 +33,15 @@ pub fn explain(detail: &str) -> Advice {
         .collect::<String>()
         .to_lowercase();
     let has = |patterns: &[&str]| patterns.iter().any(|p| text.contains(p));
-    let (title, next, destination) = if has(&["some files were not backed up"]) {
+    let (title, next, destination) = if has(&[
+        "backup source check failed. restic has not started.",
+    ]) {
+        (
+            "Backup sources need attention",
+            "Restic has not started. Review every path in Technical details. Reconnect the source drive if needed, correct the selected folders or exclusions file, and check your access permissions. Then run the backup again; Vaultbox does not silently skip these sources.",
+            Destination::Backups,
+        )
+    } else if has(&["some files were not backed up"]) {
         (
             "The backup may be incomplete",
             "Some source files could not be backed up. Review the file errors and saved snapshots before relying on this run; fix the affected files and review a new backup.",
@@ -313,6 +321,15 @@ mod tests {
                 .contains("confirming no client")
         );
         assert!(explain("host key mismatch").next.contains("Do not disable"));
+    }
+    #[test]
+    fn source_preflight_guidance_takes_priority_over_generic_permission_errors() {
+        let advice = explain(
+            "Backup source check failed. Restic has not started.\nSource /fixture: Permission denied (os error 13)",
+        );
+        assert_eq!(advice.title, "Backup sources need attention");
+        assert_eq!(advice.destination, Destination::Backups);
+        assert!(advice.next.contains("every path"));
     }
     #[test]
     fn exit_codes_alone_do_not_guess_a_cause_and_messages_are_preserved() {

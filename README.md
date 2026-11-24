@@ -197,6 +197,10 @@ not automatically stop those mounts.
 
 ## Data safety
 
+Backup source preflight reports unavailable folders and unreadable exclusions before
+starting restic, with path-specific errors. Empty mount directories still require
+you to verify that the intended drive is connected.
+
 Credentials and personal configurations belong outside this repository. Do not
 commit rclone configuration, SSH keys, restic passwords, job/history files, backup
 data, logs or working screenshots. The approved demo images in `docs/images/` use

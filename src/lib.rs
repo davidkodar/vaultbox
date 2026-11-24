@@ -1,3 +1,4 @@
+pub mod backup_sources;
 pub mod capacity;
 pub mod catalog;
 pub mod file_manager;
@@ -163,19 +164,7 @@ impl Config {
             self.backup_enabled,
             "Backups are not configured for this provider"
         );
-        ensure!(!folders.is_empty(), "Select at least one folder");
-        ensure!(
-            self.excludes.is_file(),
-            "Excludes file missing: {}",
-            self.excludes.display()
-        );
-        for folder in folders {
-            ensure!(
-                folder.is_absolute() && folder.is_dir(),
-                "Not an absolute folder: {}",
-                folder.display()
-            );
-        }
+        backup_sources::validate(folders, &self.excludes)?;
         let mut cmd = self.restic();
         cmd.arg("backup")
             .arg("--exclude-file")
