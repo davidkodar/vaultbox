@@ -499,6 +499,35 @@ pub fn execute(
         c
     };
     match task {
+        Task::RewritePrune { exclusions } => {
+            ensure!(runtime.config.backup_enabled, "Backups are not configured");
+            ensure!(runtime.config.excludes.is_file(), "Exclude file is missing");
+            ensure!(
+                std::fs::read_to_string(&runtime.config.excludes)? == *exclusions,
+                "Exclusions changed after confirmation. Review cleanup again; no snapshots were rewritten."
+            );
+            if vaultbox::mounted(&runtime.config.backup_mount)? {
+                run(Command::new("fusermount")
+                    .arg("-u")
+                    .arg(&runtime.config.backup_mount))?;
+            }
+            ensure!(
+                !vaultbox::mounted(&runtime.config.backup_mount)?,
+                "Snapshot mount is still active; cleanup stopped"
+            );
+            run(runtime
+                .restic()
+                .arg("rewrite")
+                .arg("--exclude-file")
+                .arg(&runtime.config.excludes)
+                .arg("--forget"))
+            .context("Rewrite did not complete; prune was not started")?;
+            run(runtime.restic().arg("prune"))
+                .context("Rewrite completed, but prune failed. Review the repository before further maintenance")?;
+            Ok(Output::Completed(
+                "Snapshots rewritten and unreferenced data pruned.".into(),
+            ))
+        }
         Task::RepositoryStats => {
             ensure!(runtime.config.backup_enabled, "Backups are not configured");
             let mut reports = Vec::new();

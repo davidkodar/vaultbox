@@ -11,7 +11,7 @@ There is no guaranteed response time or formal supported-release policy yet.
 
 ## Credentials and encryption
 
-Vaultbox delegates encryption to rclone crypt and restic. SSH credentials do not
+Vaultbox delegates file and backup encryption to rclone crypt and restic. SSH credentials do not
 replace crypt/restic recovery secrets. Keep those secrets in a separate password
 manager and test recovery independently.
 
@@ -45,3 +45,53 @@ remove history and require deliberate review.
 
 Treat successful configuration checks as configuration evidence, not proof of
 recoverability. Keep independent backups and periodically verify a restore.
+
+## Encrypted cloud credential store
+
+New guided connections require **Settings → Credentials** setup. Vaultbox stores
+its managed configuration in `$XDG_CONFIG_HOME/vaultbox/cloud/rclone.conf` (default
+`~/.config/vaultbox/cloud/rclone.conf`), encrypted in rclone's native SecretBox
+format with XSalsa20-Poly1305 authenticated encryption and fresh 192-bit nonces.
+RustCrypto supplies the cryptographic implementations; Vaultbox does not implement
+cipher primitives. A recovery passphrase is transformed with Argon2id v1.3
+(64 MiB, 3 iterations, one lane, 128-bit random salt, 256-bit output). The derived
+ASCII key is fed to rclone's native SHA-256 key formatting. The public salt and
+version live in `store.json`; both files are needed for recovery.
+
+The derived unlock key lives in zeroizing process memory until Lock or exit.
+Optional retention stores it in the desktop Secret Service wallet under a separate
+cloud-store identifier. Wallet protection depends on the desktop wallet's own
+configuration. Vaultbox never silently substitutes a plaintext key file if the
+wallet is unavailable. Session-only stores require their recovery passphrase after
+restart. Existing saved wallet entries must be explicitly forgotten to remove them.
+
+Rclone receives the unlock key through an anonymous sealed memory file read by its
+password-command helper. Command arguments and environment contain only the file
+descriptor location, not the key. New managed systemd mounts use a password-command
+helper that obtains the key from the wallet; those independent processes require
+remembered access and do not share the GUI's session-only unlock. Locking the GUI
+does not terminate an already-running mount. Core dumps are disabled for Vaultbox
+and its children. This is not protection against live process inspection by the
+same user/root, a keylogger, swap/hibernation exposure, or a compromised wallet.
+Full-disk/swap encryption and a trustworthy OS remain separate requirements.
+
+Setup staging and configuration updates remain encrypted. Queue preflight resolves
+cloud credentials before starting an operation; a locked store keeps the job
+queued for explicit unlock, without retrying partially completed operations.
+Missing or corrupt managed configuration never falls back to the old plaintext
+configuration. Independent mounts report a startup error if wallet access fails.
+
+Migration copies existing rclone entries into the encrypted store without changing
+CLI configuration or existing mount services. The original remains less protected
+until removed. Settings offers removal only after user acknowledgement and checks
+that the original is unchanged and its entries are preserved in the encrypted
+copy. Deletion is not secure erasure: snapshots, backups and previous copies may
+remain. Concurrent external writers still require coordination.
+
+Google Drive, OneDrive and Dropbox use browser authorization. iCloud uses Apple
+Account credentials and two-factor verification through local rclone, with consent
+before setup. Rclone v1.75.2 can reuse valid cookies but needs the password when it
+must establish a new session; Vaultbox therefore retains it inside the encrypted
+configuration rather than promising password-free reconnects. Removing a Vaultbox
+profile does not revoke provider access. Existing externally managed rclone
+configurations are not automatically upgraded by installing Vaultbox.

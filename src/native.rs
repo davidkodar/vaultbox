@@ -114,7 +114,7 @@ struct Resident {
 }
 impl ApplicationHandler for Resident {
     fn resumed(&mut self, _: &ActiveEventLoop) {}
-    fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+    fn window_event(&mut self, _event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
         let Some(view) = self.view.as_mut().filter(|v| v.window.id() == id) else {
             return;
         };
@@ -131,8 +131,9 @@ impl ApplicationHandler for Resident {
             }
             WindowEvent::RedrawRequested => {
                 if let Err(e) = view.draw(&mut self.app) {
+                    eprintln!("Vaultbox window failed: {e:#}. Cancelling active work safely.");
                     self.error = Some(format!("{e:#}"));
-                    event_loop.exit();
+                    self.app.stop_after_window_failure();
                 }
             }
             _ => {
@@ -150,17 +151,21 @@ impl ApplicationHandler for Resident {
             event_loop.exit();
             return;
         }
-        if self.app.hidden {
+        if self.app.hidden || self.error.is_some() {
             self.view = None;
-        } else if self.view.is_none() {
+        } else if self.view.is_none() && self.error.is_none() {
             match View::new(event_loop) {
                 Ok(view) => {
                     self.app.reset_theme();
                     self.view = Some(view);
                 }
                 Err(e) => {
+                    eprintln!("Vaultbox window failed: {e:#}. Cancelling active work safely.");
                     self.error = Some(format!("{e:#}"));
-                    event_loop.exit();
+                    self.app.stop_after_window_failure();
+                    event_loop.set_control_flow(ControlFlow::WaitUntil(
+                        Instant::now() + Duration::from_millis(50),
+                    ));
                     return;
                 }
             }

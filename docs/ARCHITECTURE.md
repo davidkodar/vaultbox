@@ -12,8 +12,11 @@ Vaultbox does not implement its own encryption or backup format.
 | Jobs and files | `workbench.rs`, `job_runtime.rs`, `jobs.rs`, `operations.rs` | Review/rendering, durable execution, progress, file browsing, restores, integrity and analysis |
 | Execution ownership | `execution.rs` | Shared admission permits, cancellation and close readiness |
 | Repository access | `repository_access.rs`, `credentials.rs` | Authentication protocol, password precedence, session scope and keyring storage |
+| Diagnostics | `status.rs` | Read-only collection and categorized checks shared by GUI and CLI |
+| Terminal jobs | `terminal.rs` | Adapter to the shared durable runtime, with signal cancellation |
+| Path editing | `path_edit.rs` | Lossless text conversion and representation checks |
 | Processes | `process.rs` | Process groups, bounded output, cancellation, timeouts and prompted-password redaction |
-| Providers | `catalog.rs`, `onboarding.rs`, `account.rs` | Profiles, private staged rclone setup and supported token renewal |
+| Providers | `catalog.rs`, `onboarding.rs`, `account.rs`, `rclone_document.rs` | Profiles, private staged rclone setup and supported token renewal |
 | Encryption | `provision.rs`, `security.rs` | New crypt/restic workflows, recovery acknowledgment and configuration checks |
 | Backups | `plans.rs`, `scheduling.rs`, `retention.rs` | Saved plans, shared readiness/dispatch, stable tags and exact-ID retention decisions |
 | Mounts | `mount_setup.rs`, `mount_monitor.rs`, `service_status.rs` | Generated user units, reviewed cache edits, VFS monitoring and service status |
@@ -54,8 +57,9 @@ also share password-source rules. Explicit session locks still win over late com
 
 Schedule readiness has one owner used by dispatch, overview and plan cards. Recovery
 holds, missing credentials, changed providers, pending backups and storage errors have
-consistent explanations. Dispatch owns advancing and saving the due time before durable
-enqueue, and restoring the due time after enqueue failure. Disabled or blocked plans
+consistent explanations. Dispatch first durably enqueues the job, then advances and saves its due time.
+The queued job is the dispatch intent: an interruption between the two writes
+leaves a visible interrupted job whose recovery hold prevents automatic replay. Disabled or blocked plans
 never advertise an unconditional next run.
 
 ## Storage locations
@@ -85,3 +89,27 @@ reviewed decision and deletes only the full IDs confirmed by the user.
 Provider configuration and remote data are distinct. Removing a profile does not
 revoke cloud credentials, delete storage or remove service files. Quota, logical file
 size and restic statistics are separate measurements and are labeled accordingly.
+
+Provider setup owns its phase and action eligibility; rendering cannot mark a
+connection verified or saved. The shared rclone document module rejects duplicate
+sections/options and malformed documents, preserves untouched source text, and
+checks revisions before private replacement. External writers remain outside the
+process lock; atomic replacement is not a cross-application transaction.
+
+Only typed restic exit code 12 invalidates a known credential (see the
+[restic exit-code contract](https://restic.readthedocs.io/en/stable/075_scripting.html#exit-codes)).
+The keyring helper uses nonblocking pipes and bounded cancellation, including when
+its wallet is waiting for user input. Tool output pipes also have bounded draining
+when a detached helper retains a descriptor.
+
+Job completion writes the journal and Activity on a persistence worker. Execution
+admission remains occupied until that worker reports durable completion; new
+queue mutations wait until this brief commit finishes. Runtime teardown cancels
+and joins its worker before releasing the journal lock. A window-rendering failure
+requests safe cancellation and continues headless polling until shutdown completes.
+Snapshot and snapshot-file lists render only visible rows.
+
+CI runs format, Clippy and portable regression tests with the lockfile. Checks
+requiring a systemd user manager and ignored real-tool integrations are validated
+locally with `cargo test --offline -- --include-ignored`; CI does not substitute
+for testing cloud sign-in and desktop integration on supported distributions.

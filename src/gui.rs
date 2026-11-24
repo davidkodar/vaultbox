@@ -1,3 +1,4 @@
+use crate::status::{Status, status};
 use crate::{
     history::{self, Entry},
     process,
@@ -9,7 +10,7 @@ use std::{
     collections::VecDeque,
     fs,
     io::{BufRead, BufReader},
-    path::{Path, PathBuf},
+    path::PathBuf,
     process::{Child, Command, Stdio},
     sync::{
         Arc,
@@ -21,7 +22,7 @@ use std::{
 };
 use vaultbox::{
     CapacitySource, Config,
-    capacity::{CapacityBytes, format_bytes, parse_df_k, parse_rclone},
+    capacity::format_bytes,
     catalog::{Appearance, Catalog, Profile, Settings},
     mounted, save_excludes,
 };
@@ -54,14 +55,13 @@ enum Action {
     Open(PathBuf),
     Service(&'static str),
     Snapshots,
-    Cleanup,
     Save(String, String),
     Catalog(Box<Catalog>),
     Shutdown,
 }
 impl Action {
     fn needs_password(&self) -> bool {
-        matches!(self, Self::Mount | Self::Snapshots | Self::Cleanup)
+        matches!(self, Self::Mount | Self::Snapshots)
     }
     fn label(&self) -> &str {
         match self {
@@ -83,7 +83,6 @@ impl Action {
             Self::Open(_) => "Open files",
             Self::Service(s) => s,
             Self::Snapshots => "List snapshots",
-            Self::Cleanup => "Rewrite and prune history",
             Self::Save(..) => "Save exclusions",
             Self::Catalog(_) => "Save providers and settings",
             Self::Shutdown => "Close Vaultbox",
@@ -110,205 +109,6 @@ enum Event {
     Done(Result<(), String>),
     Closed,
 }
-#[derive(Default)]
-struct Status {
-    capacity: Option<CapacityBytes>,
-    vault: Option<bool>,
-    backup: Option<bool>,
-    service: Option<String>,
-    service_details: Option<crate::service_status::ServiceStatus>,
-    mount_cache: Option<crate::mount_monitor::Stats>,
-    mount_cache_error: Option<String>,
-    checked: u64,
-    checks: Vec<(bool, String)>,
-    tools_end: usize,
-    identity_end: usize,
-    vault_end: usize,
-    errors: Vec<String>,
-}
-impl Status {
-    fn healthy(&self) -> bool {
-        self.checked != 0 && self.errors.is_empty() && self.checks.iter().all(|(ok, _)| *ok)
-    }
-    fn json_report(&self, provider: &str) -> serde_json::Value {
-        serde_json::json!({
-            "schema_version":1,"provider":provider,"healthy":self.healthy(),
-            "capacity_bytes":self.capacity,"checked_at":self.checked,
-            "vault_mounted":self.vault,"backup_mounted":self.backup,"vault_service":self.service,
-            "service_details":self.service_details,"mount_cache":self.mount_cache,
-            "mount_monitor_unavailable":self.mount_cache_error,
-            "errors":self.errors,"checks":self.checks,
-            "failed_checks":self.checks.iter().filter(|(ok,_)|!*ok).map(|(_,text)|text).collect::<Vec<_>>()
-        })
-    }
-}
-fn capture(cmd: &mut Command, cancel: &AtomicBool) -> Result<String> {
-    ensure!(!cancel.load(Ordering::Relaxed), "Operation cancelled");
-    process::run(cmd, Duration::from_secs(20), cancel, |_| {})
-}
-fn status(c: &Config, cancel: &AtomicBool) -> Status {
-    let mut s = Status {
-        checked: history::now(),
-        ..Default::default()
-    };
-    s.checks.extend(crate::tool_checks::inspect(c, cancel));
-    s.tools_end = s.checks.len();
-    let capacity = match c.capacity_source {
-        CapacitySource::Ssh => capture(
-            Command::new("ssh").args([
-                "-o",
-                "BatchMode=yes",
-                "-o",
-                "StrictHostKeyChecking=yes",
-                "-o",
-                "ConnectTimeout=8",
-                "-o",
-                "ServerAliveInterval=5",
-                "-o",
-                "ServerAliveCountMax=2",
-                &c.ssh_alias,
-                "df",
-                "-k",
-            ]),
-            cancel,
-        )
-        .and_then(|text| parse_df_k(&text)),
-        CapacitySource::Rclone => capture(
-            Command::new("rclone").args([
-                "about",
-                &c.quota_remote,
-                "--json",
-                "--contimeout",
-                "8s",
-                "--timeout",
-                "12s",
-            ]),
-            cancel,
-        )
-        .and_then(|text| parse_rclone(&text)),
-    };
-    match capacity {
-        Ok(c) => s.capacity = Some(c),
-        Err(e) => s.errors.push(format!("Capacity: {e:#}")),
-    }
-    for (path, name, slot) in [
-        (&c.vault_mount, "Live vault", &mut s.vault),
-        (&c.backup_mount, "Snapshot browser", &mut s.backup),
-    ] {
-        if (name == "Live vault" && !c.vault_enabled)
-            || (name == "Snapshot browser" && !c.backup_enabled)
-        {
-            continue;
-        }
-        match mounted(path) {
-            Ok(v) => *slot = Some(v),
-            Err(e) => s.errors.push(format!("{name} mount status: {e}")),
-        }
-    }
-    if c.vault_enabled {
-        match crate::mount_monitor::read(&c.vault_service, cancel) {
-            Ok(stats) => s.mount_cache = Some(stats),
-            Err(e) => s.mount_cache_error = Some(format!("{e:#}")),
-        }
-        match crate::service_status::ServiceStatus::read(&c.vault_service, cancel) {
-            Ok(details) => {
-                if !details.installed() || details.active == "failed" {
-                    s.errors.push(format!(
-                        "Mount service {}: {} ({})",
-                        c.vault_service,
-                        details.label(),
-                        details.result
-                    ));
-                }
-                s.service = Some(details.label().into());
-                s.service_details = Some(details);
-            }
-            Err(e) => s.errors.push(format!("Mount service: {e:#}")),
-        }
-    }
-    if c.capacity_source == CapacitySource::Ssh {
-        match capture(Command::new("ssh").args(["-G", &c.ssh_alias]), cancel) {
-            Ok(text) => {
-                let values: Vec<_> = text
-                    .lines()
-                    .filter(|l| {
-                        [
-                            "hostname ",
-                            "user ",
-                            "port ",
-                            "identityfile ",
-                            "identitiesonly ",
-                        ]
-                        .iter()
-                        .any(|k| l.starts_with(k))
-                    })
-                    .collect();
-                s.checks
-                    .push((true, format!("SSH configuration\n{}", values.join("\n"))));
-                for value in text.lines().filter_map(|l| l.strip_prefix("identityfile ")) {
-                    let path = if let Some(p) = value.strip_prefix("~/") {
-                        PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(p)
-                    } else {
-                        PathBuf::from(value)
-                    };
-                    if let Ok(m) = fs::metadata(&path) {
-                        use std::os::unix::fs::PermissionsExt;
-                        s.checks.push((
-                            m.permissions().mode() & 0o077 == 0,
-                            format!("Private permissions on SSH identity {}", path.display()),
-                        ));
-                    }
-                }
-            }
-            Err(e) => s.checks.push((false, format!("SSH configuration: {e:#}"))),
-        }
-    }
-    s.identity_end = s.checks.len();
-    if c.vault_enabled {
-        if let Ok(location) = capture(Command::new("rclone").args(["config", "file"]), cancel)
-            && let Some(path) = location.lines().last()
-        {
-            s.checks.extend(crate::security::audit_rclone(
-                Path::new(path),
-                &c.vault_remote,
-                &c.quota_remote,
-            ));
-        } else {
-            s.checks.push((false,"Cannot inspect rclone configuration. Run the rclone configuration tool to set up your existing remote.".into()));
-        }
-    }
-    s.vault_end = s.checks.len();
-    if c.backup_enabled {
-        s.checks.push((
-            c.excludes.is_file(),
-            format!("Backup exclusions: {}", c.excludes.display()),
-        ));
-        if let Some(path) = &c.password_file
-            && path.exists()
-        {
-            use std::os::unix::fs::PermissionsExt;
-            match fs::metadata(path) {
-                Ok(m) => s.checks.push((
-                    m.permissions().mode() & 0o077 == 0,
-                    format!(
-                        "Private permissions on repository password file {}",
-                        path.display()
-                    ),
-                )),
-                Err(e) => s
-                    .checks
-                    .push((false, format!("Password file metadata: {e}"))),
-            }
-        } else {
-            s.checks.push((
-            true,
-            "Repository password is requested when needed (or read from your restic environment)."
-                .into(),
-        ));
-        }
-    }
-    s
-}
 struct Worker {
     credentials: crate::credentials::Credentials,
     c: Config,
@@ -317,6 +117,7 @@ struct Worker {
     revision: Option<String>,
     history: PathBuf,
     mount: Option<Child>,
+    mount_key: Option<crate::cloud_store::KeyPipe>,
     tx: SyncSender<Event>,
     cancel: Arc<AtomicBool>,
 }
@@ -371,6 +172,7 @@ impl Worker {
             "Snapshot mount folder is not empty; choose an empty directory"
         );
         let mut cmd = self.restic(p);
+        self.mount_key = crate::cloud_store::prepare(&mut cmd, &self.cancel)?;
         let mut child = cmd
             .arg("mount")
             .arg(&self.c.backup_mount)
@@ -503,12 +305,11 @@ impl Worker {
             Action::Unmount => self.unmount(),
             Action::Snapshots => self.run(self.restic(p).arg("snapshots")),
             Action::Service(action) => {
-                if matches!(action, "stop" | "restart") {
-                    let socket = crate::mount_monitor::endpoint(&self.c.vault_service)?;
-                    if socket.try_exists()? {
-                        crate::mount_monitor::read_at(&socket, &self.cancel)?.ensure_idle()?;
-                    }
-                }
+                crate::mount_monitor::ensure_safe_action(
+                    &self.c.vault_service,
+                    action,
+                    &self.cancel,
+                )?;
                 self.run(Command::new("systemctl").args(["--user", action, &self.c.vault_service]))
             }
             Action::Open(path) => {
@@ -549,22 +350,6 @@ impl Worker {
                 Ok(())
             }
             Action::Save(old, new) => save_excludes(&self.c.excludes, &old, &new),
-            Action::Cleanup => {
-                ensure!(self.c.excludes.is_file(), "Exclude file is missing");
-                self.unmount()?;
-                self.run(
-                    self.restic(p)
-                        .arg("rewrite")
-                        .arg("--exclude-file")
-                        .arg(&self.c.excludes)
-                        .arg("--forget"),
-                )?;
-                ensure!(
-                    !self.cancel.load(Ordering::Relaxed),
-                    "Cleanup cancelled before prune"
-                );
-                self.run(self.restic(p).arg("prune"))
-            }
             Action::Catalog(catalog) => {
                 catalog.validate()?;
                 if *catalog.active_config() != self.c && self.c.backup_enabled {
@@ -677,6 +462,7 @@ pub(crate) struct Gui {
     page: usize,
     backup_section: usize,
     settings_section: usize,
+    cloud_credentials: crate::cloud_store_ui::Panel,
     activity_section: usize,
     show_output: bool,
     security_detail: Option<SecuritySection>,
@@ -873,6 +659,7 @@ impl Gui {
             revision,
             history: history_path.clone(),
             mount: None,
+            mount_key: None,
             tx: events.clone(),
             cancel: cancel.clone(),
         };
@@ -975,6 +762,7 @@ impl Gui {
             page: 0,
             backup_section: 2,
             settings_section: 0,
+            cloud_credentials: Default::default(),
             activity_section: 0,
             show_output: false,
             security_detail: None,
@@ -1051,7 +839,6 @@ impl Gui {
                 | Action::Unmount
                 | Action::Service(_)
                 | Action::InstallMount(_)
-                | Action::Cleanup
                 | Action::Catalog(_)
         );
         if matches!(action, Action::Refresh) {
@@ -2119,8 +1906,7 @@ impl Gui {
                 .chain(self.status.checks.iter().filter(|(ok, _)| !ok).cloned())
                 .collect(),
             SecuritySection::Connection => {
-                let mut rows =
-                    self.status.checks[self.status.tools_end..self.status.identity_end].to_vec();
+                let mut rows = self.status.identity_checks.clone();
                 if self.status.capacity.is_some() {
                     rows.insert(
                         0,
@@ -2133,11 +1919,9 @@ impl Gui {
                 rows.extend(self.status.errors.iter().map(|s| (false, s.clone())));
                 rows
             }
-            SecuritySection::Vault => {
-                self.status.checks[self.status.identity_end..self.status.vault_end].to_vec()
-            }
-            SecuritySection::Backups => self.status.checks[self.status.vault_end..].to_vec(),
-            SecuritySection::Tools => self.status.checks[..self.status.tools_end].to_vec(),
+            SecuritySection::Vault => self.status.vault_checks.clone(),
+            SecuritySection::Backups => self.status.backup_checks.clone(),
+            SecuritySection::Tools => self.status.tool_checks.clone(),
         }
     }
     fn about(&self, ui: &mut egui::Ui) {
@@ -2241,6 +2025,7 @@ impl Gui {
                 "Background",
                 "Notifications",
                 "About",
+                "Credentials",
             ]
             .iter()
             .enumerate()
@@ -2250,6 +2035,12 @@ impl Gui {
         });
         ui.separator();
         ui.add_space(12.);
+        if self.settings_section == 5 {
+            let idle =
+                !self.workbench.running() && self.legacy_permit.is_none() && self.wizard.is_none();
+            self.cloud_credentials.show(ui, idle);
+            return;
+        }
         if self.settings_section == 4 {
             self.about(ui);
             return;
@@ -2549,7 +2340,7 @@ impl Gui {
                         Some(kind) => format!("Guided renewal is not available for {kind}. Manage credentials with that provider's rclone configuration."),
                         None => "Check account capabilities first. This requires a named account in an unencrypted rclone configuration.".into(),
                     };
-                    if ui.add_enabled(supported, egui::Button::new("Renew cloud sign-in…"))
+                    if ui.add_enabled(supported, egui::Button::new("Reconnect account…"))
                         .on_disabled_hover_text(explanation.clone())
                         .on_hover_text(explanation).clicked() {
                         let mut wizard = crate::onboarding::Wizard::new(
@@ -2560,10 +2351,13 @@ impl Gui {
                             provider_id: p.id.clone(),
                         });
                         wizard.name = p.config.name.clone();
+                        wizard.provider = crate::onboarding::PROVIDERS.iter().position(|provider| Some(provider.backend) == kind.map(String::as_str)).unwrap_or(0);
                         wizard.renewal = true;
                         self.wizard = Some(wizard);
                     }
-                    if p.id != self.catalog.active && ui.button("Remove profile").clicked() {
+                    if let Some(provider) = crate::onboarding::PROVIDERS.iter().find(|provider| Some(provider.backend)==kind.map(String::as_str))
+                        && let Some(url)=provider.revoke_url() {ui.hyperlink_to("Manage / revoke provider access",url);}
+                    if p.id != self.catalog.active && ui.button("Disconnect from Vaultbox…").clicked() {
                         self.remove = Some(p.id.clone());
                     }
                 });
@@ -2592,6 +2386,19 @@ impl Gui {
         }
     }
     fn edit(&mut self, p: Profile, new: bool) {
+        let folders = match crate::path_edit::folders_text(&p.config.folders) {
+            Ok(text) => text,
+            Err(error) => {
+                self.error = Some(error.to_string());
+                return;
+            }
+        };
+        if let Some(path) = &p.config.password_file
+            && let Err(error) = crate::path_edit::path_text(path)
+        {
+            self.error = Some(error.to_string());
+            return;
+        }
         self.editor = Some(Editor {
             section: 0,
             password_file: p
@@ -2600,13 +2407,7 @@ impl Gui {
                 .as_ref()
                 .map(|p| p.display().to_string())
                 .unwrap_or_default(),
-            folders: p
-                .config
-                .folders
-                .iter()
-                .map(|p| p.display().to_string())
-                .collect::<Vec<_>>()
-                .join("\n"),
+            folders,
             profile: p,
             new,
         });
@@ -2617,7 +2418,13 @@ impl Gui {
                 Some("Save or discard your exclusion edits before adding a provider.".into());
             return;
         }
-        let id = format!("provider-{}", crate::jobs::id());
+        let id = match self.catalog.next_id() {
+            Ok(id) => id,
+            Err(error) => {
+                self.error = Some(error.to_string());
+                return;
+            }
+        };
         let mut wizard = crate::onboarding::Wizard::new(format!("vaultbox-{id}"));
         wizard.audit = Some(crate::onboarding::Audit {
             path: self.history_path.clone(),
@@ -2626,7 +2433,13 @@ impl Gui {
         self.wizard = Some(wizard);
     }
     fn import_provider(&mut self) {
-        let id = self.catalog.next_id();
+        let id = match self.catalog.next_id() {
+            Ok(id) => id,
+            Err(error) => {
+                self.error = Some(error.to_string());
+                return;
+            }
+        };
         let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
         let mut c = Config::defaults(&home);
         c.name = "New storage provider".into();
@@ -2697,7 +2510,7 @@ impl Gui {
                                 field(ui,"Existing restic repository",&mut c.repository);
                                 ui.small("For Hetzner, use a relative path such as sftp:hetzner-box:backups/restic-repo.");
                                 field(ui,"Password file (optional)",&mut editor.password_file);
-                                ui.small("Leave blank to prompt when needed. Scheduled backups require an available password file.");
+                                ui.small("Leave blank to prompt when needed. Scheduled backups can use a saved desktop-keyring password or a private password file.");
                                 ui.add_space(10.);
                                 ui.strong("Default folders");
                                 ui.label("One absolute local path per line");
@@ -2715,8 +2528,8 @@ impl Gui {
                 ui.horizontal_wrapped(|ui| {
                     if ui.add_enabled(!self.legacy_permit.is_some(),egui::Button::new(if editor.new{"Save and select provider"}else{"Save changes"})).clicked(){
                         let mut p=editor.profile.clone();
-                        p.config.password_file=if editor.password_file.trim().is_empty(){None}else{Some(PathBuf::from(editor.password_file.trim()))};
-                        p.config.folders=editor.folders.lines().filter(|s|!s.trim().is_empty()).map(|s|PathBuf::from(s.trim())).collect();
+                        p.config.password_file=if editor.password_file.is_empty(){None}else{Some(PathBuf::from(&editor.password_file))};
+                        p.config.folders=crate::path_edit::parse_folders(&editor.folders);
                         let mut catalog=self.catalog.clone();
                         if editor.new{catalog.active=p.id.clone();catalog.profiles.push(p);}else{let id=p.id.clone();*catalog.profiles.iter_mut().find(|v|v.id==id).unwrap()=p;}
                         match catalog.validate(){Ok(())=>self.save_catalog(catalog),Err(e)=>self.error=Some(format!("Provider configuration: {e:#}"))}
@@ -2731,12 +2544,13 @@ impl Gui {
         }
         if let Some(id) = self.remove.clone() {
             let plans = self.workbench.provider_plan_names(&id);
-            crate::dialog::window("Remove provider profile?").collapsible(false)
+            crate::dialog::window("Disconnect from Vaultbox?").collapsible(false)
                 .anchor(egui::Align2::CENTER_CENTER, [0., 0.]).show(ctx, |ui| {
                     if let Some(profile) = self.catalog.profiles.iter().find(|p| p.id == id) {
                         ui.heading(&profile.config.name);
                     }
-                    ui.label("Only Vaultbox's profile is removed. Remote files, snapshots, encryption credentials, mount services, and action history are kept.");
+                    ui.label("This removes the profile from Vaultbox. Remote files and snapshots are kept. It does not revoke provider access or erase the shared rclone connection.");
+                    ui.label("For a full disconnect, first stop related mounts and jobs, then revoke access in the provider account settings. Other apps may use the same rclone connection.");
                     if !plans.is_empty() {
                         ui.label("Remove these backup plans from Backups > Plans first. Removing a plan keeps its stored snapshots.");
                         for name in &plans { ui.label(name); }
@@ -2791,7 +2605,7 @@ impl Gui {
             }
         }
         if self.cleanup {
-            crate::dialog::window("Permanently change backup history").collapsible(false).anchor(egui::Align2::CENTER_CENTER,[0.,0.]).show(ctx,|ui|{ui.strong(&self.c.name);ui.label(&self.c.repository);ui.label("These saved patterns will be removed from existing snapshots. Originals are forgotten; unreferenced data is pruned.");egui::ScrollArea::vertical().max_height(140.).show(ui,|ui|{ui.monospace(&self.original);});ui.label("Type REWRITE AND PRUNE to confirm");ui.text_edit_singleline(&mut self.confirmation);ui.horizontal(|ui|{if ui.add_enabled(self.confirmation=="REWRITE AND PRUNE",egui::Button::new("Rewrite and prune")).clicked(){self.cleanup=false;self.start(Action::Cleanup);}
+            crate::dialog::window("Permanently change backup history").collapsible(false).anchor(egui::Align2::CENTER_CENTER,[0.,0.]).show(ctx,|ui|{ui.strong(&self.c.name);ui.label(&self.c.repository);ui.label("These saved patterns will be removed from existing snapshots. Originals are forgotten; unreferenced data is pruned.");egui::ScrollArea::vertical().max_height(140.).show(ui,|ui|{ui.monospace(&self.original);});ui.label("Type REWRITE AND PRUNE to confirm");ui.text_edit_singleline(&mut self.confirmation);ui.horizontal(|ui|{if ui.add_enabled(self.confirmation=="REWRITE AND PRUNE",egui::Button::new("Rewrite and prune")).clicked(){self.cleanup=false;self.workbench.enqueue(&Profile { id: self.catalog.active.clone(), config: self.c.clone() }, crate::jobs::Task::RewritePrune { exclusions: self.original.clone() });}
 if ui.button("Cancel").clicked(){self.cleanup=false;}});});
         }
         if self.quit {
@@ -2841,48 +2655,6 @@ fn field(ui: &mut egui::Ui, label: &str, value: &mut String) {
     ui.label(label);
     ui.add(egui::TextEdit::singleline(value).desired_width(f32::INFINITY));
 }
-// Keep account identity, authentication and server trust visually distinct.
-fn provider_connection_fields(ui: &mut egui::Ui, wizard: &mut crate::onboarding::Wizard) {
-    ui.add_space(8.);
-    egui::Frame::group(ui.style()).show(ui, |ui| {
-        ui.strong("Account");
-        ui.columns(2, |columns| {
-            field(&mut columns[0], "Display name", &mut wizard.name);
-            field(&mut columns[1], "Connection ID", &mut wizard.remote);
-        });
-        ui.small("The name appears in your sidebar. The connection ID must be unique.");
-    });
-    if crate::onboarding::PROVIDERS[wizard.provider].backend != "sftp" {
-        return;
-    }
-    ui.add_space(6.);
-    egui::Frame::group(ui.style()).show(ui, |ui| {
-        ui.strong("Server");
-        ui.columns(2, |columns| {
-            field(&mut columns[0], "Server hostname", &mut wizard.host);
-            field(&mut columns[1], "SSH port", &mut wizard.port);
-        });
-        ui.columns(2, |columns| {
-            field(&mut columns[0], "Username", &mut wizard.user);
-            field(
-                &mut columns[1],
-                "Existing private key path",
-                &mut wizard.key_file,
-            );
-        });
-        ui.small("Your private key stays on this computer. Use an existing SSH key.");
-    });
-    ui.add_space(6.);
-    egui::Frame::group(ui.style()).show(ui, |ui| {
-        ui.strong("Server identity");
-        ui.label("Verified server public key");
-        ui.add(egui::TextEdit::singleline(&mut wizard.host_key)
-            .hint_text("ssh-ed25519 AAAA…")
-            .desired_width(f32::INFINITY));
-        ui.small("Paste the full public key from a trusted provider source. A fingerprint or an unverified scan is not enough.");
-    });
-}
-
 fn path_field(ui: &mut egui::Ui, label: &str, path: &mut PathBuf) {
     let mut text = path.display().to_string();
     ui.label(label);
@@ -2917,9 +2689,19 @@ impl Gui {
             || self.mount_setup.is_some()
     }
     fn setup_running(&self) -> bool {
-        self.wizard.as_ref().is_some_and(|wizard| wizard.busy)
+        self.cloud_credentials.busy() || self.wizard.as_ref().is_some_and(|wizard| wizard.busy())
+    }
+    pub(crate) fn stop_after_window_failure(&mut self) {
+        if let Some(wizard) = &self.wizard {
+            wizard.cancel();
+        }
+        self.hidden = true;
+        self.quit = false;
+        self.execution.stop();
+        self.status_cancel.store(true, Ordering::Relaxed);
     }
     pub(crate) fn poll(&mut self, ctx: &egui::Context) {
+        self.cloud_credentials.poll(ctx);
         if let Some(rx) = &self.status_refresh {
             match rx.try_recv() {
                 Ok((provider, config, result)) => {
@@ -3034,14 +2816,18 @@ impl Gui {
                 || self.editor.is_some()
                 || self.wizard.is_some()
                 || self.provision.is_some()
-                || self.mount_setup.is_some(),
+                || self.mount_setup.is_some()
+                || self.cloud_credentials.busy(),
         );
         self.workbench
             .set_notifications(self.catalog.settings.notifications);
         self.workbench.set_units(self.catalog.settings.binary_units);
         self.workbench.tick(
             ctx,
-            self.legacy_permit.is_some() || self.pending.is_some() || self.quit,
+            self.legacy_permit.is_some()
+                || self.pending.is_some()
+                || self.quit
+                || self.cloud_credentials.busy(),
         );
         self.entries.extend(self.workbench.completed());
         if self.entries.len() > 500 {
@@ -3435,6 +3221,10 @@ impl Gui {
                     .show(ui, |ui| {
                         ui.set_width(content_width);
                         ui.add_space(10.);
+                        if crate::cloud_store::waiting() {
+                            ui.group(|ui|{ui.strong("Cloud credentials are locked");ui.label("Cloud jobs wait until you unlock credentials. Existing mount processes must be stopped separately.");if ui.button("Unlock cloud credentials").clicked(){self.page=6;self.settings_section=5;}});
+                            ui.add_space(12.);
+                        }
                         let interrupted = self.workbench.recovery_count();
                         if interrupted > 0 {
                             egui::Frame::group(ui.style()).inner_margin(12.).show(ui, |ui| {
@@ -3548,121 +3338,58 @@ pub fn startup_error(message: String) -> Result<()> {
     .map_err(|e| anyhow::anyhow!("Cannot show startup error: {e}"))
 }
 
-pub fn print_status(c: &Config, json: bool) -> Result<()> {
-    let s = status(c, &AtomicBool::new(false));
-    if json {
-        println!("{}", serde_json::to_string_pretty(&s.json_report(&c.name))?);
-    } else {
-        println!("{}", c.name);
-        if let Some(capacity) = &s.capacity {
-            println!(
-                "{} total / {} used / {} available (decimal units)",
-                format_bytes(capacity.total, false),
-                format_bytes(capacity.used, false),
-                format_bytes(capacity.free, false)
-            );
-        }
-        println!(
-            "Vault: {} | Backup browser: {} | Service: {}",
-            mount_label(s.vault),
-            mount_label(s.backup),
-            s.service.as_deref().unwrap_or("Unavailable")
-        );
-        for error in &s.errors {
-            eprintln!("{error}");
-        }
-        for (_, detail) in s.checks.iter().filter(|(ok, _)| !*ok) {
-            eprintln!("Check failed: {detail}");
-        }
-    }
-    ensure!(
-        s.healthy(),
-        "One or more connection, security or tool checks failed; see the status report"
-    );
-    Ok(())
-}
-
 impl Gui {
     fn wizard_ui(&mut self, ctx: &egui::Context) {
         let Some(mut wizard) = self.wizard.take() else {
             return;
         };
-        let mut keep = true;
-        crate::dialog::window(if wizard.renewal {"Renew provider sign-in"}else{"Add storage provider"}).collapsible(false).default_width(650.).anchor(egui::Align2::CENTER_CENTER,[0.,0.]).show(ctx, |ui| {
-            let provider = crate::onboarding::PROVIDERS[wizard.provider];
-            let step_label = if !wizard.started { "1 / Choose provider" } else if wizard.step.as_ref().is_none_or(|s|!s.state.is_empty()) { "2 / Sign in and configure" } else if !wizard.verified { "3 / Check connection" } else { "4 / Connect account" };
-            ui.heading(step_label);
-            egui::ScrollArea::vertical().max_height(500.).show(ui, |ui| {
-                if !wizard.started && wizard.renewal {
-                    ui.strong(&wizard.name);
-                    ui.label(format!("Connection: {}",wizard.remote));
-                    ui.label("Renew Google Drive, OneDrive or Dropbox authorization in a private staging configuration. Sign in to the same account and drive. Only the OAuth token may change; provider settings and encrypted-drive references are preserved.");
-                    ui.label("Other providers currently require renewal through rclone. Running mounts may retain their old login until restarted after pending uploads finish.");
-                    if ui.button("Begin sign-in renewal").clicked() && let Err(e)=wizard.begin(){wizard.error=Some(format!("{e:#}"));}
-                } else if !wizard.started {
-                    let previous=wizard.provider;
-                    egui::ComboBox::from_id_salt("provider-kind").selected_text(provider.name).show_ui(ui, |ui| {
-                        for (i,p) in crate::onboarding::PROVIDERS.iter().enumerate() { ui.selectable_value(&mut wizard.provider,i,p.name); }
-                    });
-                    if previous!=wizard.provider { wizard.name=crate::onboarding::PROVIDERS[wizard.provider].name.into(); wizard.port=if wizard.name=="Hetzner Storage Box"{"23"}else{"22"}.into(); }
-                    let provider=crate::onboarding::PROVIDERS[wizard.provider];
-                    ui.label(provider.guide); ui.hyperlink_to("Provider setup guide",provider.url);
-                    provider_connection_fields(ui, &mut wizard);
-                    ui.label("The next steps use rclone's provider-specific questions. Account setup is staged privately and saved only after a successful connection check. Existing accounts are not overwritten.");
-                    if ui.button("Begin guided setup").clicked() && let Err(e)=wizard.begin() { wizard.error=Some(format!("{e:#}")); }
-                    if ui.button("Import an existing setup instead").clicked() { keep=false; self.import_provider(); }
-                } else {
-                    ui.strong(&wizard.name); if !wizard.renewal {ui.label(provider.guide);}
-                    if let Some(step)=&wizard.step {
-                        if !step.error.is_empty() { ui.colored_label(ui.visuals().error_fg_color,&step.error); }
-                        if !step.state.is_empty() {
-                            if let Some(question)=&step.option {
-                                ui.heading(question.name.replace('_'," ")); ui.label(&question.help);
-                                if question.exclusive && !question.examples.is_empty() {
-                                    for example in &question.examples { ui.radio_value(&mut wizard.answer,example.value.clone(),&example.help); }
-                                } else {
-                                    ui.add(egui::TextEdit::singleline(&mut wizard.answer).password(question.is_password||question.sensitive).desired_width(f32::INFINITY));
-                                    if !question.examples.is_empty() { ui.collapsing("Suggested values",|ui| { for example in &question.examples { if ui.button(format!("{} — {}",example.value,example.help)).clicked(){wizard.answer=example.value.clone();} } }); }
-                                }
-                                let can_continue=!wizard.busy&&(!question.required||!wizard.answer.trim().is_empty());
-                                if ui.add_enabled(can_continue,egui::Button::new("Continue")).clicked(){wizard.submit();}
-                            } else { ui.label("The provider returned no question. Cancel and retry if setup does not proceed."); }
-                        } else if !wizard.verified {
-                            ui.label("Account configuration is complete. Test read access before saving this connection.");
-                            if ui.add_enabled(!wizard.busy,egui::Button::new("Test connection")).clicked(){wizard.verify();}
-                        } else if !wizard.saved {
-                            ui.label(if wizard.renewal {"Connection verified. Save the renewed token to the existing account. Any concurrent configuration change will stop the save."}else{"Connection verified. This will save a new account in your rclone configuration and add a capacity-monitoring profile to Vaultbox."});
-                            ui.label("It will not move or encrypt files. Live file mounts and versioned backups are configured separately in the provider settings.");
-                            if wizard.renewal {
-                                ui.label("A successful connection test does not prove account identity. Choosing a different account can point existing encrypted-drive references at different storage.");
-                                ui.checkbox(&mut wizard.same_account,"I signed in to the original account and selected the original drive");
-                            }
-                            if let Some(path)=wizard.config_path.clone() {
-                                ui.label(format!("Account configuration: {}",path.display()));
-                                if ui.add_enabled(!wizard.busy && (!wizard.renewal || wizard.same_account),egui::Button::new(if wizard.renewal {"Save renewed sign-in"}else{"Save connected account"})).clicked(){wizard.save(path);}
-                            }
-                        } else if wizard.renewal {
-                            ui.label("Sign-in renewed. Your existing profiles and storage paths are unchanged. Close this window and recheck the connection.");
-                        } else {
-                            ui.label("The account has been saved. Add it to your provider sidebar.");
-                            if ui.add_enabled(!self.legacy_permit.is_some(),egui::Button::new("Add to sidebar")).clicked(){
-                                let id=wizard.audit.as_ref().map(|a|a.provider_id.clone()).unwrap_or_else(||self.catalog.next_id());let home=PathBuf::from(std::env::var_os("HOME").unwrap_or_default());let mut c=Config::defaults(&home);
-                                c.name=wizard.name.clone();c.capacity_source=CapacitySource::Rclone;c.quota_remote=format!("{}:",wizard.remote);c.vault_remote=c.quota_remote.clone();c.vault_enabled=false;c.backup_enabled=false;c.password_file=None;c.ssh_alias.clear();c.repository.clear();c.vault_mount=home.join("mnt").join(&id).join("files");c.backup_mount=home.join("mnt").join(&id).join("snapshots");
-                                let mut catalog=self.catalog.clone();catalog.active=id.clone();catalog.profiles.push(Profile{id,config:c});self.save_catalog(catalog);self.page=0;
-                            }
-                            ui.label("If you close now, the rclone account remains available for Import existing setup.");
-                        }
-                    }
-                    if wizard.busy {ui.horizontal(|ui|{ui.spinner();ui.label("Waiting for rclone or provider authorization. Complete any browser or trusted-device prompts.");});}
+        let outcome = crate::connection_ui::show(ctx, &mut wizard, self.legacy_permit.is_none());
+        if outcome.protection {
+            wizard.cancel();
+            self.page = 6;
+            self.settings_section = 5;
+            return;
+        }
+        if outcome.import {
+            self.import_provider();
+            return;
+        }
+        if outcome.add {
+            let id = match wizard
+                .audit
+                .as_ref()
+                .map(|a| Ok(a.provider_id.clone()))
+                .unwrap_or_else(|| self.catalog.next_id())
+            {
+                Ok(id) => id,
+                Err(error) => {
+                    wizard.error = Some(error.to_string());
+                    self.wizard = Some(wizard);
+                    return;
                 }
-                if let Some(error)=&wizard.error { ui.colored_label(ui.visuals().error_fg_color,error); }
-                if let Some(error)=&self.error {ui.colored_label(ui.visuals().error_fg_color,error);}
-            });
-            ui.separator();
-            if ui.add_enabled(!wizard.saving, egui::Button::new(if wizard.saved {"Close"}else{"Cancel setup"})).clicked(){keep=false;}
-            if wizard.saving { ui.small("Saving account configuration. Wait for the result before closing setup."); }
-        });
-        if keep {
+            };
+            let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+            let mut c = Config::defaults(&home);
+            c.name = wizard.name.clone();
+            c.capacity_source = CapacitySource::Rclone;
+            c.quota_remote = format!("{}:", wizard.remote);
+            c.vault_remote = c.quota_remote.clone();
+            c.vault_enabled = false;
+            c.backup_enabled = false;
+            c.password_file = None;
+            c.ssh_alias.clear();
+            c.repository.clear();
+            c.vault_mount = home.join("mnt").join(&id).join("files");
+            c.backup_mount = home.join("mnt").join(&id).join("snapshots");
+            let mut catalog = self.catalog.clone();
+            catalog.active = id.clone();
+            if !catalog.profiles.iter().any(|p| p.id == id) {
+                catalog.profiles.push(Profile { id, config: c });
+            }
+            self.save_catalog(catalog);
+            self.page = 0;
+        }
+        if !outcome.close {
             self.wizard = Some(wizard);
         }
     }
@@ -3721,6 +3448,7 @@ impl Gui {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
     fn worker(dir: &Path) -> Worker {
         let config = Config::defaults(dir);
         fs::create_dir_all(&config.backup_mount).unwrap();
@@ -3733,6 +3461,7 @@ mod tests {
             revision: None,
             history: dir.join("history"),
             mount: None,
+            mount_key: None,
             tx,
             cancel: Arc::new(AtomicBool::new(false)),
         }

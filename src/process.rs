@@ -31,6 +31,45 @@ impl fmt::Display for Failure {
 }
 impl std::error::Error for Failure {}
 
+// A descendant may detach from the process group while retaining stdout.
+// Polling the pipe keeps reader shutdown bounded even in that case.
+struct Pipe<R> {
+    inner: R,
+    finished: Arc<AtomicBool>,
+    draining: Option<Instant>,
+}
+impl<R: Read + std::os::fd::AsRawFd> Read for Pipe<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        loop {
+            if self.finished.load(Ordering::Relaxed) {
+                let start = self.draining.get_or_insert_with(Instant::now);
+                if start.elapsed() > Duration::from_secs(1) {
+                    return Err(std::io::Error::other(
+                        "A tool helper retained its output pipe after exit",
+                    ));
+                }
+            }
+            let mut fd = libc::pollfd {
+                fd: self.inner.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let ready = unsafe { libc::poll(&mut fd, 1, 50) };
+            if ready > 0 {
+                return self.inner.read(buffer);
+            }
+            if ready < 0 {
+                let error = std::io::Error::last_os_error();
+                if error.kind() != std::io::ErrorKind::Interrupted {
+                    return Err(error);
+                }
+            }
+            if ready == 0 && self.finished.load(Ordering::Relaxed) {
+                return Ok(0);
+            }
+        }
+    }
+}
 pub fn run(
     cmd: &mut Command,
     timeout: Duration,
@@ -67,6 +106,7 @@ fn execute(
         !cancel.load(Ordering::Relaxed),
         "Operation cancelled before starting"
     );
+    let _cloud_key = crate::cloud_store::prepare(cmd, cancel)?;
     let program = cmd.get_program().to_string_lossy().into_owned();
     let secret = diagnostic_password(cmd, std::env::var_os("RESTIC_PASSWORD"));
     cmd.process_group(0)
@@ -77,47 +117,69 @@ fn execute(
         format!("Cannot start {program}. Check that it is installed and executable.")
     })?;
     let output = Arc::new(output);
+    let finished = Arc::new(AtomicBool::new(false));
     let out = reader(
-        child.stdout.take().unwrap(),
+        Pipe {
+            inner: child.stdout.take().unwrap(),
+            finished: finished.clone(),
+            draining: None,
+        },
         full,
         !full,
         output.clone(),
         secret.clone(),
     );
-    let err = reader(child.stderr.take().unwrap(), false, true, output, secret);
+    let err = reader(
+        Pipe {
+            inner: child.stderr.take().unwrap(),
+            finished: finished.clone(),
+            draining: None,
+        },
+        false,
+        true,
+        output,
+        secret,
+    );
     let started = Instant::now();
     let mut stopping = None;
-    let status = loop {
-        if let Some(status) = child.try_wait()? {
-            break status;
-        }
-        if stopping.is_none() && (cancel.load(Ordering::Relaxed) || started.elapsed() >= timeout) {
-            stopping = Some((Instant::now(), cancel.load(Ordering::Relaxed)));
-            unsafe {
-                libc::kill(-(child.id() as i32), libc::SIGINT);
+    let status = (|| -> Result<std::process::ExitStatus> {
+        Ok(loop {
+            if let Some(status) = child.try_wait()? {
+                break status;
             }
-        }
-        if stopping
-            .as_ref()
-            .is_some_and(|(when, _)| when.elapsed() >= Duration::from_secs(8))
-        {
-            unsafe {
-                libc::kill(-(child.id() as i32), libc::SIGKILL);
+            if stopping.is_none()
+                && (cancel.load(Ordering::Relaxed) || started.elapsed() >= timeout)
+            {
+                stopping = Some((Instant::now(), cancel.load(Ordering::Relaxed)));
+                unsafe {
+                    libc::kill(-(child.id() as i32), libc::SIGINT);
+                }
             }
-            break child.wait()?;
-        }
-        thread::sleep(Duration::from_millis(40));
-    };
+            if stopping
+                .as_ref()
+                .is_some_and(|(when, _)| when.elapsed() >= Duration::from_secs(8))
+            {
+                unsafe {
+                    libc::kill(-(child.id() as i32), libc::SIGKILL);
+                }
+                break child.wait()?;
+            }
+            thread::sleep(Duration::from_millis(40));
+        })
+    })();
     // All commands run in a dedicated group. Reap leftover helpers so output readers cannot hang.
     unsafe {
         libc::kill(-(child.id() as i32), libc::SIGKILL);
     }
+    let _ = child.wait();
+    finished.store(true, Ordering::Relaxed);
     let out = out
         .join()
         .map_err(|_| anyhow::anyhow!("Command output reader stopped unexpectedly"))?;
     let err = err
         .join()
         .map_err(|_| anyhow::anyhow!("Command error reader stopped unexpectedly"))?;
+    let status = status?;
     if let Some((_, cancelled)) = stopping {
         bail!(
             "{program}: {}. Partial output may remain; review the job before retrying. Repository locks are never forcibly removed.",
@@ -247,6 +309,20 @@ fn reader(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn detached_helper_cannot_hold_command_output_open_forever() {
+        let d = tempfile::tempdir().unwrap();
+        let pid_file = d.path().join("pid");
+        let start = Instant::now();
+        let result=run(Command::new("sh").args(["-c", "setsid sh -c 'echo $$ > \"$PID_FILE\"; exec sleep 30' & while [ ! -s \"$PID_FILE\" ]; do sleep 0.01; done"]).env("PID_FILE",&pid_file),Duration::from_secs(2),&AtomicBool::new(false),|_| {});
+        if let Ok(pid) = std::fs::read_to_string(&pid_file) {
+            unsafe {
+                libc::kill(pid.trim().parse().unwrap(), libc::SIGKILL);
+            }
+        }
+        assert!(result.is_ok(), "{result:?}");
+        assert!(start.elapsed() < Duration::from_secs(3));
+    }
     #[test]
     fn inherited_password_is_redacted_by_actual_command_runner() {
         const MARKER: &str = "VAULTBOX_TEST_INHERITED_PASSWORD_CHILD";

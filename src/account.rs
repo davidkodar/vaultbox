@@ -1,49 +1,16 @@
 //! Staged OAuth renewal with option-preserving, conflict-checked replacement.
 use anyhow::{Context, Result, ensure};
-use std::{collections::BTreeMap, fs, io::Write, os::unix::fs::PermissionsExt, path::Path};
+use std::{collections::BTreeMap, fs, path::Path};
 use zeroize::Zeroizing;
 fn bounds(text: &str, name: &str) -> Result<(usize, usize)> {
-    ensure!(crate::onboarding::valid_name(name), "Invalid account name");
-    let header = format!("[{name}]");
-    let mut offset = 0;
-    let mut start = None;
-    let mut end = text.len();
-    for line in text.split_inclusive('\n') {
-        let trimmed = line.trim();
-        if trimmed.starts_with('[') {
-            if trimmed == header {
-                ensure!(start.is_none(), "Duplicate account sections");
-                start = Some(offset);
-            } else if start.is_some() && end == text.len() {
-                end = offset;
-            }
-        }
-        offset += line.len();
-    }
-    Ok((
-        start.context("Account was not found in rclone configuration")?,
-        end,
-    ))
+    crate::rclone_document::Document::parse(text)?.bounds(name)
 }
-fn values(section: &str) -> Result<BTreeMap<String, String>> {
-    let mut values = BTreeMap::new();
-    for line in section
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty() && !l.starts_with(['#', ';', '[']))
-    {
-        let (key, value) = line
-            .split_once('=')
-            .context("Unrecognized account configuration line")?;
-        ensure!(
-            values
-                .insert(key.trim().into(), value.trim().into())
-                .is_none(),
-            "Duplicate account option"
-        );
-    }
-    Ok(values)
+fn values(text: &str) -> Result<BTreeMap<&str, &str>> {
+    let document = crate::rclone_document::Document::parse(text)?;
+    ensure!(document.sections.len() == 1, "Expected exactly one account");
+    Ok(document.sections.values().next().unwrap().clone())
 }
+
 pub fn renewal_supported(backend: &str) -> bool {
     matches!(backend, "drive" | "onedrive" | "dropbox")
 }
@@ -54,34 +21,20 @@ pub fn backend_types(target: &Path) -> Result<BTreeMap<String, String>> {
         fs::symlink_metadata(target)?.is_file(),
         "Account configuration must be a regular file, not a symlink"
     );
-    let text = Zeroizing::new(fs::read_to_string(target)?);
+    let text = crate::rclone_document::read(target)?.context("Missing account configuration")?;
     ensure!(
         !text.contains("RCLONE_ENCRYPT_V"),
         "Provider types cannot be inspected in an encrypted rclone configuration"
     );
+    let document = crate::rclone_document::Document::parse(&text)?;
     let mut types = BTreeMap::new();
-    for line in text.lines().map(str::trim) {
-        if let Some(name) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-            let (a, b) = bounds(&text, name)?;
-            let mut kind = None;
-            for raw in text[a..b].lines().map(str::trim) {
-                if raw.starts_with(['#', ';']) {
-                    continue;
-                }
-                if let Some((key, value)) = raw.split_once('=')
-                    && key.trim() == "type"
-                {
-                    ensure!(kind.is_none(), "Duplicate provider type");
-                    kind = Some(value.trim());
-                }
-            }
-            if let Some(kind) = kind {
-                ensure!(
-                    !kind.is_empty() && kind.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'),
-                    "Invalid provider type"
-                );
-                types.insert(name.into(), kind.into());
-            }
+    for (name, values) in &document.sections {
+        if let Some(kind) = values.get("type") {
+            ensure!(
+                !kind.is_empty() && kind.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'),
+                "Invalid provider type"
+            );
+            types.insert(name.to_string(), kind.to_string());
         }
     }
     Ok(types)
@@ -92,7 +45,8 @@ pub fn stage(target: &Path, name: &str) -> Result<(Zeroizing<String>, Zeroizing<
         fs::symlink_metadata(target)?.is_file(),
         "Account configuration must be a regular file, not a symlink"
     );
-    let original = Zeroizing::new(fs::read_to_string(target)?);
+    let original =
+        crate::rclone_document::read(target)?.context("Missing account configuration")?;
     ensure!(
         !original.contains("RCLONE_ENCRYPT_V"),
         "Renewal of encrypted rclone configurations is not supported; use rclone directly"
@@ -109,7 +63,7 @@ pub fn stage(target: &Path, name: &str) -> Result<(Zeroizing<String>, Zeroizing<
     Ok((original, section))
 }
 pub fn save(stage: &Path, target: &Path, name: &str, original: &str) -> Result<()> {
-    let staged = Zeroizing::new(fs::read_to_string(stage)?);
+    let staged = crate::rclone_document::read(stage)?.context("Missing staged configuration")?;
     let (a, b) = bounds(original, name)?;
     let (c, d) = bounds(&staged, name)?;
     ensure!(
@@ -134,26 +88,17 @@ pub fn save(stage: &Path, target: &Path, name: &str, original: &str) -> Result<(
         fs::symlink_metadata(target)?.is_file(),
         "Account configuration is no longer a regular file"
     );
-    let current = Zeroizing::new(fs::read_to_string(target)?);
+    let current = crate::rclone_document::read(target)?.context("Missing account configuration")?;
     ensure!(
         current.as_str() == original,
         "Rclone configuration changed during sign-in. Nothing was saved; restart renewal"
     );
-    let parent = target.parent().context("Missing configuration directory")?;
-    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
-    temp.as_file()
-        .set_permissions(fs::Permissions::from_mode(0o600))?;
-    temp.write_all(&original.as_bytes()[..a])?;
-    temp.write_all(staged.as_bytes())?;
-    temp.write_all(b"\n")?;
-    temp.write_all(&original.as_bytes()[b..])?;
-    temp.as_file().sync_all()?;
-    ensure!(
-        Zeroizing::new(fs::read_to_string(target)?).as_str() == original,
-        "Configuration changed while saving"
-    );
-    temp.persist(target)?;
-    fs::File::open(parent)?.sync_all()?;
+    let mut replacement = Zeroizing::new(String::new());
+    replacement.push_str(&original[..a]);
+    replacement.push_str(&staged);
+    replacement.push('\n');
+    replacement.push_str(&original[b..]);
+    crate::rclone_document::replace(target, Some(original), &replacement)?;
     Ok(())
 }
 #[cfg(test)]

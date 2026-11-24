@@ -65,7 +65,19 @@ impl Access {
                 Ok(Completed { value, warning })
             }
             Err(error) => {
-                self.credentials.reject(&self.repository);
+                // Only a typed restic authentication failure invalidates a credential.
+                // Network errors, cancellation and local filesystem failures do not.
+                if error
+                    .downcast_ref::<crate::process::Failure>()
+                    .is_some_and(|failure| {
+                        std::path::Path::new(&failure.program)
+                            .file_name()
+                            .is_some_and(|p| p == "restic")
+                            && failure.code == Some(12)
+                    })
+                {
+                    self.credentials.reject(&self.repository);
+                }
                 Err(error)
             }
         }
@@ -135,6 +147,39 @@ mod tests {
             .run(&cancel, |_| Ok(()))
             .unwrap();
         assert!(!credentials.unlocked("repo"));
+    }
+    #[test]
+    fn unrelated_failures_preserve_credentials_but_authentication_rejection_does_not() {
+        let d = tempfile::tempdir().unwrap();
+        let credentials = Credentials::new(d.path().join("credentials.json"));
+        let cancel = AtomicBool::new(false);
+        Access::prepare(&credentials, "repo", "secret".into(), Retention::Session)
+            .run(&cancel, |_| Ok(()))
+            .unwrap();
+        for code in [1, 3, 10, 11, 130] {
+            let error = Access::prepare(&credentials, "repo", String::new(), Retention::Session)
+                .run::<()>(&cancel, |_| {
+                    Err(crate::process::Failure {
+                        program: "restic".into(),
+                        code: Some(code),
+                        detail: "operation failed".into(),
+                    }
+                    .into())
+                });
+            assert!(error.is_err());
+            assert!(credentials.available("repo"));
+        }
+        let error = Access::prepare(&credentials, "repo", String::new(), Retention::Session)
+            .run::<()>(&cancel, |_| {
+                Err(crate::process::Failure {
+                    program: "restic".into(),
+                    code: Some(12),
+                    detail: "wrong password".into(),
+                }
+                .into())
+            });
+        assert!(error.is_err());
+        assert!(!credentials.available("repo"));
     }
     #[test]
     fn typed_password_overrides_configured_sources_without_entering_argv() {

@@ -19,6 +19,7 @@ use zeroize::Zeroizing;
 pub(crate) enum Message {
     Update(Update),
     CredentialWarning(String),
+    CloudLocked,
     Done(Result<Output, String>),
 }
 pub enum Event {
@@ -31,6 +32,14 @@ pub enum Event {
         persisted: bool,
     },
 }
+struct Commit {
+    journal: Journal,
+    job: Job,
+    output: Option<Output>,
+    entry: Option<history::Entry>,
+    persisted: bool,
+    warnings: Vec<String>,
+}
 pub struct Runtime {
     journal: Journal,
     path: PathBuf,
@@ -38,10 +47,16 @@ pub struct Runtime {
     error: Option<String>,
     running: Option<String>,
     rx: Option<Receiver<Message>>,
+    worker: Option<thread::JoinHandle<()>>,
+    finishing: Option<Receiver<Commit>>,
+    commit_worker: Option<thread::JoinHandle<()>>,
     cancel: Arc<AtomicBool>,
     _lock: Option<std::fs::File>,
     execution: Execution,
     permit: Option<Permit>,
+}
+pub fn uses_cloud(job: &Job) -> bool {
+    !job.task.needs_password() || job.config.repository.starts_with("rclone:")
 }
 impl Runtime {
     pub fn new(path: PathBuf) -> Self {
@@ -89,6 +104,9 @@ impl Runtime {
             error,
             running: None,
             rx: None,
+            worker: None,
+            finishing: None,
+            commit_worker: None,
             cancel: Arc::new(AtomicBool::new(false)),
             _lock: lock,
             execution: Execution::default(),
@@ -105,7 +123,7 @@ impl Runtime {
         self.running.is_some()
     }
     pub fn active(&self) -> bool {
-        self.journal.jobs.iter().any(|j| j.state.unfinished())
+        self.running() || self.journal.jobs.iter().any(|j| j.state.unfinished())
     }
     pub fn execution(&self) -> Execution {
         self.execution.clone()
@@ -117,6 +135,9 @@ impl Runtime {
         self.cancel.store(true, Ordering::Relaxed);
     }
     pub fn cancel(&mut self, id: &str) {
+        if self.finishing.is_some() {
+            return;
+        }
         if self.running.as_deref() == Some(id) {
             self.request_cancel();
             return;
@@ -169,6 +190,11 @@ impl Runtime {
         }
     }
     pub fn enqueue_source(&mut self, p: &Profile, task: Task, automatic: bool) -> bool {
+        if self.finishing.is_some() {
+            self.error =
+                Some("The previous job is saving its result. Retry when it has finished.".into());
+            return false;
+        }
         if self.blocked {
             return false;
         }
@@ -209,6 +235,9 @@ impl Runtime {
         })
     }
     pub fn acknowledge_recovery(&mut self, id: &str) {
+        if self.finishing.is_some() {
+            return;
+        }
         if let Some(index) = self
             .journal
             .jobs
@@ -236,7 +265,7 @@ impl Runtime {
             return;
         };
         let job = &self.journal.jobs[index];
-        if job.state != State::Queued {
+        if job.state != State::Queued || (crate::cloud_store::waiting() && uses_cloud(job)) {
             return;
         }
         let Some(permit) = self.execution.acquire(self.cancel.clone(), false) else {
@@ -269,7 +298,15 @@ impl Runtime {
                 retention,
             )
         });
-        thread::spawn(move || {
+        self.worker = Some(thread::spawn(move || {
+            if uses_cloud(&job)
+                && crate::cloud_store::enabled()
+                && crate::cloud_store::key(&cancel).is_err()
+            {
+                let _ = tx.send(Message::CloudLocked);
+                wake();
+                return;
+            }
             let updates = tx.clone();
             let repaint = wake.clone();
             let execute = |password: &str| {
@@ -300,9 +337,37 @@ impl Runtime {
             .map_err(|e| format!("{e:#}"));
             let _ = tx.send(Message::Done(result));
             wake();
-        });
+        }));
     }
     pub fn poll(&mut self) -> Vec<Event> {
+        if let Some(rx) = &self.finishing {
+            match rx.try_recv() {
+                Ok(commit) => {
+                    self.finishing = None;
+                    self.journal = commit.journal;
+                    self.blocked |= !commit.persisted;
+                    self.running = None;
+                    self.permit = None;
+                    let mut events: Vec<_> =
+                        commit.warnings.into_iter().map(Event::Warning).collect();
+                    events.push(Event::Finished {
+                        job: Box::new(commit.job),
+                        output: commit.output,
+                        entry: commit.entry.map(Box::new),
+                        persisted: commit.persisted,
+                    });
+                    return events;
+                }
+                Err(mpsc::TryRecvError::Empty) => return Vec::new(),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.finishing = None;
+                    self.blocked = true;
+                    self.running = None;
+                    self.permit = None;
+                    return vec![Event::Warning("The persistence worker stopped. Jobs are blocked; restart to review interrupted work.".into())];
+                }
+            }
+        }
         let mut messages = Vec::new();
         if let Some(rx) = &self.rx {
             for _ in 0..128 {
@@ -311,7 +376,9 @@ impl Runtime {
                     Err(mpsc::TryRecvError::Empty) => break,
                     Err(mpsc::TryRecvError::Disconnected) => {
                         if self.running.is_some()
-                            && !messages.iter().any(|m| matches!(m, Message::Done(_)))
+                            && !messages
+                                .iter()
+                                .any(|m| matches!(m, Message::Done(_) | Message::CloudLocked))
                         {
                             messages.push(Message::Done(Err("The job worker stopped unexpectedly. Inspect partial output before trying again.".into())));
                         }
@@ -336,7 +403,27 @@ impl Runtime {
                 Message::Update(Update::Progress(progress)) => {
                     self.journal.jobs[index].progress = Some(progress)
                 }
+                Message::CloudLocked => {
+                    let job = &mut self.journal.jobs[index];
+                    job.state = if self.cancel.load(Ordering::Relaxed) {
+                        State::Cancelled
+                    } else {
+                        State::Queued
+                    };
+                    job.started = None;
+                    job.finished = None;
+                    job.detail = format!(
+                        "{}. Open Settings → Credentials; this job resumes after unlock.",
+                        crate::cloud_store::WAITING
+                    );
+                    self.running = None;
+                    self.permit = None;
+                    self.rx = None;
+                    self.save();
+                    events.push(Event::Warning(crate::cloud_store::WAITING.into()));
+                }
                 Message::Done(result) => {
+                    let previous = self.journal.jobs[index].clone();
                     let job = &mut self.journal.jobs[index];
                     job.finished = Some(history::now());
                     let output = match result {
@@ -387,25 +474,43 @@ impl Runtime {
                                 as f64,
                             detail: job.detail.chars().take(4000).collect(),
                         });
-                    // Admission remains occupied until completion is durably recorded.
-                    let persisted = self.save();
-                    if let Some(entry) = &entry
-                        && let Err(error) =
-                            history::append(&self.path.with_file_name("history.jsonl"), entry)
-                    {
-                        events.push(Event::Warning(format!(
-                            "Job finished, but Activity could not be saved: {error:#}"
-                        )));
-                    }
-                    self.running = None;
+                    // Keep admission until durable completion, but never wait on
+                    // fsync or the Activity lock from the rendering thread.
+                    let mut journal = self.journal.clone();
+                    self.journal.jobs[index] = previous;
+                    self.journal.jobs[index].detail = "Saving operation result…".into();
+                    let path = self.path.clone();
+                    let (tx, rx) = mpsc::channel();
+                    self.finishing = Some(rx);
                     self.rx = None;
-                    self.permit = None;
-                    events.push(Event::Finished {
-                        job: Box::new(job),
-                        output,
-                        entry: entry.map(Box::new),
-                        persisted,
-                    });
+                    self.commit_worker = Some(thread::spawn(move || {
+                        let mut warnings = Vec::new();
+                        let persisted = match journal.save(&path) {
+                            Ok(()) => true,
+                            Err(error) => {
+                                warnings.push(format!(
+                                    "Cannot save job journal: {error:#}. New jobs are stopped."
+                                ));
+                                false
+                            }
+                        };
+                        if let Some(entry) = &entry
+                            && let Err(error) =
+                                history::append(&path.with_file_name("history.jsonl"), entry)
+                        {
+                            warnings.push(format!(
+                                "Job finished, but Activity could not be saved: {error:#}"
+                            ));
+                        }
+                        let _ = tx.send(Commit {
+                            journal,
+                            job,
+                            output,
+                            entry,
+                            persisted,
+                            warnings,
+                        });
+                    }));
                 }
             }
         }
@@ -450,6 +555,16 @@ impl Runtime {
 impl Drop for Runtime {
     fn drop(&mut self) {
         self.request_cancel();
+        // Disconnect bounded channels before joining: an abandoned UI must not
+        // leave its worker blocked while holding storage ownership.
+        self.rx.take();
+        self.finishing.take();
+        if let Some(worker) = self.commit_worker.take() {
+            let _ = worker.join();
+        }
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
         if let Some(lock) = &self._lock {
             use std::os::fd::AsRawFd;
             // Forked command children may briefly inherit the descriptor before exec.
@@ -465,6 +580,114 @@ impl Drop for Runtime {
 mod tests {
     use super::*;
     use crate::credentials::{Credentials, Retention};
+    #[test]
+    fn locked_cloud_preflight_preserves_queue_without_recording_a_failed_operation() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("jobs.json");
+        let mut runtime = Runtime::new(path.clone());
+        let profile = Profile {
+            id: "fixture".into(),
+            config: vaultbox::Config::defaults(d.path()),
+        };
+        assert!(runtime.enqueue_source(
+            &profile,
+            Task::List {
+                directory: String::new()
+            },
+            false
+        ));
+        runtime.running = Some(runtime.jobs()[0].id.clone());
+        runtime.journal.jobs[0].state = State::Running;
+        let (tx, rx) = mpsc::channel();
+        runtime.rx = Some(rx);
+        tx.send(Message::CloudLocked).unwrap();
+        drop(tx);
+        let events = runtime.poll();
+        assert!(!runtime.running());
+        assert_eq!(runtime.jobs()[0].state, State::Queued);
+        assert!(
+            runtime.jobs()[0]
+                .detail
+                .contains(crate::cloud_store::WAITING)
+        );
+        assert!(!events.iter().any(|e| matches!(e, Event::Finished { .. })));
+        let saved: Journal =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved.jobs[0].state, State::Queued);
+        assert_eq!(
+            Journal::load(&path).unwrap().jobs[0].state,
+            State::Interrupted
+        );
+    }
+    #[test]
+    fn completion_persistence_does_not_block_poll_or_release_admission_early() {
+        use std::os::fd::AsRawFd;
+        use std::time::{Duration, Instant};
+        let d = tempfile::tempdir().unwrap();
+        let mut runtime = Runtime::new(d.path().join("jobs.json"));
+        let profile = Profile {
+            id: "fixture".into(),
+            config: vaultbox::Config::defaults(d.path()),
+        };
+        assert!(runtime.enqueue_source(
+            &profile,
+            Task::Backup {
+                folders: vec![d.path().into()],
+                tag: None
+            },
+            false
+        ));
+        let id = runtime.jobs()[0].id.clone();
+        runtime.running = Some(id);
+        runtime.permit = runtime.execution.acquire(runtime.cancel.clone(), false);
+        let lock = std::fs::File::create(d.path().join("history.history-lock")).unwrap();
+        assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) }, 0);
+        let (tx, rx) = mpsc::channel();
+        runtime.rx = Some(rx);
+        tx.send(Message::Done(Ok(Output::Completed(
+            "fixture complete".into(),
+        ))))
+        .unwrap();
+        let start = Instant::now();
+        runtime.poll();
+        runtime.poll();
+        assert!(start.elapsed() < Duration::from_millis(500));
+        assert!(runtime.running());
+        assert!(
+            runtime
+                .execution
+                .acquire(Arc::new(AtomicBool::new(false)), false)
+                .is_none()
+        );
+        assert!(!runtime.enqueue_source(&profile, Task::Snapshots, false));
+        drop(lock);
+        let until = Instant::now() + Duration::from_secs(3);
+        let mut finished = false;
+        while Instant::now() < until {
+            finished |= runtime.poll().iter().any(|e| {
+                matches!(
+                    e,
+                    Event::Finished {
+                        persisted: true,
+                        ..
+                    }
+                )
+            });
+            if finished {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(finished);
+        assert!(!runtime.running());
+        assert!(
+            runtime
+                .execution
+                .acquire(Arc::new(AtomicBool::new(false)), false)
+                .is_some()
+        );
+        assert_eq!(runtime.jobs().len(), 1);
+    }
     #[test]
     fn dropping_owner_releases_inherited_lock_descriptors() {
         use std::os::fd::{AsRawFd, FromRawFd};

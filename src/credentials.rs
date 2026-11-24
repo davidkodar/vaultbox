@@ -217,6 +217,20 @@ fn keyring(
         cancel,
     )
 }
+pub fn cloud_keyring(
+    verb: &str,
+    store: &str,
+    secret: Option<&str>,
+    cancel: &AtomicBool,
+) -> Result<Zeroizing<String>> {
+    keyring_command(
+        std::ffi::OsStr::new("secret-tool"),
+        verb,
+        &format!("cloud-store:{store}"),
+        secret,
+        cancel,
+    )
+}
 fn keyring_command(
     program: &std::ffi::OsStr,
     verb: &str,
@@ -243,61 +257,108 @@ fn keyring_command(
     let mut cmd = Command::new(program);
     cmd.arg(verb);
     if verb == "store" {
-        cmd.arg("--label=Vaultbox backup repository");
+        cmd.arg(if repo.starts_with("cloud-store:") {
+            "--label=Vaultbox cloud credential encryption key"
+        } else {
+            "--label=Vaultbox backup repository"
+        });
     }
     cmd.args(["application", "vaultbox", "repository", repo])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
+    use std::os::{fd::AsRawFd, unix::process::CommandExt};
+    cmd.process_group(0);
     let mut child = cmd.spawn().context("Desktop keyring is unavailable. Install secret-tool (libsecret) and enable a Secret Service wallet.")?;
-    let output = child.stdout.take().unwrap();
-    let reader = thread::spawn(move || {
-        let mut bytes = Zeroizing::new(Vec::new());
-        let result = output.take(32769).read_to_end(&mut bytes);
-        (result, bytes)
-    });
-    if let Some(secret) = encoded {
-        if child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(secret.as_bytes())
-            .is_err()
-        {
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = reader.join();
-            bail!("Could not send the password to the desktop keyring.");
-        }
-    } else {
-        drop(child.stdin.take());
-    }
-    let start = Instant::now();
-    let status = loop {
-        if cancel.load(Ordering::Relaxed) || start.elapsed() > Duration::from_secs(60) {
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = reader.join();
-            bail!(
-                "Keyring access was cancelled or timed out. Unlock the desktop wallet and retry."
+    let result = (|| -> Result<(std::process::ExitStatus, Zeroizing<Vec<u8>>)> {
+        let mut output = child.stdout.take().unwrap();
+        let mut input = child.stdin.take();
+        for fd in [output.as_raw_fd(), input.as_ref().unwrap().as_raw_fd()] {
+            let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+            ensure!(
+                flags >= 0
+                    && unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } >= 0,
+                "Cannot configure cancellable keyring transport"
             );
         }
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => thread::sleep(Duration::from_millis(25)),
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = reader.join();
-                bail!("Cannot monitor desktop keyring access.");
+        let start = Instant::now();
+        let payload = encoded.as_ref().map(|s| s.as_bytes()).unwrap_or_default();
+        let mut written = 0;
+        let mut bytes = Zeroizing::new(Vec::new());
+        loop {
+            ensure!(
+                !cancel.load(Ordering::Relaxed) && start.elapsed() < Duration::from_secs(60),
+                "Keyring access was cancelled or timed out. Unlock the desktop wallet and retry."
+            );
+            if written == payload.len() {
+                input.take();
             }
+            if let Some(input) = &mut input {
+                match input.write(&payload[written..]) {
+                    Ok(0) => bail!("Could not send the password to the desktop keyring"),
+                    Ok(count) => written += count,
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                        ) => {}
+                    Err(_) => bail!("Could not send the password to the desktop keyring"),
+                }
+            }
+            let mut buffer = Zeroizing::new([0u8; 4096]);
+            loop {
+                match output.read(&mut *buffer) {
+                    Ok(0) => break,
+                    Ok(count) => {
+                        bytes.extend_from_slice(&buffer[..count]);
+                        ensure!(
+                            bytes.len() <= 32768,
+                            "Keyring response exceeds the supported size"
+                        );
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => bail!("Keyring response failed"),
+                }
+            }
+            if let Some(status) = child
+                .try_wait()
+                .context("Cannot monitor desktop keyring access")?
+            {
+                // Drain bytes already written by the child, without waiting for
+                // inherited pipes held by a wallet helper.
+                loop {
+                    match output.read(&mut *buffer) {
+                        Ok(0) => break,
+                        Ok(count) => {
+                            bytes.extend_from_slice(&buffer[..count]);
+                            ensure!(
+                                bytes.len() <= 32768,
+                                "Keyring response exceeds the supported size"
+                            );
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => bail!("Keyring response failed"),
+                    }
+                }
+                ensure!(
+                    written == payload.len(),
+                    "Desktop keyring did not accept the complete password"
+                );
+                return Ok((status, bytes));
+            }
+            thread::sleep(Duration::from_millis(25));
         }
-    };
-    let (read, bytes) = reader
-        .join()
-        .map_err(|_| anyhow::anyhow!("Keyring response failed"))?;
+    })();
+    // Close the dedicated helper group on success, cancellation and every error.
+    unsafe {
+        libc::kill(-(child.id() as i32), libc::SIGKILL);
+    }
+    let _ = child.wait();
+    let (status, bytes) = result?;
     ensure!(
-        status.success() && read.is_ok() && bytes.len() <= 32768,
+        status.success(),
         "Desktop keyring access failed. Unlock your wallet, or enter the backup password again."
     );
     let mut value = Zeroizing::new(
@@ -339,6 +400,32 @@ fn keyring_command(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn wallet_backpressure_remains_cancellable() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let program = d.path().join("wallet");
+        std::fs::write(&program, "#!/bin/sh\nsleep 30\n").unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let stop = cancel.clone();
+        let signal = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(150));
+            stop.store(true, Ordering::Relaxed);
+        });
+        let start = Instant::now();
+        let error = keyring_command(
+            program.as_os_str(),
+            "store",
+            "fixture",
+            Some(&"x".repeat(4096)),
+            &cancel,
+        )
+        .unwrap_err();
+        signal.join().unwrap();
+        assert!(start.elapsed() < Duration::from_secs(3));
+        assert!(error.to_string().contains("cancelled"));
+    }
     #[test]
     fn keyring_transport_preserves_password_and_redacts_failures() {
         use std::os::unix::fs::PermissionsExt;

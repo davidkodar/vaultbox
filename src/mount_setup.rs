@@ -261,8 +261,14 @@ impl Setup {
             (1..=1024).contains(&self.cache_gib),
             "Cache limit must be between 1 and 1024 GiB"
         );
+        let cloud_arg = crate::cloud_store::service_password_command(&self.rclone_config)?
+            .map(|command| {
+                quote(&command).map(|q| format!(" --password-command {q} --ask-password=false"))
+            })
+            .transpose()?
+            .unwrap_or_default();
         Ok(format!(
-            "# Created by Vaultbox; existing units are never overwritten.\n[Unit]\nDescription=Vaultbox encrypted drive\nWants=network-online.target\nAfter=network-online.target\n\n[Service]\nType=notify\nUMask=0077\nExecStart={} mount {} {} --config {} --vfs-cache-mode writes --vfs-cache-max-size {}Gi --dir-cache-time 5m --rc --rc-no-auth --rc-addr \"unix://%t/{}\"\nRestart=on-failure\nRestartSec=10\nTimeoutStopSec=120\n\n[Install]\nWantedBy=default.target\n",
+            "# Created by Vaultbox; existing units are never overwritten.\n[Unit]\nDescription=Vaultbox encrypted drive\nWants=network-online.target\nAfter=network-online.target\n\n[Service]\nType=notify\nUMask=0077\nExecStart={} mount {} {} --config {}{cloud_arg} --vfs-cache-mode writes --vfs-cache-max-size {}Gi --dir-cache-time 5m --rc --rc-no-auth --rc-addr \"unix://%t/{}\"\nRestart=on-failure\nRestartSec=10\nTimeoutStopSec=120\n\n[Install]\nWantedBy=default.target\n",
             path_arg(&self.executable)?,
             quote(&self.config.vault_remote)?,
             path_arg(&self.config.vault_mount)?,

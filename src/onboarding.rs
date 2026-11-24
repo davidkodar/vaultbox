@@ -24,6 +24,46 @@ pub struct Provider {
     pub guide: &'static str,
     pub url: &'static str,
 }
+impl Provider {
+    pub fn oauth(self) -> bool {
+        matches!(self.backend, "drive" | "onedrive" | "dropbox")
+    }
+    fn parameters(self, read_only: bool, renewal: bool) -> Value {
+        let mut params = json!({});
+        if self.oauth() {
+            params["config_is_local"] = json!(true);
+            if !renewal && self.backend == "drive" {
+                params["scope"] = json!(if read_only { "drive.readonly" } else { "drive" });
+            }
+        }
+        params
+    }
+    pub fn authorization(self) -> &'static str {
+        match self.backend {
+            "drive" | "onedrive" | "dropbox" => "Browser sign-in",
+            "sftp" => "SSH key",
+            "webdav" => "App password",
+            "iclouddrive" => "Apple Account + verification",
+            _ => "Restricted access key",
+        }
+    }
+    pub fn revoke_url(self) -> Option<&'static str> {
+        match self.backend {
+            "drive" => Some("https://myaccount.google.com/connections"),
+            "onedrive" => Some("https://account.live.com/consent/Manage"),
+            "dropbox" => Some("https://www.dropbox.com/account/connected_apps"),
+            _ => None,
+        }
+    }
+    pub fn allows_question(self, question: &Question) -> bool {
+        !self.oauth()
+            || !(question.is_password
+                || question.sensitive
+                || ["password", "token", "client_secret"]
+                    .iter()
+                    .any(|name| question.name.to_ascii_lowercase().contains(name)))
+    }
+}
 pub const PROVIDERS: &[Provider] = &[
     Provider {
         name: "Google Drive",
@@ -80,7 +120,7 @@ pub const PROVIDERS: &[Provider] = &[
         url: "https://rclone.org/sftp/",
     },
 ];
-#[derive(Deserialize, Default)]
+#[derive(Clone, Deserialize, Default)]
 #[serde(default, rename_all = "PascalCase")]
 pub struct Question {
     pub name: String,
@@ -93,13 +133,13 @@ pub struct Question {
     pub sensitive: bool,
     pub exclusive: bool,
 }
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct Example {
     pub value: String,
     pub help: String,
 }
-#[derive(Deserialize, Default)]
+#[derive(Clone, Deserialize, Default)]
 #[serde(default, rename_all = "PascalCase")]
 pub struct Step {
     pub state: String,
@@ -108,6 +148,7 @@ pub struct Step {
 }
 pub enum Message {
     Step(Step),
+    BrowserUrl(String),
     ConfigPath(PathBuf),
     Verified,
     Saved,
@@ -125,12 +166,25 @@ pub struct Audit {
     pub path: PathBuf,
     pub provider_id: String,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Phase {
+    Choose,
+    Configure,
+    Verify,
+    Connect,
+    Saved,
+}
 pub struct Wizard {
     pub audit: Option<Audit>,
     pub completed: Vec<crate::history::Entry>,
     pub history_error: Option<String>,
     pub renewal: bool,
     pub same_account: bool,
+    pub storage_ack: bool,
+    pub icloud_consent: bool,
+    pub account_confirmed: bool,
+    pub read_only: bool,
+    pub browser_url: Option<String>,
     pub provider: usize,
     pub name: String,
     pub remote: String,
@@ -139,20 +193,67 @@ pub struct Wizard {
     pub key_file: String,
     pub host_key: String,
     pub port: String,
-    pub started: bool,
-    pub busy: bool,
-    pub saving: bool,
-    pub step: Option<Step>,
+    started: bool,
+    busy: bool,
+    saving: bool,
+    step: Option<Step>,
     pub answer: String,
-    pub verified: bool,
-    pub saved: bool,
+    verified: bool,
+    saved: bool,
     pub error: Option<String>,
     pub config_path: Option<PathBuf>,
-    pub rx: Option<Receiver<Message>>,
+    rx: Option<Receiver<Message>>,
     tx: Option<Sender<Input>>,
     cancel: Arc<AtomicBool>,
 }
 impl Wizard {
+    pub fn phase(&self) -> Phase {
+        if self.saved {
+            Phase::Saved
+        } else if !self.started {
+            Phase::Choose
+        } else if self.step.as_ref().is_none_or(|s| !s.state.is_empty()) {
+            Phase::Configure
+        } else if !self.verified {
+            Phase::Verify
+        } else {
+            Phase::Connect
+        }
+    }
+    pub fn cancel(&self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+    pub fn busy(&self) -> bool {
+        self.busy
+    }
+    pub fn saving(&self) -> bool {
+        self.saving
+    }
+    pub fn step(&self) -> Option<&Step> {
+        self.step.as_ref()
+    }
+    pub fn can_submit(&self) -> bool {
+        !self.busy
+            && self.phase() == Phase::Configure
+            && self
+                .step
+                .as_ref()
+                .and_then(|s| s.option.as_ref())
+                .is_some_and(|q| {
+                    PROVIDERS[self.provider].allows_question(q)
+                        && (!q.required || !self.answer.is_empty())
+                })
+    }
+    pub fn can_verify(&self) -> bool {
+        !self.busy && matches!(self.phase(), Phase::Verify | Phase::Connect)
+    }
+    pub fn can_save(&self) -> bool {
+        !self.busy
+            && self.phase() == Phase::Connect
+            && self.storage_ack
+            && (!PROVIDERS[self.provider].oauth() || self.account_confirmed)
+            && (!self.renewal || self.same_account)
+    }
     pub fn new(remote: String) -> Self {
         let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
         Self {
@@ -161,6 +262,11 @@ impl Wizard {
             history_error: None,
             renewal: false,
             same_account: false,
+            storage_ack: false,
+            icloud_consent: false,
+            account_confirmed: false,
+            read_only: true,
+            browser_url: None,
             provider: 0,
             name: "Google Drive".into(),
             remote,
@@ -185,6 +291,10 @@ impl Wizard {
     }
     pub fn begin(&mut self) -> Result<()> {
         ensure!(
+            self.phase() == Phase::Choose && !self.busy,
+            "Setup has already started"
+        );
+        ensure!(
             valid_name(&self.remote),
             "Remote name must contain only letters, digits, underscores or hyphens"
         );
@@ -193,7 +303,15 @@ impl Wizard {
             "Give this account a display name"
         );
         let provider = PROVIDERS[self.provider];
-        let mut params = json!({});
+        ensure!(
+            provider.backend != "iclouddrive" || self.icloud_consent,
+            "Review and accept the iCloud sign-in method before continuing"
+        );
+        ensure!(
+            crate::cloud_store::enabled(),
+            "Set up encrypted cloud credential storage in Settings → Credentials before connecting an account"
+        );
+        let mut params = provider.parameters(self.read_only, self.renewal);
         if !self.renewal && provider.backend == "sftp" {
             ensure!(
                 !self.host.trim().is_empty() && !self.user.trim().is_empty(),
@@ -264,7 +382,7 @@ impl Wizard {
                 } else {
                     None
                 };
-                if !renewal && let Ok(text) = fs::read_to_string(&target) {
+                if !renewal && let Some(text) = crate::rclone_document::read(&target)? {
                     let text = Zeroizing::new(text);
                     ensure!(
                         !text.contains("RCLONE_ENCRYPT_V"),
@@ -276,14 +394,16 @@ impl Wizard {
                     );
                 }
                 events.send(Message::ConfigPath(target)).ok();
-                let mut session = Session::seeded(
+                let mut session = Session::seeded_with_events(
                     cancel.clone(),
                     renewal_stage
                         .as_ref()
                         .map(|(_, section)| section.as_str())
                         .unwrap_or(""),
+                    Some(events.clone()),
                 )?;
-                let step:Step=serde_json::from_value(if renewal {session.call("config/update",json!({"name":remote,"parameters":{},"opt":{"nonInteractive":true,"all":false}}))?}else{session.call("config/create",json!({"name":remote,"type":provider.backend,"parameters":params,"opt":{"nonInteractive":true,"all":provider.backend!="sftp","obscure":true}}))?}).context("Unexpected rclone setup response")?;
+                let step:Step=serde_json::from_value(if renewal {session.call("config/update",json!({"name":remote,"parameters":{},"opt":{"nonInteractive":true,"all":false}}))?}else{session.call("config/create",json!({"name":remote,"type":provider.backend,"parameters":params,"opt":{"nonInteractive":true,"all":!provider.oauth() && provider.backend!="sftp","obscure":true}}))?}).context("Unexpected rclone setup response")?;
+                let mut current_question = step.option.clone();
                 let mut state = step.state.clone();
                 let mut verified = false;
                 events.send(Message::Step(step)).ok();
@@ -299,8 +419,15 @@ impl Wizard {
                     let result = (|| -> Result<()> {
                         match request {
                             Input::Answer(answer) => {
+                                ensure!(
+                                    current_question
+                                        .as_ref()
+                                        .is_none_or(|q| provider.allows_question(q)),
+                                    "This provider requested credentials that must not be entered in Vaultbox. Use browser authorization or import an existing connection."
+                                );
                                 verified = false;
-                                let step:Step=serde_json::from_value(session.call("config/update",json!({"name":remote,"parameters":params,"opt":{"nonInteractive":true,"continue":true,"all":!renewal,"state":state,"result":answer.as_str()}}))?)?;
+                                let step:Step=serde_json::from_value(session.call("config/update",json!({"name":remote,"parameters":params,"opt":{"nonInteractive":true,"continue":true,"all":!renewal && !provider.oauth(),"state":state,"result":answer.as_str()}}))?)?;
+                                current_question = step.option.clone();
                                 state = step.state.clone();
                                 events.send(Message::Step(step)).ok();
                             }
@@ -388,19 +515,26 @@ impl Wizard {
         }
     }
     pub fn submit(&mut self) {
-        if self.busy || self.saved {
+        if !self.can_submit() {
             return;
         }
         let answer = std::mem::take(&mut self.answer);
         self.request(Input::Answer(Zeroizing::new(answer)));
     }
     pub fn verify(&mut self) {
+        if !self.can_verify() {
+            return;
+        }
         self.request(Input::Verify);
     }
     pub fn save(&mut self, path: PathBuf) {
         if self.renewal && !self.same_account {
             self.error =
                 Some("Confirm that you signed in to the original account before saving".into());
+            return;
+        }
+        if !self.can_save() {
+            self.error = Some("Verify the completed connection before saving".into());
             return;
         }
         self.request(Input::Save(path));
@@ -418,6 +552,7 @@ impl Wizard {
                     }
                 };
                 match msg {
+                    Message::BrowserUrl(url) => self.browser_url = Some(url),
                     Message::ConfigPath(path) => self.config_path = Some(path),
                     Message::Step(step) => {
                         self.busy = false;
@@ -482,6 +617,24 @@ pub fn valid_name(name: &str) -> bool {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
+// Only rclone's local OAuth entry point can become a browser link. Never
+// promote an arbitrary URL, redirect target or token from provider diagnostics.
+fn browser_link(line: &str) -> Option<String> {
+    line.split_whitespace().find_map(|word| {
+        let rest = word.strip_prefix("http://127.0.0.1:")?;
+        let (port, state) = rest.split_once("/auth?state=")?;
+        if port.parse::<u16>().ok()? == 0
+            || state.is_empty()
+            || state.len() > 1024
+            || !state
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_.%~".contains(&b))
+        {
+            return None;
+        }
+        Some(word.to_owned())
+    })
+}
 struct Session {
     _dir: tempfile::TempDir,
     config: PathBuf,
@@ -489,19 +642,34 @@ struct Session {
     child: Child,
     cancel: Arc<AtomicBool>,
     stopped: bool,
+    _key_channel: Option<crate::cloud_store::KeyPipe>,
 }
 impl Session {
     fn new(cancel: Arc<AtomicBool>) -> Result<Self> {
         Self::seeded(cancel, "")
     }
     fn seeded(cancel: Arc<AtomicBool>, seed: &str) -> Result<Self> {
+        Self::seeded_with_events(cancel, seed, None)
+    }
+    fn seeded_with_events(
+        cancel: Arc<AtomicBool>,
+        seed: &str,
+        events: Option<Sender<Message>>,
+    ) -> Result<Self> {
         let dir = tempfile::tempdir()?;
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
         let config = dir.path().join("rclone.conf");
-        fs::write(&config, seed)?;
+        let protected = crate::cloud_store::enabled();
+        let encoded = if protected {
+            Some(crate::cloud_store::encode(seed)?)
+        } else {
+            None
+        };
+        fs::write(&config, encoded.as_deref().unwrap_or(seed))?;
         fs::set_permissions(&config, fs::Permissions::from_mode(0o600))?;
         let socket = dir.path().join("rc.sock");
-        let child = Command::new("rclone")
+        let mut command = Command::new("rclone");
+        command
             .args(["rcd", "--rc-addr"])
             .arg(format!("unix://{}", socket.display()))
             .args(["--rc-no-auth", "--config"])
@@ -509,9 +677,31 @@ impl Session {
             .process_group(0)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped());
+        let key_channel = crate::cloud_store::prepare(&mut command, &cancel)?;
+        let mut child = command
             .spawn()
             .context("Cannot start the rclone setup engine")?;
+        let stderr = child.stderr.take().unwrap();
+        thread::spawn(move || {
+            use std::io::{BufRead, BufReader};
+            // Never forward general rclone output: it can contain credentials.
+            let mut reader = BufReader::new(stderr);
+            loop {
+                let mut line = Zeroizing::new(Vec::new());
+                match reader.by_ref().take(16384).read_until(b'\n', &mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        if line.len() < 16384
+                            && let Some(url) = browser_link(&String::from_utf8_lossy(&line))
+                            && let Some(events) = &events
+                        {
+                            let _ = events.send(Message::BrowserUrl(url));
+                        }
+                    }
+                }
+            }
+        });
         let mut s = Self {
             _dir: dir,
             config,
@@ -519,6 +709,7 @@ impl Session {
             child,
             cancel,
             stopped: false,
+            _key_channel: key_channel,
         };
         let until = Instant::now() + Duration::from_secs(5);
         while !s.socket.exists() {
@@ -564,14 +755,14 @@ impl Session {
         stream.write_all(&body)?;
         let mut response = Zeroizing::new(Vec::new());
         let until = Instant::now() + Duration::from_secs(300);
-        let mut block = [0u8; 8192];
+        let mut block = Zeroizing::new([0u8; 8192]);
         loop {
             ensure!(!self.cancel.load(Ordering::Relaxed), "Setup cancelled");
             ensure!(
                 Instant::now() < until,
                 "Provider sign-in timed out after five minutes; retry the wizard"
             );
-            match stream.read(&mut block) {
+            match stream.read(&mut *block) {
                 Ok(0) => break,
                 Ok(n) => {
                     response.extend_from_slice(&block[..n]);
@@ -632,60 +823,27 @@ impl Drop for Session {
 }
 pub fn merge_config(stage: &Path, target: &Path, name: &str) -> Result<()> {
     ensure!(valid_name(name), "Invalid remote name");
-    let staged = Zeroizing::new(fs::read_to_string(stage)?);
-    let expected = format!("[{name}]");
-    let sections: Vec<_> = staged
-        .lines()
-        .map(str::trim)
-        .filter(|l| l.starts_with('['))
-        .collect();
+    let staged = crate::rclone_document::read(stage)?.context("Missing staged configuration")?;
+    let document = crate::rclone_document::Document::parse(&staged)?;
     ensure!(
-        sections == vec![expected.as_str()],
+        document.sections.len() == 1 && document.sections.contains_key(name),
         "Staged config must contain exactly the new account"
     );
-    let current = match fs::read_to_string(target) {
-        Ok(s) => Some(Zeroizing::new(s)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => return Err(e.into()),
-    };
-    if let Ok(meta) = fs::symlink_metadata(target) {
-        ensure!(
-            !meta.file_type().is_symlink(),
-            "Rclone config is a symlink; use existing-account import rather than replacing its target"
-        );
-    }
+    let current = crate::rclone_document::read(target)?;
     if let Some(text) = &current {
+        let document = crate::rclone_document::Document::parse(text)?;
         ensure!(
-            !text.contains("RCLONE_ENCRYPT_V"),
-            "This rclone config is encrypted. Creating accounts in encrypted configs is not supported yet; configure with rclone and import the existing account instead."
-        );
-        ensure!(
-            !text.lines().any(|l| l.trim() == expected),
-            "A remote with this name already exists. Choose another name; it was not overwritten."
+            !document.sections.contains_key(name),
+            "A remote with this name already exists; it was not overwritten"
         );
     }
-    let parent = target.parent().context("Missing rclone config directory")?;
-    fs::create_dir_all(parent)?;
-    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
-    temp.as_file()
-        .set_permissions(fs::Permissions::from_mode(0o600))?;
+    let mut replacement = Zeroizing::new(String::new());
     if let Some(text) = &current {
-        temp.write_all(text.as_bytes())?;
-        temp.write_all(b"\n")?;
+        replacement.push_str(text);
+        replacement.push('\n');
     }
-    temp.write_all(staged.as_bytes())?;
-    temp.as_file().sync_all()?;
-    let latest = match fs::read_to_string(target) {
-        Ok(s) => Some(Zeroizing::new(s)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => return Err(e.into()),
-    };
-    ensure!(
-        latest.as_deref() == current.as_deref(),
-        "Rclone configuration changed while saving. Retry; no existing accounts were overwritten."
-    );
-    temp.persist(target)?;
-    fs::File::open(parent)?.sync_all()?;
+    replacement.push_str(&staged);
+    crate::rclone_document::replace(target, current.as_ref().map(|s| s.as_str()), &replacement)?;
     Ok(())
 }
 /// Configure only a new crypt wrapper through the private setup socket.
@@ -719,8 +877,102 @@ pub fn create_crypt(
 mod tests {
     use super::*;
     #[test]
+    fn oauth_policy_keeps_passwords_and_manual_tokens_out_of_the_wizard() {
+        for provider in PROVIDERS.iter().copied().filter(|p| p.oauth()) {
+            for name in ["password", "client_secret", "config_token", "access_token"] {
+                assert!(!provider.allows_question(&Question {
+                    name: name.into(),
+                    ..Default::default()
+                }));
+            }
+            assert!(!provider.allows_question(&Question {
+                name: "unknown".into(),
+                is_password: true,
+                ..Default::default()
+            }));
+            assert!(provider.allows_question(&Question {
+                name: "config_driveid".into(),
+                ..Default::default()
+            }));
+            assert_eq!(provider.parameters(true, false)["config_is_local"], true);
+            assert!(provider.parameters(true, false).get("password").is_none());
+        }
+        assert_eq!(
+            PROVIDERS[0].parameters(true, false)["scope"],
+            "drive.readonly"
+        );
+        assert_eq!(PROVIDERS[0].parameters(false, false)["scope"], "drive");
+        assert!(PROVIDERS[0].parameters(false, true).get("scope").is_none());
+    }
+    #[test]
+    fn only_local_oauth_entry_points_become_browser_links() {
+        assert_eq!(
+            browser_link("NOTICE: http://127.0.0.1:53682/auth?state=abc-_123"),
+            Some("http://127.0.0.1:53682/auth?state=abc-_123".into())
+        );
+        for line in [
+            "https://evil.example/auth?state=a",
+            "http://127.0.0.1.evil.example:53682/auth?state=a",
+            "http://127.0.0.1:53682/auth?state=x&redirect=https://evil.example",
+            "http://127.0.0.1:0/auth?state=x",
+            "http://127.0.0.1:53682/token?access_token=x",
+        ] {
+            assert!(browser_link(line).is_none());
+        }
+    }
+    #[test]
+    fn saving_oauth_requires_storage_disclosure_and_account_confirmation() {
+        let mut wizard = Wizard::new("review".into());
+        wizard.started = true;
+        wizard.step = Some(Step::default());
+        wizard.verified = true;
+        assert!(!wizard.can_save());
+        wizard.storage_ack = true;
+        assert!(!wizard.can_save());
+        wizard.account_confirmed = true;
+        assert!(wizard.can_save());
+        wizard.renewal = true;
+        assert!(!wizard.can_save());
+        wizard.same_account = true;
+        assert!(wizard.can_save());
+    }
+    #[test]
+    fn phase_guards_prevent_saving_unverified_or_incomplete_connections() {
+        let mut wizard = Wizard::new("fixture".into());
+        wizard.storage_ack = true;
+        wizard.account_confirmed = true;
+        assert_eq!(wizard.phase(), Phase::Choose);
+        assert!(!wizard.can_submit() && !wizard.can_verify() && !wizard.can_save());
+        wizard.started = true;
+        wizard.step = Some(Step {
+            state: "question".into(),
+            option: Some(Question {
+                required: true,
+                ..Default::default()
+            }),
+            error: String::new(),
+        });
+        assert_eq!(wizard.phase(), Phase::Configure);
+        assert!(!wizard.can_save());
+        wizard.answer = "answer".into();
+        assert!(wizard.can_submit());
+        wizard.step = Some(Step::default());
+        assert!(wizard.can_verify());
+        wizard.verified = true;
+        assert!(wizard.can_save());
+        wizard.renewal = true;
+        assert!(!wizard.can_save());
+        wizard.same_account = true;
+        assert!(wizard.can_save());
+        wizard.busy = true;
+        assert!(!wizard.can_save());
+    }
+    #[test]
     fn setup_information_does_not_unlock_pending_requests() {
         let mut wizard = Wizard::new("fixture".into());
+        wizard.storage_ack = true;
+        wizard.account_confirmed = true;
+        wizard.started = true;
         let (events, rx) = mpsc::channel();
         let (requests, worker) = mpsc::channel();
         wizard.rx = Some(rx);
@@ -772,6 +1024,8 @@ mod tests {
             (true, None),
         ] {
             let mut wizard = Wizard::new("fixture".into());
+            wizard.storage_ack = true;
+            wizard.account_confirmed = true;
             let (events, rx) = mpsc::channel();
             wizard.rx = Some(rx);
             wizard.busy = true;
@@ -796,6 +1050,10 @@ mod tests {
             }
         }
         let mut wizard = Wizard::new("fixture".into());
+        wizard.storage_ack = true;
+        wizard.account_confirmed = true;
+        wizard.started = true;
+        wizard.step = Some(Step::default());
         let (requests, worker) = mpsc::channel();
         wizard.tx = Some(requests);
         drop(worker);
@@ -808,6 +1066,19 @@ mod tests {
                 .unwrap()
                 .contains("no longer available")
         );
+    }
+    #[test]
+    fn icloud_requires_explicit_sign_in_consent_before_starting() {
+        let mut wizard = Wizard::new("fixture".into());
+        wizard.provider = PROVIDERS
+            .iter()
+            .position(|p| p.backend == "iclouddrive")
+            .unwrap();
+        wizard.remote = "icloud-test".into();
+        let error = wizard.begin().unwrap_err();
+        assert!(error.to_string().contains("iCloud sign-in method"));
+        assert!(!wizard.busy);
+        assert!(wizard.tx.is_none());
     }
     #[test]
     fn config_merge_preserves_existing_and_rejects_collision() {
@@ -838,6 +1109,8 @@ mod tests {
     #[test]
     fn setup_completion_and_history_do_not_require_a_window() {
         let mut wizard = Wizard::new("fixture".into());
+        wizard.storage_ack = true;
+        wizard.account_confirmed = true;
         let (tx, rx) = mpsc::channel();
         wizard.rx = Some(rx);
         wizard.busy = true;

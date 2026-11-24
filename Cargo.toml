@@ -2,6 +2,7 @@
 name = "vaultbox"
 version = "0.2.0"
 edition = "2024"
+rust-version = "1.89"
 description = "Native storage manager for rclone vaults and restic backups"
 license = "MIT"
 
@@ -23,3 +24,7 @@ egui_glow = { version = "0.29.1", features = ["winit"] }
 raw-window-handle = "0.6.2"
 ashpd = { version = "0.12.3", default-features = false, features = ["async-std"] }
 async-io = "2"
+crypto_secretbox = "0.1"
+sha2 = "0.10"
+base64 = "0.22"
+argon2 = { version = "0.5", features = ["zeroize"] }

@@ -13,7 +13,7 @@ can contain private paths and account identifiers; review them before sharing.
 | Hetzner repository not found | Use a relative SFTP path such as `sftp:hetzner-box:backups/restic-repo`, not a leading slash. The restricted shell is not a general-purpose shell. |
 | Quota is unavailable | Some providers do not implement quota reporting. Missing values stay unavailable; logical folder size is not account quota. |
 | Numbers differ from provider labels | Decimal GB/TB and binary GiB/TiB use different divisors. Check Settings and hover for exact bytes. Reserved capacity may prevent used + available from equalling total. |
-| Password prompt appears | Check the configured regular password file or supported restic password environment option. Scheduling requires a configured password file. |
+| Password prompt appears | Check the configured regular password file or supported restic password environment option. Scheduling accepts a saved desktop-keyring password or a private password file; a locked or rejected credential requires unlocking again. |
 | Restore/download rejects a destination | Choose a new absolute path with an existing parent. Existing files, directories and dangling symlinks are rejected. Partial results from a failed attempt remain for inspection. |
 | Backup is incomplete | Read the tool output. Restic exit 3 is treated as failure/incomplete; do not count it as a successful backup. |
 | Repository locked | Finish other repository operations and unmount snapshot browsing before exclusive maintenance. Vaultbox never force-unlocks a repository. Inspect the lock and owning process before using restic recovery tools. |

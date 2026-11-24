@@ -846,12 +846,10 @@ impl Workbench {
         {
             return;
         }
-        if let Some(index) = self
-            .runtime
-            .jobs()
-            .iter()
-            .position(|j| j.state == State::Queued)
-        {
+        if let Some(index) = self.runtime.jobs().iter().position(|j| {
+            j.state == State::Queued
+                && !(crate::cloud_store::waiting() && crate::job_runtime::uses_cloud(j))
+        }) {
             let job = &self.runtime.jobs()[index];
             let prompt = job.task.needs_password()
                 && crate::repository_access::needs_prompt(&job.config, &self.credentials);
@@ -1695,30 +1693,45 @@ impl Workbench {
         egui::ScrollArea::vertical()
             .id_salt("restore-snapshots")
             .max_height(170.)
-            .show(ui, |ui| {
-                if pending.is_some() {
-                    ui.disable();
-                }
-                for s in &self.browser.snapshots {
-                    if crate::design::nav(
-                        ui,
-                        &format!(
-                            "{} · {} · {}",
-                            crate::design::timestamp(&s.time),
-                            s.hostname,
-                            s.short_id
-                        ),
-                        crate::design::Icon::Backup,
-                        self.browser.snapshot == s.id,
-                    )
-                    .on_hover_text(s.paths.join("\n"))
-                    .clicked()
-                    {
-                        browse = Some(s.id.clone());
+            .show_rows(
+                ui,
+                42. + ui.text_style_height(&egui::TextStyle::Small) + ui.spacing().item_spacing.y,
+                self.browser.snapshots.len(),
+                |ui, range| {
+                    if pending.is_some() {
+                        ui.disable();
                     }
-                    ui.small(format!("Source folders: {}", s.paths.join(", ")));
-                }
-            });
+                    for s in &self.browser.snapshots[range] {
+                        if crate::design::nav(
+                            ui,
+                            &format!(
+                                "{} · {} · {}",
+                                crate::design::timestamp(&s.time),
+                                s.hostname,
+                                s.short_id
+                            ),
+                            crate::design::Icon::Backup,
+                            self.browser.snapshot == s.id,
+                        )
+                        .on_hover_text(s.paths.join("\n"))
+                        .clicked()
+                        {
+                            browse = Some(s.id.clone());
+                        }
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(format!(
+                                    "Source folders: {}",
+                                    s.paths.join(", ")
+                                ))
+                                .small(),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(s.paths.join("\n"));
+                    }
+                },
+            );
         if let Some(snapshot) = browse {
             self.browser.snapshot = snapshot.clone();
             self.browser.snapshot_directory = "/".into();
@@ -1797,27 +1810,33 @@ impl Workbench {
         egui::ScrollArea::vertical()
             .id_salt("restore-files")
             .max_height(200.)
-            .show(ui, |ui| {
-                if pending.is_some() || self.browser.restore_entire {
-                    ui.disable();
-                }
-                for item in &self.browser.snapshot_items {
-                    ui.horizontal(|ui| {
-                        let mut selected = self.browser.selected_paths.contains(&item.path);
-                        if ui.checkbox(&mut selected, &item.path).changed() {
-                            if selected {
-                                self.browser.selected_paths.push(item.path.clone());
-                            } else {
-                                self.browser.selected_paths.retain(|p| p != &item.path);
+            .show_rows(
+                ui,
+                ui.spacing().interact_size.y,
+                self.browser.snapshot_items.len(),
+                |ui, range| {
+                    if pending.is_some() || self.browser.restore_entire {
+                        ui.disable();
+                    }
+                    for item in &self.browser.snapshot_items[range] {
+                        ui.horizontal(|ui| {
+                            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                            let mut selected = self.browser.selected_paths.contains(&item.path);
+                            if ui.checkbox(&mut selected, &item.path).changed() {
+                                if selected {
+                                    self.browser.selected_paths.push(item.path.clone());
+                                } else {
+                                    self.browser.selected_paths.retain(|p| p != &item.path);
+                                }
                             }
-                        }
-                        ui.small(format!("{} · {} bytes", item.kind, item.size));
-                        if item.kind == "dir" && ui.small_button("Browse").clicked() {
-                            open = Some(item.path.clone());
-                        }
-                    });
-                }
-            });
+                            ui.small(format!("{} · {} bytes", item.kind, item.size));
+                            if item.kind == "dir" && ui.small_button("Browse").clicked() {
+                                open = Some(item.path.clone());
+                            }
+                        });
+                    }
+                },
+            );
         if let Some(directory) = open {
             self.enqueue(
                 p,
@@ -2385,11 +2404,7 @@ impl Drop for Workbench {
 }
 
 fn plan_folder_text(folders: &[PathBuf]) -> anyhow::Result<String> {
-    folders.iter().map(|path| {
-        let text = path.to_str().ok_or_else(|| anyhow::anyhow!("This plan contains a non-UTF-8 folder path that the text editor cannot preserve. Its saved folders were not changed."))?;
-        anyhow::ensure!(!text.contains(['\n', '\r']), "This plan contains a folder path with a line break that the text editor cannot preserve. Its saved folders were not changed.");
-        Ok(text)
-    }).collect::<anyhow::Result<Vec<_>>>().map(|paths| paths.join("\n"))
+    crate::path_edit::folders_text(folders)
 }
 
 fn task_summary(ui: &mut egui::Ui, task: &Task) {
@@ -2399,6 +2414,11 @@ fn task_summary(ui: &mut egui::Ui, task: &Task) {
         ui.add_space(6.);
     };
     match task {
+        Task::RewritePrune { .. } => row(
+            ui,
+            "Maintenance",
+            "Rewrite snapshots with saved exclusions, then prune. Deletion is permanent.",
+        ),
         Task::RetentionApply { tag, preview, .. } => {
             row(ui, "Backup plan tag", tag);
             row(ui, "Snapshot changes", &preview.description());
@@ -2533,6 +2553,20 @@ fn analysis_results<'a>(ui: &mut egui::Ui, mut jobs: impl Iterator<Item = &'a cr
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn settle_completion(workbench: &mut Workbench) {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            workbench.tick(&egui::Context::default(), true);
+            if !workbench.runtime.running() {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < until,
+                "Completion was not persisted"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
     #[test]
     fn cancelling_folder_load_is_quiet_but_connection_errors_still_surface() {
         for cancelled in [false, true] {
@@ -2558,7 +2592,7 @@ mod tests {
             workbench.runtime.test_receive(rx);
             tx.send(Message::Done(Err("connection interrupted".into())))
                 .unwrap();
-            workbench.tick(&egui::Context::default(), true);
+            settle_completion(&mut workbench);
             assert_eq!(
                 workbench.runtime.fixture().jobs[0].state,
                 if cancelled {
@@ -3482,7 +3516,7 @@ mod tests {
                 }],
             })))
             .unwrap();
-            workbench.tick(&egui::Context::default(), true);
+            settle_completion(&mut workbench);
             assert_eq!(workbench.browser.snapshot, "new-snapshot");
             assert_eq!(workbench.browser.selected_paths, vec!["/keep-selection"]);
             assert_eq!(
@@ -3523,7 +3557,7 @@ mod tests {
                 Ok(Output::Completed("Moved".into()))
             }))
             .unwrap();
-            workbench.tick(&egui::Context::default(), true);
+            settle_completion(&mut workbench);
             assert_eq!(workbench.runtime.fixture().jobs.len(), 2);
             assert_eq!(
                 workbench.runtime.fixture().jobs[0].state,

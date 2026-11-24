@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
-cargo build --release --offline
+cargo build --release --offline --locked
 install -Dm755 target/release/vaultbox "$HOME/.local/bin/vaultbox"
 install -Dm644 packaging/vaultbox.svg "$HOME/.local/share/icons/hicolor/scalable/apps/vaultbox.svg"
 python3 - <<'PY'

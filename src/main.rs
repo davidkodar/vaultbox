@@ -1,6 +1,9 @@
 mod account;
 mod activity_ui;
 mod background;
+mod cloud_store;
+mod cloud_store_ui;
+mod connection_ui;
 mod credentials;
 mod design;
 mod dialog;
@@ -16,15 +19,19 @@ mod native;
 mod onboarding;
 mod operations;
 mod password_prompt;
+mod path_edit;
 mod plans;
 mod process;
 mod provision;
+mod rclone_document;
 mod repository_access;
 mod retention;
 mod scheduling;
 mod security;
 mod service_status;
 mod startup;
+mod status;
+mod terminal;
 mod theme;
 mod tool_checks;
 mod workbench;
@@ -49,6 +56,9 @@ fn ask(prompt: &str) -> Result<String> {
 struct App {
     config: Config,
     mount: Option<Child>,
+    mount_key: Option<cloud_store::KeyPipe>,
+    profile_id: String,
+    jobs_path: PathBuf,
 }
 impl App {
     fn unmount(&mut self) -> Result<()> {
@@ -90,9 +100,10 @@ impl App {
             "Backup mount directory must be empty"
         );
         println!("Enter the restic password if prompted. Waiting up to 120 seconds for FUSE...");
-        let mut child = self
-            .config
-            .restic()
+        let mut command = self.config.restic();
+        self.mount_key =
+            cloud_store::prepare(&mut command, &std::sync::atomic::AtomicBool::new(false))?;
+        let mut child = command
             .arg("mount")
             .arg(&self.config.backup_mount)
             .spawn()?;
@@ -125,7 +136,7 @@ impl App {
     }
 
     fn status(&self, json: bool) -> Result<()> {
-        gui::print_status(&self.config, json)
+        status::print_status(&self.config, json)
     }
     fn excludes(&self) -> Result<()> {
         let path = &self.config.excludes;
@@ -164,10 +175,10 @@ impl App {
     }
     fn cleanup(&mut self) -> Result<()> {
         ensure!(self.config.excludes.is_file(), "Excludes file is missing");
+        let exclusions = fs::read_to_string(&self.config.excludes)?;
         println!(
             "Repository: {}\nExcludes:\n{}",
-            self.config.repository,
-            fs::read_to_string(&self.config.excludes)?
+            self.config.repository, exclusions
         );
         println!(
             "This rewrites ALL matching snapshots, removes their originals, then permanently prunes unreferenced data. Other backup browsers must also be closed."
@@ -176,14 +187,7 @@ impl App {
             return Ok(());
         }
         self.unmount()?;
-        run(self
-            .config
-            .restic()
-            .arg("rewrite")
-            .arg("--exclude-file")
-            .arg(&self.config.excludes)
-            .arg("--forget"))?;
-        run(self.config.restic().arg("prune"))
+        self.task(jobs::Task::RewritePrune { exclusions })
     }
     fn menu(&mut self) -> Result<()> {
         println!("VAULTBOX / encrypted storage\nType a choice and press Enter. [?] shows help.");
@@ -256,7 +260,17 @@ impl App {
                 })
                 .collect::<Result<Vec<_>>>()?
         };
-        run(&mut self.config.backup(&folders)?)
+        self.task(jobs::Task::Backup { folders, tag: None })
+    }
+    fn task(&self, task: jobs::Task) -> Result<()> {
+        terminal::run(
+            &vaultbox::catalog::Profile {
+                id: self.profile_id.clone(),
+                config: self.config.clone(),
+            },
+            &self.jobs_path,
+            task,
+        )
     }
     fn service(&self) -> Result<()> {
         let action = ask("Service action (status/start/stop/restart): ")?;
@@ -264,6 +278,11 @@ impl App {
             ["status", "start", "stop", "restart"].contains(&action.as_str()),
             "Invalid service action"
         );
+        mount_monitor::ensure_safe_action(
+            &self.config.vault_service,
+            &action,
+            &std::sync::atomic::AtomicBool::new(false),
+        )?;
         run(Command::new("systemctl").args([
             "--user",
             "--no-pager",
@@ -286,11 +305,46 @@ impl Drop for App {
 }
 fn main() -> Result<()> {
     let home = PathBuf::from(env::var_os("HOME").context("HOME is unset")?);
+    // Core dumps can contain decrypted credentials. This does not prevent same-user malware.
+    unsafe {
+        let limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        libc::setrlimit(libc::RLIMIT_CORE, &limit);
+    }
+    cloud_store::configure(
+        env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".config"))
+            .join("vaultbox/cloud"),
+    );
     let mut args = env::args().skip(1).collect::<Vec<_>>();
     let mut config_path = env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| home.join(".config"))
         .join("vaultbox/config.toml");
+    if args.first().is_some_and(|s| s == "cloud-key") {
+        ensure!(
+            args.len() == 2,
+            "Internal credential helper requires its store path"
+        );
+        let store = PathBuf::from(&args[1]);
+        ensure!(
+            store.is_absolute(),
+            "Credential store path must be absolute"
+        );
+        cloud_store::configure(store);
+        use std::io::IsTerminal;
+        ensure!(
+            !io::stdout().is_terminal(),
+            "This internal helper writes only to a private password-command pipe"
+        );
+        let key = cloud_store::key(&std::sync::atomic::AtomicBool::new(false))?;
+        io::stdout().write_all(key.as_bytes())?;
+        io::stdout().write_all(b"\n")?;
+        return Ok(());
+    }
     if args.first().is_some_and(|s| s == "--config") {
         ensure!(args.len() >= 2, "--config requires a path");
         config_path = PathBuf::from(args.remove(1));
@@ -319,6 +373,20 @@ fn main() -> Result<()> {
         }
         Err(e) => return Err(e),
     };
+    // Status only observes state; it must remain usable while the resident
+    // process owns mutation admission. Catalog reads see atomic snapshots.
+    if args.first().is_some_and(|s| s == "status") {
+        let (catalog, _) =
+            vaultbox::catalog::Catalog::load(&config_path.with_extension("app.toml"), config)?;
+        return App {
+            config: catalog.active_config().clone(),
+            mount: None,
+            mount_key: None,
+            profile_id: catalog.active.clone(),
+            jobs_path: terminal::jobs_path(&home),
+        }
+        .status(args.get(1).is_some_and(|s| s == "--json"));
+    }
     // flock on the existing home directory serializes Vaultbox instances without creating config files.
     let lock = fs::File::open(&home)?;
     if let Err(e) = lock.try_lock() {
@@ -378,13 +446,17 @@ fn main() -> Result<()> {
     let mut app = App {
         config: active,
         mount: None,
+        mount_key: None,
+        profile_id: catalog.active.clone(),
+        jobs_path: terminal::jobs_path(&home),
     };
     match args.first().map(String::as_str) {
         Some("tui") => app.menu(),
         Some("status") => app.status(args.get(1).is_some_and(|s| s == "--json")),
-        Some("backup") => run(&mut app
-            .config
-            .backup(&args[1..].iter().map(PathBuf::from).collect::<Vec<_>>())?),
+        Some("backup") => app.task(jobs::Task::Backup {
+            folders: args[1..].iter().map(PathBuf::from).collect(),
+            tag: None,
+        }),
         _ => bail!("Unknown command; run vaultbox --help"),
     }
 }

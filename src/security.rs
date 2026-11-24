@@ -1,13 +1,14 @@
-use std::{collections::HashMap, fs, os::unix::fs::PermissionsExt, path::Path};
-use zeroize::Zeroizing;
+use std::{fs, os::unix::fs::PermissionsExt, path::Path};
 
 /// Reports only security properties; credential values never leave this function.
 pub fn audit_rclone(path: &Path, vault: &str, transport: &str) -> Vec<(bool, String)> {
     let vault = vault.split(':').next().unwrap_or(vault);
     let transport = transport.split(':').next().unwrap_or(transport);
     let mut checks = Vec::new();
-    let text = match fs::read_to_string(path) {
-        Ok(s) => Zeroizing::new(s),
+    let text = match crate::rclone_document::read(path)
+        .and_then(|s| s.ok_or_else(|| anyhow::anyhow!("Missing rclone configuration")))
+    {
+        Ok(s) => s,
         Err(e) => {
             return vec![(
                 false,
@@ -16,38 +17,35 @@ pub fn audit_rclone(path: &Path, vault: &str, transport: &str) -> Vec<(bool, Str
         }
     };
     if let Ok(meta) = fs::metadata(path) {
-        checks.push((meta.permissions().mode() & 0o077 == 0, "Rclone configuration must be private (mode 600); obscured crypt passwords are recoverable from this file.".into()));
+        let protected = crate::rclone_document::read_raw(path)
+            .ok()
+            .flatten()
+            .is_some_and(|s| crate::cloud_store::encrypted(&s));
+        checks.push((meta.permissions().mode() & 0o077 == 0,if protected {"Encrypted cloud configuration is private (mode 600); its unlock key is held separately."}else{"Rclone configuration must be private (mode 600); obscured crypt passwords are recoverable from this file."}.into()));
+        if protected {
+            checks.push((
+                true,
+                "Cloud credential configuration passed authenticated decryption.".into(),
+            ));
+        }
     }
     if text.starts_with("RCLONE_ENCRYPT_V") {
         checks.push((false, "Rclone configuration is encrypted. Unlock it through the existing rclone environment before starting Vaultbox; security settings cannot be inspected here.".into()));
         return checks;
     }
-    let mut section = "";
-    let mut sections = std::collections::HashSet::new();
-    let mut values = HashMap::new();
-    for raw in text.lines() {
-        let line = raw.trim();
-        if line.starts_with('#') || line.starts_with(';') {
-            continue;
-        }
-        if line.starts_with('[') && line.ends_with(']') {
-            section = &line[1..line.len() - 1];
-            if !sections.insert(section) {
-                checks.push((false, "Rclone configuration contains duplicate account sections; security settings are ambiguous.".into()));
-                return checks;
-            }
-        } else if let Some((key, value)) = line.split_once('=')
-            && values.insert((section, key.trim()), value.trim()).is_some()
-        {
+    let document = match crate::rclone_document::Document::parse(&text) {
+        Ok(document) => document,
+        Err(error) => {
             checks.push((
                 false,
-                "Rclone configuration contains duplicate options; security settings are ambiguous."
-                    .into(),
+                format!(
+                    "Cannot inspect ambiguous or unsupported rclone security settings: {error}"
+                ),
             ));
             return checks;
         }
-    }
-    let get = |section, key| values.get(&(section, key)).copied().unwrap_or("");
+    };
+    let get = |section, key| document.get(section, key);
     if get(transport, "type") == "sftp" {
         checks.push((
             !get(transport, "host_keys").is_empty()

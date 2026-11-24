@@ -38,6 +38,8 @@ fn status_exit_code_matches_failed_tool_checks_even_when_quota_succeeds() {
     assert_eq!(report["errors"].as_array().unwrap().len(), 0);
     assert_eq!(report["failed_checks"].as_array().unwrap().len(), 1);
     fixture("echo 'rclone fixture 1.0'");
+    let lock = fs::File::open(root).unwrap();
+    lock.try_lock().unwrap();
     let passed = run();
     assert!(
         passed.status.success(),

@@ -8,7 +8,7 @@ Vaultbox is a Linux desktop application. Wayland and X11 are supported through
 winit/glutin and egui. A working OpenGL/EGL implementation is required; software
 rendering has been checked under Xvfb. It is not currently packaged for Windows or macOS.
 
-Build with a Rust toolchain that supports edition 2024 and the checked-in
+Build with Rust 1.89 or newer (edition 2024) and the checked-in
 `Cargo.lock`. Install a C compiler/linker, pkg-config, and the development libraries
 required by the Linux Wayland/X11, keyboard and OpenGL/EGL stack. Package names vary
 by distribution; use compiler diagnostics to identify missing development packages.
@@ -18,7 +18,7 @@ Install the tools needed for your workflows using your distribution's package ma
 | Tool | Used for |
 | --- | --- |
 | `rclone` | Provider configuration, quota, file operations, crypt and live mounts |
-| `restic` | Backup repositories, snapshots, verified restores, retention and checks |
+| `restic` 0.17.1 or newer | Backup repositories, snapshots, verified restores, retention and checks |
 | `ssh` | Existing SSH/SFTP setup and Hetzner capacity checks |
 | `mountpoint` | Mount-state inspection |
 | `fusermount` (FUSE 2) | Restic snapshot mount cleanup |
@@ -27,6 +27,7 @@ Install the tools needed for your workflows using your distribution's package ma
 | `xdg-open`, `gio` | Default or explicitly selected graphical file manager |
 | `xdg-terminal-exec` | Optional yazi terminal launch |
 | `gdbus` / XDG desktop portal | Desktop appearance and native file selection |
+| `secret-tool` (libsecret) and a Secret Service wallet | Optional encrypted password retention |
 | `notify-send` | Optional completion notifications |
 
 Check **Connection & security** after installation. Tool presence alone does not

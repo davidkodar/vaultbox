@@ -103,7 +103,8 @@ pub fn readiness(
     if jobs.recovery_blocks(profile) {
         return Readiness::Recovery;
     }
-    if !credentials.remembered(&plan.config.repository)
+    if !(credentials.remembered(&plan.config.repository)
+        && credentials.available(&plan.config.repository))
         && !plan
             .config
             .password_file
@@ -141,12 +142,9 @@ pub fn dispatch_due(
             continue;
         }
         let profile = profile.expect("Ready requires matching provider");
-        // Persist next due before queuing: never replay every missed interval.
-        plans.items[index].advance(now);
-        if let Err(error) = plans.save(path) {
-            plans.items[index].next_due = plan.next_due;
-            return Err(error).context("Cannot save backup plans");
-        }
+        // The durable queued job is the dispatch intent. Never advance the plan
+        // until that intent exists. A crash between these writes leaves a visible
+        // interrupted job and the existing recovery hold prevents automatic replay.
         if !jobs.enqueue_source(
             profile,
             Task::Backup {
@@ -155,9 +153,12 @@ pub fn dispatch_due(
             },
             true,
         ) {
+            return Ok(()); // Journal failure blocks further dispatch.
+        }
+        plans.items[index].advance(now);
+        if let Err(error) = plans.save(path) {
             plans.items[index].next_due = plan.next_due;
-            plans.save(path).context("The backup was not queued and its due time could not be restored. Reload plans and review the next scheduled time")?;
-            return Ok(()); // Runtime owns the journal error and blocks further dispatch.
+            return Err(error).context("Backup queued, but its next due time could not be saved. Reload plans before scheduling resumes");
         }
     }
     Ok(())
@@ -346,9 +347,62 @@ mod tests {
         assert_eq!(jobs.jobs().len(), 2);
     }
     #[test]
+    fn crash_between_queue_and_plan_write_leaves_visible_recovery_hold() {
+        let d = tempfile::tempdir().unwrap();
+        let (mut plans, profile, mut jobs, credentials) = fixture(d.path());
+        let path = d.path().join("plans.json");
+        plans.save(&path).unwrap();
+        // Simulate an external plan edit: the second persistence step must fail.
+        std::fs::write(
+            &path,
+            format!("{}\n", std::fs::read_to_string(&path).unwrap()),
+        )
+        .unwrap();
+        assert!(
+            dispatch_due(
+                &mut plans,
+                &path,
+                std::slice::from_ref(&profile),
+                &mut jobs,
+                &credentials,
+                false,
+                100
+            )
+            .is_err()
+        );
+        assert_eq!(jobs.jobs().len(), 1);
+        drop(jobs);
+        let mut jobs = Runtime::new(d.path().join("jobs.json"));
+        let mut plans = Plans::load(&path).unwrap();
+        assert_eq!(plans.items[0].next_due, 1);
+        assert_eq!(
+            readiness(
+                &plans.items[0],
+                Some(&profile),
+                &jobs,
+                &credentials,
+                false,
+                false
+            ),
+            Readiness::Recovery
+        );
+        dispatch_due(
+            &mut plans,
+            &path,
+            &[profile],
+            &mut jobs,
+            &credentials,
+            false,
+            100,
+        )
+        .unwrap();
+        assert_eq!(jobs.jobs().len(), 1);
+    }
+    #[test]
     fn failed_enqueue_restores_due_time_and_reports_storage_blocker() {
         let d = tempfile::tempdir().unwrap();
         let (mut plans, profile, mut jobs, credentials) = fixture(d.path());
+        plans.save(&d.path().join("plans.json")).unwrap();
         std::fs::create_dir(d.path().join("jobs.json")).unwrap();
         dispatch_due(
             &mut plans,

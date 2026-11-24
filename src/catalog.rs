@@ -18,6 +18,7 @@ pub struct Settings {
     pub appearance: Appearance,
     pub binary_units: bool,
     pub notifications: bool,
+    /// Legacy preference retained for configuration compatibility; closing always asks.
     pub close_to_background: bool,
     pub file_manager: String,
     pub refresh_seconds: u32,
@@ -175,16 +176,46 @@ impl Catalog {
         fs::File::open(parent)?.sync_all()?;
         Ok(text)
     }
-    pub fn next_id(&self) -> String {
-        (1..)
-            .map(|n| format!("provider-{n}"))
-            .find(|id| !self.profiles.iter().any(|p| p.id == *id))
-            .unwrap()
+    pub fn next_id(&self) -> Result<String> {
+        // Random identity is never recycled when a profile is removed; its
+        // history and interrupted jobs deliberately outlive the catalog entry.
+        loop {
+            use std::io::Read;
+            let mut bytes = [0u8; 16];
+            std::fs::File::open("/dev/urandom")
+                .and_then(|mut f| f.read_exact(&mut bytes))
+                .context("Cannot allocate a secure provider identity")?;
+            let id = format!(
+                "provider-{}",
+                bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()
+            );
+            if !self.profiles.iter().any(|p| p.id == id) {
+                return Ok(id);
+            }
+        }
     }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn removed_provider_identity_is_never_recycled() {
+        let d = tempfile::tempdir().unwrap();
+        let mut c = Catalog::initial(Config::defaults(d.path()));
+        let old = c.next_id().unwrap();
+        let mut config = Config::defaults(d.path());
+        config.vault_enabled = false;
+        config.backup_enabled = false;
+        c.profiles.push(Profile {
+            id: old.clone(),
+            config,
+        });
+        c.profiles.retain(|p| p.id != old);
+        let path = d.path().join("catalog.toml");
+        c.save(&path, None).unwrap();
+        let (loaded, _) = Catalog::load(&path, Config::defaults(d.path())).unwrap();
+        assert_ne!(loaded.next_id().unwrap(), old);
+    }
     #[test]
     fn scale_presets_roundtrip_and_invalid_scales_are_rejected() {
         let dir = tempfile::tempdir().unwrap();

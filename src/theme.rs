@@ -4,7 +4,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc,
-        atomic::{AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -15,29 +15,35 @@ pub struct Theme {
     signature: String,
     pub source: String,
     system: Arc<AtomicU8>,
+    follow_system: Arc<AtomicBool>,
 }
 impl Theme {
     pub fn new() -> Self {
         let system = Arc::new(AtomicU8::new(0));
         let weak = Arc::downgrade(&system);
+        let follow_system = Arc::new(AtomicBool::new(false));
+        let enabled = Arc::downgrade(&follow_system);
         std::thread::spawn(move || {
             while let Some(system) = weak.upgrade() {
-                if let Ok(out) = std::process::Command::new("gdbus")
-                    .args([
-                        "call",
-                        "--session",
-                        "--dest",
-                        "org.freedesktop.portal.Desktop",
-                        "--object-path",
-                        "/org/freedesktop/portal/desktop",
-                        "--method",
-                        "org.freedesktop.portal.Settings.Read",
-                        "org.freedesktop.appearance",
-                        "color-scheme",
-                        "--timeout",
-                        "2",
-                    ])
-                    .output()
+                if enabled
+                    .upgrade()
+                    .is_some_and(|enabled| enabled.load(Ordering::Relaxed))
+                    && let Ok(out) = std::process::Command::new("gdbus")
+                        .args([
+                            "call",
+                            "--session",
+                            "--dest",
+                            "org.freedesktop.portal.Desktop",
+                            "--object-path",
+                            "/org/freedesktop/portal/desktop",
+                            "--method",
+                            "org.freedesktop.portal.Settings.Read",
+                            "org.freedesktop.appearance",
+                            "color-scheme",
+                            "--timeout",
+                            "2",
+                        ])
+                        .output()
                 {
                     let value = String::from_utf8_lossy(&out.stdout);
                     let mode = if value.contains("uint32 1") {
@@ -58,9 +64,14 @@ impl Theme {
             signature: String::new(),
             source: String::new(),
             system,
+            follow_system,
         }
     }
     pub fn apply(&mut self, ctx: &egui::Context, choice: Appearance, scale: f32, opacity: f32) {
+        self.follow_system.store(
+            matches!(choice, Appearance::Automatic | Appearance::System),
+            Ordering::Relaxed,
+        );
         let force = ctx.zoom_factor() != scale;
         if !force && self.last.elapsed() < Duration::from_secs(1) {
             return;
@@ -154,7 +165,9 @@ impl Theme {
                 (c.b() as f32 * (1. - amount) + target as f32 * amount) as u8,
             )
         };
-        visuals.extreme_bg_color = mix(base, if dark { 0 } else { 255 }, 0.12);
+        visuals.extreme_bg_color = get("dark_background")
+            .and_then(hex)
+            .unwrap_or_else(|| mix(base, if dark { 0 } else { 255 }, 0.12));
         visuals.panel_fill = mix(base, if dark { 255 } else { 0 }, 0.025);
         visuals.window_fill = mix(base, if dark { 255 } else { 0 }, 0.065);
         visuals.faint_bg_color = visuals.window_fill;
@@ -164,7 +177,9 @@ impl Theme {
         visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1_f32, border);
         visuals.widgets.inactive.weak_bg_fill = mix(base, if dark { 255 } else { 0 }, 0.10);
         visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1_f32, border);
-        visuals.widgets.hovered.weak_bg_fill = mix(base, if dark { 255 } else { 0 }, 0.18);
+        visuals.widgets.hovered.weak_bg_fill = get("selection")
+            .and_then(hex)
+            .unwrap_or_else(|| mix(base, if dark { 255 } else { 0 }, 0.18));
         visuals.window_rounding = egui::Rounding::same(12.);
         for widget in [
             &mut visuals.widgets.inactive,

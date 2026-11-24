@@ -11,6 +11,9 @@ use vaultbox::Config;
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Task {
+    RewritePrune {
+        exclusions: String,
+    },
     RepositoryStats,
     RetentionApply {
         tag: String,
@@ -72,6 +75,7 @@ pub enum Task {
 impl Task {
     pub fn label(&self) -> &'static str {
         match self {
+            Self::RewritePrune { .. } => "Rewrite and prune history",
             Self::RepositoryStats => "Analyze backup repository",
             Self::RetentionApply { .. } => "Apply retention and reclaim space",
             Self::Backup { .. } => "Back up folders",
@@ -93,7 +97,8 @@ impl Task {
     pub fn needs_password(&self) -> bool {
         matches!(
             self,
-            Self::RepositoryStats
+            Self::RewritePrune { .. }
+                | Self::RepositoryStats
                 | Self::RetentionApply { .. }
                 | Self::Backup { .. }
                 | Self::Check { .. }
@@ -147,7 +152,7 @@ impl Task {
             Self::Backup { .. } => {
                 "Refresh saved backups first: the last run may have saved a snapshot before Vaultbox stopped. If needed, review a new backup using the same folders. Restic can reuse indexed data already uploaded, but may rescan files and re-upload recent data. A saved, completed snapshot is the recovery point. Do not remove repository locks while another client may be active."
             }
-            Self::RetentionApply { .. } => {
+            Self::RewritePrune { .. } | Self::RetentionApply { .. } => {
                 "Some snapshots may already have been removed; deletion cannot be undone. Refresh snapshots and check repository integrity. Generate a new retention preview before any further cleanup."
             }
             _ => "This read-only operation can be reviewed and run again to obtain a fresh result.",
@@ -172,7 +177,9 @@ impl Task {
                     .unwrap_or("")
                     .to_owned(),
             }),
-            Self::Backup { .. } | Self::RetentionApply { .. } => Some(Self::Snapshots),
+            Self::RewritePrune { .. } | Self::Backup { .. } | Self::RetentionApply { .. } => {
+                Some(Self::Snapshots)
+            }
             _ => None,
         }
     }
@@ -244,7 +251,7 @@ pub struct Progress {
     pub current_files: Vec<String>,
     pub errors: u64,
 }
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Journal {
     pub version: u32,
     pub jobs: Vec<Job>,

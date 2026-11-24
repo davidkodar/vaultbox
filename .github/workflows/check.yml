@@ -1,0 +1,23 @@
+name: Checks
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  rust:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Install Linux build and test tools
+        run: sudo apt-get update && sudo apt-get install -y pkg-config libwayland-dev libxkbcommon-dev libegl1-mesa-dev libgl1-mesa-dev libdbus-1-dev libssl-dev rclone restic fuse xdg-utils
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked --lib --test status_cli --test workflows
+      - name: Portable binary tests
+        # These three checks require a running systemd user manager; ignored
+        # real-tool tests are also run separately on the development machine.
+        run: cargo test --locked --bin vaultbox -- --skip mount_setup::tests::unit_escapes_arguments_and_rejects_invalid_settings --skip mount_setup::tests::install_preserves_existing_units_and_nonempty_mounts --skip mount_setup::tests::managed_cache_edit_roundtrips_through_systemd_without_starting_mount

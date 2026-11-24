@@ -77,6 +77,17 @@ pub fn read_at(path: &Path, cancel: &AtomicBool) -> Result<Stats> {
 pub fn read(service: &str, cancel: &AtomicBool) -> Result<Stats> {
     read_at(&endpoint(service)?, cancel)
 }
+/// Shared guard for desktop and terminal mount controls.
+pub fn ensure_safe_action(service: &str, action: &str, cancel: &AtomicBool) -> Result<()> {
+    if matches!(action, "stop" | "restart") {
+        let socket = endpoint(service)?;
+        if socket.try_exists()? {
+            read_at(&socket, cancel)?.ensure_idle()?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

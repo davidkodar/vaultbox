@@ -25,6 +25,19 @@ fn probe(program: &Path, arg: &str, cancel: &AtomicBool) -> anyhow::Result<Strin
         .ok_or_else(|| anyhow::anyhow!("Tool returned no version information"))?;
     Ok(line.chars().filter(|c| !c.is_control()).take(300).collect())
 }
+fn supported_restic(version: &str) -> bool {
+    let Some(version) = version
+        .strip_prefix("restic ")
+        .and_then(|s| s.split_whitespace().next())
+    else {
+        return false;
+    };
+    let parts: Vec<_> = version.split('.').map(str::parse::<u32>).collect();
+    match parts.as_slice() {
+        [Ok(major), Ok(minor), Ok(patch)] => (*major, *minor, *patch) >= (0, 17, 1),
+        _ => false,
+    }
+}
 fn locate(name: &str) -> PathBuf {
     // Keep the same PATH resolution semantics as the commands used by operations.
     use std::os::unix::fs::PermissionsExt;
@@ -86,6 +99,7 @@ pub fn inspect(config: &Config, cancel: &AtomicBool) -> Vec<(bool, String)> {
         if cancel.load(Ordering::Relaxed) {return(false,format!("{}: check cancelled",tool.name));}
         let path=locate(tool.name);
         match probe(&path,tool.arg,cancel) {
+            Ok(version) if tool.name == "restic" && !supported_restic(&version) => (false,format!("{version}: Vaultbox requires restic 0.17.1 or newer for explicit authentication errors and supported backup/restore commands.")),
             Ok(version)=>(true,format!("{}\n{}\nExecutable: {}\n{}",tool.name,version,path.display(),tool.purpose)),
             Err(error)=>(false,format!("{}: unavailable or version check failed\n{}\n{error:#}\nInstall or repair this tool with your distribution's package manager, then refresh.",tool.name,tool.purpose)),
         }

@@ -27,6 +27,8 @@ esac
     }
     let mut config = Config::defaults(home);
     config.excludes = home.join("excludes");
+    config.password_file = Some(home.join("password"));
+    fs::write(home.join("password"), "fixture").unwrap();
     fs::write(&config.excludes, "target\n").unwrap();
     fs::write(home.join("mounted"), "").unwrap();
     let path = home.join("config.toml");
@@ -36,6 +38,7 @@ esac
         .arg(path)
         .arg("tui")
         .env("HOME", home)
+        .env("XDG_STATE_HOME", home.join("state"))
         .env("PATH", &bin)
         .env("FAIL_UNMOUNT", if unmount_fails { "1" } else { "0" })
         .env("FAIL_REWRITE", if rewrite_fails { "1" } else { "0" })

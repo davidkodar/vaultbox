@@ -7,23 +7,77 @@ file operations, **rclone crypt** for encrypted live files, and **restic** for b
 It runs on Wayland and X11, follows Omarchy colors or the desktop's light/dark
 preference, and uses your chosen file manager, including Strata.
 
-## What it does
+## Features
 
-- Provider sidebar and guided setup for Google Drive, OneDrive, iCloud Drive,
-  Hetzner Storage Box, SFTP, Nextcloud/WebDAV, Dropbox, S3-compatible storage, and B2.
-- File browsing, upload/download, folders, move/rename, and recoverable app trash.
-- Persistent jobs with progress, cancellation, error details, and manual/automatic history.
-- Named backup plans, background interval scheduling, reviewed retention, and integrity checks.
-- Snapshot browsing and verified restores into a new destination.
-- Guided creation of new encrypted drives and backup repositories.
-- Mount-service setup, cache settings, quota reporting, and connection diagnostics.
-- Close-to-background behavior, a tray menu, and opt-in login startup.
+### Storage connections and files
 
-**Status:** early desktop application, not a production-proven backup product.
+- Provider sidebar with separate overview, files, backups, and connection/security views.
+- Guided connections for Google Drive, OneDrive, Dropbox, iCloud Drive, Hetzner
+  Storage Box, SFTP, Nextcloud/WebDAV, S3-compatible storage, and Backblaze B2.
+- Browser authorization for Google, Microsoft, and Dropbox; Google Drive offers
+  read-only or file-management access. iCloud uses local rclone authentication
+  with an Apple Account password and verification, with consent before setup.
+- Connection checks, supported OAuth reconnection, existing-setup import, and
+  links to manage provider access. Removing a profile does not revoke cloud access.
+- Folder browsing, filtering and sorting, uploads/downloads, new folders,
+  move/rename, and recoverable Vaultbox trash on the remote.
+- Storage usage with decimal or binary units and explicit unavailable/unknown
+  states where a provider cannot report capacity; folder and large-file analysis.
+- Existing SSH-key connections with host-key verification and tool/connection diagnostics.
+
+### Backups and encrypted drives
+
+- Restic backups of selected folders with live progress, current-file information
+  when reported by restic, completion summaries, and editable exclusion patterns.
+- Named backup plans with opt-in interval scheduling while Vaultbox is running.
+- Repository snapshot history, including backups created outside Vaultbox with
+  restic, and an in-app snapshot/file browser that does not require a FUSE mount.
+- Restores into a new destination with verification, repository integrity checks,
+  repository statistics, reviewed retention, and confirmed rewrite/prune maintenance.
+- Guided creation of new rclone crypt drives and restic repositories. Connecting
+  an ordinary cloud account does not automatically encrypt its files.
+- Live-drive service controls, managed mount setup and cache settings, upload/cache
+  monitoring, and optional read-only backup mounts. Backup mounts are unmounted
+  before exclusive maintenance; other external repository users still need coordination.
+
+### Credentials and recovery
+
+- **Settings → Credentials** creates a separate encrypted cloud configuration,
+  including cloud passwords, tokens and crypt secrets. New guided connections
+  require this setup.
+- Authenticated XSalsa20-Poly1305 encryption with Argon2id recovery-passphrase
+  derivation; session unlock or optional desktop Secret Service keyring retention.
+- Encrypted connection staging and updates; locked credentials hold cloud jobs
+  until unlock, without falling back to the old unencrypted configuration.
+- Reviewed migration of existing rclone connections, with checks before optional
+  removal of the original configuration. Existing CLI tools and mount services
+  are not silently rewritten, and earlier credential copies may remain in backups.
+- Separate restic password handling: one-operation/session access, optional
+  desktop-keyring retention, or an existing private password file.
+- Durable job state and interrupted-job review after a crash or power loss.
+  Interrupted operations are not automatically replayed or resumed mid-transfer.
+
+### Desktop experience and activity
+
+- Native Wayland/X11 GUI with Omarchy colors or system light/dark preference,
+  adjustable UI scale, and window opacity where supported by the display/compositor.
+- Your default or selected file manager, including Strata; no Nautilus requirement.
+- Activity views for running jobs, items needing attention and action history,
+  with provider/source/state filters and a distinction between manual and automatic work.
+- Background workers for storage operations, job cancellation and error details.
+- Close dialog offering background operation or explicit quit, with active-job
+  handling, a tray menu, optional notifications and opt-in login startup.
+- Settings, provider management, and an About page with credits and repository links.
+- CLI/TUI access, including status reporting and backups through the shared job runtime.
+
+**Status:** an early desktop application, not a production-proven backup product.
 Local workflows have integration and native GUI coverage. Real Google/Microsoft/Apple
 sign-in and GNOME/KDE integration still need validation. Provider capabilities depend
-on the installed rclone version. SSH-key generation, system-keyring integration,
-and scheduling after logout are not implemented.
+on the installed rclone version. SSH-key generation and scheduling after logout or
+while the computer is off are not implemented. Tray visibility depends on desktop
+StatusNotifier support. Credential encryption protects stored files; it cannot
+protect an unlocked computer from malware running as the same user or administrator.
+See [Security](SECURITY.md) for the precise limits.
 
 ## Build and install
 
@@ -36,7 +90,7 @@ cargo build --release --locked
 bin/install
 ```
 
-You need a Rust toolchain supporting edition 2024, Linux OpenGL/EGL and desktop
+You need Rust 1.89 or newer, Linux OpenGL/EGL and desktop
 build libraries, plus the runtime tools for your chosen workflows. See the
 [installation guide](docs/INSTALLATION.md) for prerequisites, updating and removal.
 `bin/install` installs into `~/.local`; it does not require root. Open **Vaultbox**
@@ -45,22 +99,30 @@ from your application launcher afterward.
 For a checkout whose dependencies are already cached:
 
 ```sh
-cargo build --release --offline
+cargo build --release --locked --offline
 ```
 
 ## First use
 
-1. Open **Manage providers** to connect an account or import an existing setup.
-   The initial defaults describe a Hetzner setup; they do not create that account.
-2. Check **Connection & security** and resolve missing tools or credentials.
-3. Use **Files** for the connected remote. Create a separate encrypted workflow
-   with **Set up encryption**, or import your existing crypt/restic configuration.
-4. Select backup folders and create a plan. Scheduling starts disabled; unattended
-   backups require a configured password file. Save recovery secrets separately.
-5. Perform a test restore before relying on a backup.
+1. Open **Settings → Credentials**, create a unique recovery passphrase, and save
+   it in a separate password manager. Choose whether to copy existing rclone
+   connections and remember the unlock key in your desktop keyring.
+2. Use **Add storage** to connect an account, or **Manage providers** to work with
+   existing profiles. The initial defaults describe a Hetzner setup; they do not
+   create an account or initialize remote storage.
+3. Check **Connection & security** and resolve missing tools or credentials.
+4. Use **Files** for the connected remote. Create a separate encrypted workflow
+   with **Set up encryption**, or configure an existing crypt/restic workflow.
+5. Select backup folders and create a plan. Scheduling starts disabled. Unattended
+   backups need access to the restic password and, for rclone-backed repositories,
+   unlocked cloud credentials. Save encryption/recovery secrets separately.
+6. Perform a test restore before relying on a backup.
 
-Closing the window normally keeps jobs and scheduling running. Use **Quit Vaultbox**
-to exit. Tray visibility depends on your desktop's StatusNotifier support.
+Closing the window asks whether to quit or keep running in the background.
+Background jobs require the computer to remain on and your user session active.
+Fully quit and reopen Vaultbox after installing an update. Existing independent
+mount services are separate: locking cloud credentials or quitting Vaultbox does
+not automatically stop those mounts.
 
 ## Documentation
 

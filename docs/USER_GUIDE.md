@@ -299,9 +299,8 @@ redaction, command timeouts, unknown status, and cleanup sequencing. They do not
 mutate a live backup repository.
 
 This is an early desktop application, not yet a production-proven backup product.
-Important missing capabilities include SSH-key provisioning,
-credential-vault integration and broad real-provider/distro
-testing. Guided account renewal, detailed storage scans and mount cache monitoring
+Important remaining capabilities include SSH-key provisioning and broad real-provider/distro
+testing. Secret Service desktop-keyring integration is implemented. Guided account renewal, detailed storage scans and mount cache monitoring
 are implemented with the restrictions described below. Cloud authentication flows are driven by installed rclone connectors. They have
 not been tested with real Google, Microsoft, Apple or other cloud accounts in
 this environment. Provider support and account policies can vary.
@@ -314,7 +313,8 @@ B2. The wizard uses rclone's [structured configuration protocol](https://rclone.
 for provider-specific questions, browser OAuth, drive selection and two-factor
 prompts. Availability depends on the installed rclone backend/version.
 
-Account setup is staged in a mode-0700 temporary directory. Rclone's configuration
+First enable **Settings → Credentials**. Account setup is staged in an encrypted
+configuration inside a mode-0700 temporary directory. Rclone's configuration
 API is exposed only on a private mode-0600 Unix socket, never a TCP listener.
 Credentials and continuation state are sent in HTTP request bodies over that
 socket, not command-line arguments or activity logs. Browser sign-in is initiated
@@ -323,11 +323,11 @@ step. Cancel discards local staged configuration; any access already granted at
 the provider can be revoked in that provider's account settings.
 
 After configuration, the wizard tests read access by listing root directories.
-Only after explicit confirmation does it append the new remote to the existing
+Only after explicit confirmation does it append the new remote to Vaultbox’s encrypted
 rclone configuration, preserving other sections and refusing name collisions.
 The file is saved atomically with private permissions and a concurrent-edit
-check. Existing encrypted or symlinked rclone configuration files must currently
-use the existing-setup import path. Credentials are held by rclone; Vaultbox
+check. Externally encrypted or symlinked rclone configurations cannot be copied through
+this migration; keep them externally managed. Credentials are held by rclone; Vaultbox
 profiles store only remote identifiers and settings.
 
 The final step adds the connected account to the sidebar with file browsing and capacity monitoring.
@@ -336,7 +336,21 @@ or install mount services. Live drives and backups can be configured separately
 through Edit connection. Quota reporting is unavailable on some backends even
 when their connection test succeeds.
 
-For iCloud, follow [rclone's current iCloud guidance](https://rclone.org/iclouddrive/)
+Google Drive, OneDrive and Dropbox use browser authorization. Vaultbox does not
+show account-password or manual-token fields for these providers. The consent
+screen may name rclone. Google Drive starts with read-only access; choose file
+management access if uploads are needed. Review the account and credential
+storage before saving. Tokens are encrypted in Vaultbox’s managed configuration.
+The optional cloud-store unlock key is separate from backup-password keyring entries.
+Disconnecting a Vaultbox profile does not revoke the provider's authorization or
+remove a shared rclone connection; use the provider's account settings to revoke access.
+
+For iCloud, Vaultbox asks for consent before starting local credential-based
+sign-in. This connector uses the Apple Account password and two-factor verification,
+not browser OAuth or an app-specific password. Rclone saves the password with
+reversible obscuring inside the encrypted configuration. The outer credential-store
+encryption protects the password and session tokens together.
+Follow [rclone's current iCloud guidance](https://rclone.org/iclouddrive/)
 for two-factor authentication, web access and trusted-device approval. The wizard
 does not bypass Apple's security settings. SFTP setup requires an existing SSH
 key and a server public key verified through a trusted provider source.
@@ -384,7 +398,7 @@ empty-output commands are reported as problems. Tools unrelated to the selected
 profile's enabled workflows are omitted. Version checks do not establish full
 provider compatibility and Vaultbox never installs packages automatically.
 
-**Manage providers → Renew cloud sign-in** stages OAuth renewal for existing
+**Manage providers → Reconnect account** stages OAuth renewal for existing
 Google Drive, OneDrive and Dropbox rclone accounts. It tests read access before
 saving and permits only the token to change; changed provider options or a
 concurrent edit to the live config abort the save. Users must confirm they chose
@@ -556,9 +570,9 @@ completed storage operation failed. **Forget saved keyring password** removes
 only Vaultbox's credential for that repository. Keep your own recovery copy.
 
 **Use for this operation only** does not retain the supplied password. It does
-not remove an already saved keyring password. Failed repository operations clear
-the reusable session credential and require another unlock; no failed password
-is saved. Restic subprocesses receive explicit credentials through their private
+not remove an already saved keyring password. Confirmed restic authentication failures (exit code 12) clear the reusable session
+credential and require another unlock. Cancellation, network failures and local
+filesystem errors preserve previously validated credentials; no failed password is saved. Restic subprocesses receive explicit credentials through their private
 environment, overriding configured password files and inherited password commands.
 
 A missing configured password file is reported in **Encryption, credentials and
@@ -644,3 +658,59 @@ read or saved, Vaultbox blocks new jobs and reports the error instead of silentl
 forgetting the operation. Atomic journal writes reduce crash damage but cannot
 protect against failing hardware; keep independent backups and run repository
 integrity checks when storage health is in doubt.
+
+## Terminal jobs and diagnostics
+
+`vaultbox backup PATH...` and TUI backup/confirmed rewrite-and-prune use the same
+durable queue, credential resolver, interruption review and Activity history as
+the GUI. Use a saved desktop-keyring credential, a private password file or a
+supported restic environment source. Terminal jobs report progress output and
+handle SIGINT/SIGTERM cancellation. They require the resident app to be quit;
+`vaultbox status --json` is read-only and works while it runs.
+The TUI's file-manager launch and temporary FUSE browser remain foreground
+utilities, not durable storage jobs. Closing or quitting always asks; the legacy
+`close_to_background` configuration field is retained only for compatibility.
+
+New provider identities are never recycled when profiles are removed. Text-based
+folder editing preserves spaces and refuses paths containing line breaks or
+non-UTF-8 bytes instead of silently changing backup sources.
+
+
+## Protect cloud credentials
+
+Open **Settings → Credentials** and create a unique recovery passphrase (at least
+16 characters; a long randomly generated passphrase is preferable). Save it in
+another password manager and confirm your recovery copy. This is a new local
+unlock secret, not your Apple Account password or restic backup password.
+
+Choose whether to copy existing rclone connections, then enable encrypted storage.
+The default copies connections, including crypt wrappers and transport entries,
+so their references remain intact. The copy is encrypted and verified before it
+becomes active. Keep `rclone.conf` and `store.json` from the displayed credential
+folder together in backups; keep the recovery passphrase separately.
+
+**Remember unlock key in the desktop keyring** enables future automatic unlocks
+when the desktop wallet is available. Otherwise, enter the recovery passphrase
+once per Vaultbox session. If a wallet is unavailable, setup fails rather than
+saving weaker credentials; retry without remembering to use session-only access.
+**Lock cloud credentials** clears Vaultbox's cached key and holds cloud jobs.
+Use **Unlock cloud credentials** to resume. Independent mounts already running
+retain their own credentials and must be stopped separately.
+
+Original configuration files are not automatically deleted. Settings shows the
+remaining original and offers removal after you verify the encrypted connections
+and stop or update dependent CLI tools/mounts. Removal checks the source has not
+changed and its entries are still in the encrypted copy. If token refresh or other
+edits prevent an exact comparison, review migration manually; Vaultbox will not
+delete an uncertain copy. Existing backups/snapshots may still contain the original.
+
+New managed mount services use the saved desktop-keyring key. Session-only unlock
+cannot start an independent systemd mount; enable remembering first. A locked wallet
+must be unlocked before restarting a failed mount. Existing services are not
+rewritten during migration. Never remove their original config until they have
+been updated or retired.
+
+This protects stored credential files against theft without the separate unlock
+key. It does not make an unlocked, compromised computer safe: same-user malware,
+root, keyloggers, swap and hibernation remain outside this protection. See
+[SECURITY.md](../SECURITY.md) for the exact threat model and storage format.
