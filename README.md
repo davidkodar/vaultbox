@@ -7,6 +7,47 @@ file operations, **rclone crypt** for encrypted live files, and **restic** for b
 It runs on Wayland and X11, follows Omarchy colors or the desktop's light/dark
 preference, and uses your chosen file manager, including Strata.
 
+## Screenshots
+
+Actual Vaultbox interface with fictional demo data and simulated offline provider
+responses. No real cloud accounts are connected in these screenshots.
+
+### Storage overview
+
+See storage capacity, mounted drives, backup plans and recent activity.
+
+![Vaultbox — storage overview](docs/images/01-overview.png)
+
+### Files
+
+Browse folders and files with familiar upload, download and organization controls.
+
+![Vaultbox — files](docs/images/02-files.png)
+
+### Backups
+
+Find saved snapshots and see backup status and encryption information.
+
+![Vaultbox — backups](docs/images/03-backups.png)
+
+### Activity
+
+Follow manual and automatic operations with clear results and filters.
+
+![Vaultbox — activity](docs/images/04-activity.png)
+
+### Connect your storage
+
+Choose a provider and follow its guided authorization flow.
+
+![Vaultbox — connect your storage](docs/images/05-connect.png)
+
+### Credential protection
+
+Manage encrypted cloud credentials, session locking and recovery.
+
+![Vaultbox — credential protection](docs/images/06-credentials.png)
+
 ## Features
 
 ### Storage connections and files
@@ -139,7 +180,8 @@ not automatically stop those mounts.
 
 Credentials and personal configurations belong outside this repository. Do not
 commit rclone configuration, SSH keys, restic passwords, job/history files, backup
-data, logs or screenshots. `.gitignore` excludes common private and generated files;
+data, logs or working screenshots. The approved demo images in `docs/images/` use
+fictional data and are the exception. `.gitignore` excludes common private and generated files;
 review every staged diff as well.
 
 Mutating operations are reviewed. Existing restore/download destinations are
