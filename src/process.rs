@@ -22,11 +22,18 @@ pub struct Failure {
 }
 impl fmt::Display for Failure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "{} exited with code {:?}. {}",
-            self.program, self.code, self.detail
-        )
+        match self.code {
+            Some(code) => write!(
+                f,
+                "{} exited with code {code}. {}",
+                self.program, self.detail
+            ),
+            None => write!(
+                f,
+                "{} terminated without an exit code. {}",
+                self.program, self.detail
+            ),
+        }
     }
 }
 impl std::error::Error for Failure {}

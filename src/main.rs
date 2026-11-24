@@ -8,6 +8,7 @@ mod connection_ui;
 mod credentials;
 mod design;
 mod dialog;
+mod error_help;
 mod execution;
 mod file_picker;
 mod getting_started;

@@ -3296,14 +3296,10 @@ impl Gui {
                             egui::Frame::group(ui.style())
                                 .inner_margin(12.)
                                 .show(ui, |ui| {
-                                    ui.colored_label(
-                                        ui.visuals().error_fg_color,
-                                        RichText::new("Attention needed").strong(),
-                                    );
-                                    ui.label(&error);
+                                    crate::error_help::show(ui, &error, false);
                                     ui.horizontal(|ui| {
-                                        if ui.button("Copy error details").clicked() {
-                                            ui.output_mut(|o| o.copied_text = error.clone());
+                                        if ui.add_enabled(!modal, egui::Button::new("Review activity")).clicked() {
+                                            self.page = 8;
                                         }
                                         if ui.button("Dismiss").clicked() {
                                             self.error = None;
@@ -3332,6 +3328,20 @@ impl Gui {
                         );
                     });
             });
+        if let Some(destination) = self.workbench.take_error_destination() {
+            match destination {
+                crate::error_help::Destination::Connection => self.page = 5,
+                crate::error_help::Destination::Backups => {
+                    self.page = 2;
+                    self.backup_section = 2;
+                }
+                crate::error_help::Destination::Credentials => {
+                    self.page = 6;
+                    self.settings_section = 5;
+                }
+                crate::error_help::Destination::Activity => self.page = 8,
+            }
+        }
         let p = self
             .catalog
             .profiles

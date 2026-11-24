@@ -108,6 +108,8 @@ Click any screenshot to view it at full size.
 - Activity views for running jobs, items needing attention and action history,
   with provider/source/state filters and a distinction between manual and automatic work.
 - Background workers for storage operations, job cancellation and error details.
+- Plain-language guidance for common connection, authorization, path, permission,
+  space and repository-lock errors, with expandable original technical details.
 - Paused automatic jobs and jobs missing credentials wait without repeated password
   requests. Missed schedules catch up once instead of queuing every missed interval.
 - Close dialog offering background operation or explicit quit, with active-job

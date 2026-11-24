@@ -208,6 +208,7 @@ pub struct Workbench {
     job_filter: JobFilter,
     path: PathBuf,
     error: Option<String>,
+    error_destination: Option<crate::error_help::Destination>,
     browser: Browser,
     input: String,
     file_picker: crate::file_picker::Picker,
@@ -265,6 +266,7 @@ impl Workbench {
             runtime,
             path: path.clone(),
             error,
+            error_destination: None,
             browser: Browser::default(),
             input: String::new(),
             file_picker: Default::default(),
@@ -285,6 +287,9 @@ impl Workbench {
             logs: Default::default(),
             completed: Vec::new(),
         }
+    }
+    pub fn take_error_destination(&mut self) -> Option<crate::error_help::Destination> {
+        self.error_destination.take()
     }
     pub fn backup_overview(&self, ui: &mut egui::Ui, p: &Profile, paused: bool) {
         let plans: Vec<_> = self
@@ -437,7 +442,11 @@ impl Workbench {
             } else if job.state == State::Queued {
                 ui.label(self.queue_wait_reason(&job).unwrap_or("Queued. This backup starts after earlier operations and any password request are resolved."));
             }
-            if !job.detail.is_empty() { ui.label(&job.detail); }
+            if !job.detail.is_empty() {
+                if job.state == State::Failed {
+                    if let Some(destination) = crate::error_help::show(ui, &job.detail, true) { self.error_destination = Some(destination); }
+                } else { ui.label(&job.detail); }
+            }
             if job.state.unfinished() && ui.button("Cancel this backup").clicked() { self.cancel_job(&job.id); }
         });
         ui.add_space(8.);
@@ -1062,14 +1071,12 @@ impl Workbench {
             if job.state == State::Cancelled {
                 ui.weak("Folder loading cancelled. Select Refresh folder to try again.");
             } else {
-                ui.colored_label(
-                    ui.visuals().warn_fg_color,
-                    format!(
-                        "Folder load {}. Displayed contents may be out of date. {}",
-                        job.state.label().to_lowercase(),
-                        job.detail
-                    ),
-                );
+                ui.label("Folder loading did not complete. Displayed contents may be out of date.");
+                if let Some(destination) =
+                    crate::error_help::show(ui, &job.detail, job.state == State::Failed)
+                {
+                    self.error_destination = Some(destination);
+                }
             }
         }
         ui.horizontal_wrapped(|ui| {
@@ -1840,10 +1847,13 @@ impl Workbench {
                 State::Failed | State::Cancelled | State::Interrupted
             )
         {
-            ui.colored_label(
-                ui.visuals().warn_fg_color,
-                format!("{}: {}", job.state.label(), job.detail),
-            );
+            if job.state == State::Failed {
+                if let Some(destination) = crate::error_help::show(ui, &job.detail, true) {
+                    self.error_destination = Some(destination);
+                }
+            } else {
+                ui.label(format!("{}: {}", job.state.label(), job.detail));
+            }
         }
         if self.browser.snapshots_loaded {
             ui.label(format!("{} saved backups", self.browser.snapshots.len()));
@@ -2181,6 +2191,7 @@ impl Workbench {
         let mut retry = None;
         let mut undo = None;
         let mut cancel = None;
+        let mut error_destination = None;
         for job in self
             .runtime
             .jobs()
@@ -2223,12 +2234,11 @@ impl Workbench {
                         }
                     }
                     if !expanded && matches!(job.state, State::Failed | State::Interrupted) {
-                        if let Some(line) = job.detail.lines().find(|line| !line.trim().is_empty())
-                        {
-                            ui.add(egui::Label::new(line).truncate()).on_hover_text(
-                                "Expand this row for full diagnostics and recovery actions",
-                            );
-                        }
+                        ui.label(if job.state == State::Interrupted {
+                            "Completion is unknown. Review this job before running it again."
+                        } else {
+                            crate::error_help::explain(&job.detail).title
+                        });
                     } else if !expanded
                         && job.state == State::Succeeded
                         && matches!(job.task, Task::Backup { .. })
@@ -2250,7 +2260,12 @@ impl Workbench {
                     }
                 },
                 |ui| {
-                    if !job.detail.is_empty() {
+                    if job.state == State::Failed {
+                        let same = job.provider_id == p.id && job.config == p.config;
+                        if let Some(destination) = crate::error_help::show(ui, &job.detail, same) {
+                            error_destination = Some(destination);
+                        }
+                    } else if !job.detail.is_empty() {
                         ui.strong("Result details");
                         ui.add(egui::Label::new(&job.detail).wrap());
                         if ui.small_button("Copy result details").clicked() {
@@ -2341,6 +2356,9 @@ impl Workbench {
                 },
             );
         }
+        if error_destination.is_some() {
+            self.error_destination = error_destination;
+        }
         if let Some(id) = acknowledged {
             self.acknowledge_recovery(&id);
         }
@@ -2414,11 +2432,9 @@ impl Workbench {
         if let Some(error) = self.error.clone() {
             crate::dialog::window("Storage job needs attention")
                 .collapsible(false)
+                .default_width(560.)
                 .show(ctx, |ui| {
-                    ui.label(&error);
-                    if ui.button("Copy details").clicked() {
-                        ui.output_mut(|o| o.copied_text = error.clone());
-                    }
+                    crate::error_help::show(ui, &error, false);
                     if ui.button("Dismiss").clicked() {
                         self.error = None;
                     }

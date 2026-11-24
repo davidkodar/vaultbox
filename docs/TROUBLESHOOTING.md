@@ -6,6 +6,18 @@ Start with **Connection & security → Recheck connection**, then inspect the fa
 checks. Jobs and Activity contain operation-specific outcomes. Copied diagnostics
 can contain private paths and account identifiers; review them before sharing.
 
+Common operation failures now show a short explanation and a suggested next step.
+Expand **Technical details** to see and copy the original diagnostic message.
+Where the failed job matches the currently selected provider and configuration,
+a button opens the relevant settings or diagnostics. It does not reconnect,
+change credentials, remove locks or repeat the operation automatically.
+
+Guidance is based on recognizable message text, not exit codes alone. Unknown
+errors remain available in full, and interrupted jobs retain their separate
+recovery guidance. A timeout does not mean a password is wrong; a missing folder
+does not mean storage is empty. Failed transfers may have partial results—inspect
+them before starting another attempt.
+
 | Symptom | What to check |
 | --- | --- |
 | Provider cannot connect | Installed rclone backend, network access, account authorization and provider-specific prompts. Test the configured remote with rclone. |
