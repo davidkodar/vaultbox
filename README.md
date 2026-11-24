@@ -106,6 +106,8 @@ Click any screenshot to view it at full size.
 - Background workers for storage operations, job cancellation and error details.
 - Close dialog offering background operation or explicit quit, with active-job
   handling, a tray menu, optional notifications and opt-in login startup.
+- A skippable Getting started guide for cloud files, encrypted backups, and existing
+  setups, available again from the sidebar.
 - Settings, provider management, and an About page with credits and repository links.
 - CLI/TUI access, including status reporting and backups through the shared job runtime.
 
@@ -142,6 +144,11 @@ cargo build --release --locked --offline
 ```
 
 ## First use
+
+The Getting started guide opens on a normal launch until you dismiss it. Choose
+cloud files, backups, or an existing setup; each path links to the relevant tools.
+You can skip it and reopen it from the sidebar whenever you need it. The guide
+does not mark a connection or backup as verified just because you opened a page.
 
 1. Open **Settings → Credentials**, create a unique recovery passphrase, and save
    it in a separate password manager. Choose whether to copy existing rclone

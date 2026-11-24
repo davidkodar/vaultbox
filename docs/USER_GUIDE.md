@@ -22,11 +22,23 @@ and a file manager. System-default launching uses `xdg-open`; explicit installed
 app selections use `gio launch`. Yazi uses `xdg-terminal-exec`. Desktop appearance detection uses
 `gdbus` and the XDG appearance portal when available.
 
+## Getting started
+
+The guide opens on normal launch until you choose **Skip guide and open overview**.
+You can reopen it using **Getting started** in the sidebar or `vaultbox open getting-started`.
+Choose **Browse cloud files**, **Protect my folders**, or **Use an existing setup**.
+Each path explains the next steps and opens the existing setup tools; it does not
+connect accounts, create repositories, or start backups automatically.
+
+The backup path includes a restore test. Opening a step is not proof that a
+connection works or that a backup is recoverable. Existing external schedules
+and services are not adopted by importing a provider.
+
 ## Navigation
 
 The left sidebar lists configured storage providers. Selecting one scopes
 Overview, Files, Backups and Connection & security to that provider.
-Activity, Settings and Quit Vaultbox are grouped at the bottom. Manage accounts
+Activity, Settings, Getting started and Quit Vaultbox are grouped at the bottom. Manage accounts
 from **Connection & security → Manage storage accounts**.
 
 Backups opens on **Saved backups**, with separate tabs for Plans, Maintenance

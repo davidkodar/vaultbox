@@ -16,6 +16,8 @@ pub enum Appearance {
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {
     pub appearance: Appearance,
+    /// The starting guide was explicitly dismissed; this is not setup completion.
+    pub guide_dismissed: bool,
     pub binary_units: bool,
     pub notifications: bool,
     /// Legacy preference retained for configuration compatibility; closing always asks.
@@ -29,6 +31,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             appearance: Appearance::Automatic,
+            guide_dismissed: false,
             binary_units: false,
             notifications: false,
             close_to_background: true,
@@ -239,6 +242,21 @@ mod tests {
             assert!(catalog.validate().is_err());
         }
     }
+    #[test]
+    fn guide_preference_is_compatible_with_existing_settings() {
+        let legacy: Settings = toml::from_str("text_scale = 0.8").unwrap();
+        assert!(!legacy.guide_dismissed);
+        assert_eq!(legacy.text_scale, 0.8);
+        let dismissed = Settings {
+            guide_dismissed: true,
+            ..legacy
+        };
+        let saved = toml::to_string(&dismissed).unwrap();
+        let loaded: Settings = toml::from_str(&saved).unwrap();
+        assert!(loaded.guide_dismissed);
+        assert_eq!(loaded.text_scale, 0.8);
+    }
+
     #[test]
     fn background_opacity_defaults_and_validates() {
         let legacy: Settings = toml::from_str("text_scale = 0.8").unwrap();

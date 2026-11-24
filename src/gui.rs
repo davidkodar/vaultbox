@@ -393,6 +393,7 @@ pub fn launch(
         Some("security") => 5,
         Some("files") => 1,
         Some("jobs") => 8,
+        Some("getting-started") => 9,
         _ => 0,
     };
     let (catalog, revision) = match Catalog::load(&path, initial) {
@@ -404,7 +405,11 @@ pub fn launch(
     let mut app = Gui::new(catalog, path, revision, &headless_ctx);
     app.startup = Some(crate::startup::Setup::for_user(legacy_path)?);
     app.refresh_startup();
-    app.page = page;
+    app.page = if page_name.is_none() && !app.catalog.settings.guide_dismissed {
+        9
+    } else {
+        page
+    };
     app.backup_section = match page_name {
         Some("plans") => 1,
         Some("restore") => 2,
@@ -460,6 +465,7 @@ pub(crate) struct Gui {
     status_refresh: Option<Receiver<(String, Config, Status)>>,
     status_cancel: Arc<AtomicBool>,
     page: usize,
+    guide_goal: crate::getting_started::Goal,
     backup_section: usize,
     settings_section: usize,
     cloud_credentials: crate::cloud_store_ui::Panel,
@@ -760,6 +766,7 @@ impl Gui {
             status_refresh: None,
             status_cancel: Arc::new(AtomicBool::new(false)),
             page: 0,
+            guide_goal: Default::default(),
             backup_section: 2,
             settings_section: 0,
             cloud_credentials: Default::default(),
@@ -2012,6 +2019,37 @@ impl Gui {
             });
         });
     }
+    fn getting_started(&mut self, ui: &mut egui::Ui) {
+        Self::heading(ui, "Getting started", "Your storage, at your own pace.");
+        use crate::getting_started::Action as GuideAction;
+        match crate::getting_started::show(ui, &mut self.guide_goal, crate::cloud_store::enabled())
+        {
+            Some(GuideAction::Credentials) => {
+                self.page = 6;
+                self.settings_section = 5;
+            }
+            Some(GuideAction::Connect) => self.new_provider(),
+            Some(GuideAction::Import) => self.import_provider(),
+            Some(GuideAction::Security) => self.page = 5,
+            Some(GuideAction::Encryption) => self.page = 7,
+            Some(GuideAction::Backups) => {
+                self.page = 2;
+                self.backup_section = 0;
+            }
+            Some(GuideAction::Restore) => {
+                self.page = 2;
+                self.backup_section = 2;
+            }
+            Some(GuideAction::Dismiss) => {
+                let mut catalog = self.catalog.clone();
+                catalog.settings.guide_dismissed = true;
+                self.save_catalog(catalog);
+                self.page = 0;
+            }
+            None => {}
+        }
+    }
+
     fn settings_page(&mut self, ui: &mut egui::Ui) {
         Self::heading(
             ui,
@@ -2763,6 +2801,7 @@ impl Gui {
                     self.hidden = false;
                     self.page = match page.as_str() {
                         "jobs" => 8,
+                        "getting-started" => 9,
                         "settings" => 6,
                         "providers" => 7,
                         "backups" | "plans" | "restore" | "maintenance" => 2,
@@ -3065,7 +3104,7 @@ impl Gui {
                 use crate::design::{Icon, nav};
                 egui::ScrollArea::vertical()
                     .id_salt("storage-navigation")
-                    .max_height((ui.available_height() - 190.).max(100.))
+                    .max_height((ui.available_height() - 280.).max(60.))
                     .show(ui, |ui| {
                         ui.add_space(8.);
                         ui.heading(RichText::new("Vaultbox").size(25.).strong());
@@ -3139,6 +3178,9 @@ impl Gui {
                         self.quit = true;
                     }
                     ui.add_enabled_ui(!modal, |ui| {
+                        if nav(ui, "Getting started", Icon::Overview, self.page == 9).clicked() {
+                            self.page = 9;
+                        }
                         if nav(ui, "Settings", Icon::Settings, self.page == 6).clicked() {
                             self.page = 6;
                         }
@@ -3262,7 +3304,7 @@ impl Gui {
                             !self.legacy_permit.is_some()
                                 && !modal
                                 && (!self.workbench.active()
-                                    || matches!(self.page, 0 | 1 | 2 | 4 | 6 | 8)),
+                                    || matches!(self.page, 0 | 1 | 2 | 4 | 6 | 8 | 9)),
                             |ui| match self.page {
                                 0 => self.overview(ui),
                                 1 => self.files(ui),
@@ -3272,6 +3314,7 @@ impl Gui {
                                 5 => self.security(ui),
                                 6 => self.settings_page(ui),
                                 8 => self.activity_hub(ui),
+                                9 => self.getting_started(ui),
                                 _ => self.providers(ui),
                             },
                         );

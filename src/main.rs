@@ -9,6 +9,7 @@ mod design;
 mod dialog;
 mod execution;
 mod file_picker;
+mod getting_started;
 mod gui;
 mod history;
 mod job_runtime;
