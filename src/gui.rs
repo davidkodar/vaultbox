@@ -459,6 +459,7 @@ pub(crate) struct Gui {
     pub(crate) hidden: bool,
     pub(crate) transparency_supported: bool,
     schedules_paused: bool,
+    update_status: crate::update_status::Monitor,
     workbench: crate::workbench::Workbench,
     catalog: Catalog,
     c: Config,
@@ -760,6 +761,7 @@ impl Gui {
             hidden: false,
             transparency_supported: false,
             schedules_paused: false,
+            update_status: crate::update_status::Monitor::new(),
             workbench,
             catalog,
             c,
@@ -1972,6 +1974,7 @@ impl Gui {
         ui.add_space(8.);
         Self::card(ui, |ui| {
             ui.heading("Project & updates");
+            ui.label(self.update_status.description());
             ui.label("Get the source, installation instructions and project updates on GitHub.");
             ui.horizontal_wrapped(|ui| {
                 ui.hyperlink_to("GitHub repository", REPOSITORY);
@@ -2751,6 +2754,7 @@ impl Gui {
         self.status_cancel.store(true, Ordering::Relaxed);
     }
     pub(crate) fn poll(&mut self, ctx: &egui::Context) {
+        self.update_status.poll();
         self.cloud_credentials.poll(ctx);
         if let Some(rx) = &self.status_refresh {
             match rx.try_recv() {
@@ -3275,6 +3279,17 @@ impl Gui {
                     .show(ui, |ui| {
                         ui.set_width(content_width);
                         ui.add_space(10.);
+                        if self.update_status.state == crate::update_status::State::Changed {
+                            egui::Frame::group(ui.style()).inner_margin(12.).show(ui, |ui| {
+                                ui.strong("Update installed — restart when ready");
+                                ui.label(self.update_status.description());
+                                if ui.add_enabled(!modal, egui::Button::new("Review quit options…")).clicked() {
+                                    self.quit = true;
+                                }
+                                ui.small("Let active jobs finish first. Keeping Vaultbox in the background continues using this running build.");
+                            });
+                            ui.add_space(12.);
+                        }
                         if crate::cloud_store::waiting() {
                             ui.group(|ui|{ui.strong("Cloud credentials are locked");ui.label("Cloud jobs wait until you unlock credentials. Existing mount processes must be stopped separately.");if ui.button("Unlock cloud credentials").clicked(){self.page=6;self.settings_section=5;}});
                             ui.add_space(12.);

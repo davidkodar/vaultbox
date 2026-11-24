@@ -39,6 +39,7 @@ mod status;
 mod terminal;
 mod theme;
 mod tool_checks;
+mod update_status;
 mod workbench;
 use anyhow::{Context, Result, bail, ensure};
 use std::{
@@ -354,6 +355,10 @@ fn main() -> Result<()> {
         ensure!(args.len() >= 2, "--config requires a path");
         config_path = PathBuf::from(args.remove(1));
         args.remove(0);
+    }
+    if args.first().is_some_and(|s| s == "--version" || s == "-V") {
+        println!("vaultbox {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
     }
     if args.first().is_some_and(|s| s == "--help" || s == "help") {
         println!(

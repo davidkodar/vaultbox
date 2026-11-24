@@ -117,6 +117,8 @@ Click any screenshot to view it at full size.
 - A skippable Getting started guide for cloud files, encrypted backups, and existing
   setups, available again from the sidebar.
 - Settings, provider management, and an About page with credits and repository links.
+- Atomic local installation with a previous-executable rollback and a restart-needed
+  notice when the installed executable changes; active jobs are not stopped.
 - CLI/TUI access, including status reporting and backups through the shared job runtime.
 
 **Status:** an early desktop application, not a production-proven backup product.

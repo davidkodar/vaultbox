@@ -1,18 +1,17 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
-cargo build --release --offline --locked
-install -Dm755 target/release/vaultbox "$HOME/.local/bin/vaultbox"
-install -Dm644 packaging/vaultbox.svg "$HOME/.local/share/icons/hicolor/scalable/apps/vaultbox.svg"
-python3 - <<'PY'
-from pathlib import Path
-home = Path.home()
-entry = Path('packaging/vaultbox.desktop').read_text()
-entry = entry.replace('Exec=vaultbox open', f'Exec="{home}/.local/bin/vaultbox" open')
-target = home / '.local/share/applications/vaultbox.desktop'
-target.parent.mkdir(parents=True, exist_ok=True)
-target.write_text(entry)
-PY
+if (( $# > 1 )); then
+  echo "Usage: bin/install [--no-build | --rollback]" >&2
+  exit 2
+fi
+case "${1:-}" in
+  "") cargo build --release --offline --locked ;;
+  --no-build) ;;
+  --rollback) exec python3 bin/install-files.py --rollback ;;
+  *) echo "Usage: bin/install [--no-build | --rollback]" >&2; exit 2 ;;
+esac
+python3 bin/install-files.py
 if command -v update-desktop-database >/dev/null; then
-  update-desktop-database "$HOME/.local/share/applications"
+  update-desktop-database "$HOME/.local/share/applications" || echo "Launcher installed; desktop cache refresh failed. Log out and back in if it is not visible." >&2
 fi

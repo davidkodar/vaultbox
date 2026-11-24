@@ -42,7 +42,7 @@ bin/install
 ```
 
 The first build may download dependencies. `bin/install` then rebuilds offline
-and installs these files:
+and uses Python 3 to stage and atomically install these files:
 
 - `~/.local/bin/vaultbox`
 - `~/.local/share/applications/vaultbox.desktop`
@@ -78,23 +78,58 @@ while another resident instance is running: quit the first instance before chang
 
 ## Update
 
-Quit Vaultbox explicitly, wait for active work to finish, then update and rebuild:
+Update the checkout and install the new build:
 
 ```sh
 git pull --ff-only
 cargo build --release --locked
-bin/install
+bin/install --no-build
 ```
 
-Reopen the app from the launcher. Merely closing its window usually leaves the old
-resident process running. Updating does not migrate or replace remote data.
+`bin/install` without arguments also builds offline before installing. `--no-build`
+uses the existing release binary. Installation stages files before replacing the
+executable atomically, so it does not truncate the executable used by an existing
+process. It takes an installation lock to serialize concurrent installers, and
+refuses symlinked executable targets. Settings, credentials, jobs, user services
+and remote storage are not edited by the installer.
+
+The running application continues using its loaded build. Builds with update
+monitoring show **Update installed — restart when ready** after detecting a changed
+executable (normally within 15 seconds). The About page also reports the local
+installation state. These checks do not contact GitHub or compare release versions.
+Installing an identical build preserves the executable identity and rollback copy.
+
+Let active jobs finish, choose **Quit Vaultbox**, then reopen from the launcher.
+The notice's **Review quit options** button opens the existing quit/background
+choice; it never restarts or cancels work automatically. Keeping the app running
+in the background continues using the old build. Earlier builds without this
+notice still need to be fully quit and reopened after an update.
+
+### Roll back the executable
+
+When replacing a different existing build, the installer keeps one previous
+executable at `~/.local/bin/vaultbox.previous`. To swap it back:
+
+```sh
+bin/install --rollback
+```
+
+Rollback does not require a rebuild. Fully quit and reopen to use the restored
+executable. This swaps executable files only: it does not downgrade configuration,
+restore historical settings, or change remote data. An older build may reject a
+newer configuration schema; keep the current build and review compatibility before
+rolling back. Missing rollback files leave the current executable unchanged.
+
+Use `vaultbox --version` to print the package version. Development builds may share
+a package version; restart detection compares local executable identity instead.
 
 ## Remove the application
 
 Disable **Start at login** in Settings and quit Vaultbox. Inspect any live-drive
 services you created and stop/disable them deliberately if you no longer want them;
 removing the application does not remove or stop independently managed rclone mounts.
-Remove the three installed application files listed above.
+Remove the three installed application files listed above and, if present,
+`~/.local/bin/vaultbox.previous` and `~/.local/bin/.vaultbox-install.lock`.
 
 Configuration, password files, history, plans, caches, user mount units and remote
 data remain. Keep recovery secrets and verify backups before removing any of those.

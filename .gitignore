@@ -18,3 +18,5 @@ rclone.conf
 /plans.json
 /history.jsonl
 /config.toml
+
+__pycache__/

@@ -12,6 +12,7 @@ for interface icons. Heavy operations must remain off the UI thread.
 cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
+python3 -m unittest discover -s tests -p 'test_install.py'
 ```
 
 Tests invoke real command-line tools, including rclone, restic, SSH tooling and
