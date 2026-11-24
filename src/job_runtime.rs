@@ -165,19 +165,6 @@ impl Runtime {
         }
         self.save()
     }
-    pub fn fail_queued(&mut self, id: &str, detail: &str) {
-        if let Some(job) = self
-            .journal
-            .jobs
-            .iter_mut()
-            .find(|job| job.id == id && job.state == State::Queued)
-        {
-            job.state = State::Failed;
-            job.finished = Some(history::now());
-            job.detail = detail.into();
-            self.save();
-        }
-    }
     fn save(&mut self) -> bool {
         if let Err(e) = self.journal.save(&self.path) {
             self.error = Some(format!(

@@ -435,7 +435,7 @@ impl Workbench {
                 if let Some(progress) = &job.progress { progress_ui(ui, progress, self.binary_units, true); }
                 else { ui.add(egui::ProgressBar::new(0.).animate(true).text("Opening repository and preparing backup…")); }
             } else if job.state == State::Queued {
-                ui.label("Queued. This backup starts after earlier operations and any password request are resolved.");
+                ui.label(self.queue_wait_reason(&job).unwrap_or("Queued. This backup starts after earlier operations and any password request are resolved."));
             }
             if !job.detail.is_empty() { ui.label(&job.detail); }
             if job.state.unfinished() && ui.button("Cancel this backup").clicked() { self.cancel_job(&job.id); }
@@ -451,6 +451,8 @@ impl Workbench {
             ui.strong("Encrypted backups · restic");
             ui.label(if unlocked {
                 "Unlocked for this session"
+            } else if remembered && !self.credentials.available(repo) && !file {
+                "Saved password needs attention — choose Unlock backups"
             } else if remembered {
                 "Desktop keyring configured"
             } else if file {
@@ -459,7 +461,10 @@ impl Workbench {
                 "Password required"
             });
             if ui
-                .add_enabled(!self.active(), egui::Button::new("Unlock backups"))
+                .add_enabled(
+                    !self.running() && self.password_job.is_none(),
+                    egui::Button::new("Unlock backups"),
+                )
                 .clicked()
             {
                 self.credentials.allow_unlock(repo);
@@ -482,7 +487,10 @@ impl Workbench {
                 self.browser.snapshot_items.clear();
             }
             if ui
-                .add_enabled(!self.active(), egui::Button::new("Password options…"))
+                .add_enabled(
+                    !self.running() && self.password_job.is_none(),
+                    egui::Button::new("Password options…"),
+                )
                 .clicked()
                 && self.enqueue(p, Task::Snapshots)
             {
@@ -563,6 +571,27 @@ impl Workbench {
     pub fn completed(&mut self) -> Vec<history::Entry> {
         std::mem::take(&mut self.completed)
     }
+    fn queue_wait_reason(&self, job: &Job) -> Option<&'static str> {
+        if job.state != State::Queued {
+            return None;
+        }
+        if crate::cloud_store::waiting() && crate::job_runtime::uses_cloud(job) {
+            return Some("Waiting for cloud credentials — unlock in Settings → Credentials");
+        }
+        if job.automatic && matches!(job.task, Task::Backup { .. }) && self.scheduling_paused {
+            return Some("Automatic backup waiting — scheduling is paused");
+        }
+        if job.automatic
+            && job.task.needs_password()
+            && crate::repository_access::needs_prompt(&job.config, &self.credentials)
+        {
+            return Some(
+                "Automatic backup waiting — choose Unlock backups to restore password access",
+            );
+        }
+        None
+    }
+
     pub fn status(&self) -> String {
         if self.password_job.is_some() {
             return "Waiting for backup password".into();
@@ -580,7 +609,13 @@ impl Workbench {
             .find(|j| j.state == State::Running);
         match running {
             Some(j) => format!("{} · {} · {queued} queued", j.task.label(), j.provider_name),
-            None => format!("{queued} storage jobs queued"),
+            None => self
+                .runtime
+                .jobs()
+                .iter()
+                .find_map(|j| self.queue_wait_reason(j))
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("{queued} storage jobs queued")),
         }
     }
     pub fn running(&self) -> bool {
@@ -914,20 +949,16 @@ impl Workbench {
         {
             return;
         }
-        if let Some(index) = self.runtime.jobs().iter().position(|j| {
-            j.state == State::Queued
-                && !(crate::cloud_store::waiting() && crate::job_runtime::uses_cloud(j))
-        }) {
+        if let Some(index) = self
+            .runtime
+            .jobs()
+            .iter()
+            .position(|j| j.state == State::Queued && self.queue_wait_reason(j).is_none())
+        {
             let job = &self.runtime.jobs()[index];
             let prompt = job.task.needs_password()
                 && crate::repository_access::needs_prompt(&job.config, &self.credentials);
-            if prompt && job.automatic {
-                let id = job.id.clone();
-                let detail = "Scheduled backup could not start: unlock backups or restore access to the saved keyring/password file.";
-                self.runtime.fail_queued(&id, detail);
-                self.error = Some(detail.into());
-                self.runtime_error();
-            } else if prompt {
+            if prompt {
                 self.password_job = Some(job.id.clone());
             } else {
                 self.launch(index, String::new(), ctx);
@@ -2173,6 +2204,9 @@ impl Workbench {
                     seconds,
                 },
                 |ui, expanded| {
+                    if let Some(reason) = self.queue_wait_reason(job) {
+                        ui.label(reason);
+                    }
                     if job.state == State::Running {
                         if let Some(progress) = &job.progress {
                             progress_ui(
@@ -3825,6 +3859,102 @@ mod tests {
         assert_eq!(filtered, vec![1]);
         assert_eq!(items[filtered[0]].path, "provider-a");
         assert!(visible_files(&items, "missing", FileOrder::Name).is_empty());
+    }
+
+    #[test]
+    fn queued_automatic_jobs_wait_without_failing_or_blocking_manual_unlock() {
+        let d = tempfile::tempdir().unwrap();
+        let mut w = Workbench::new(d.path().join("jobs.json"));
+        let mut config = vaultbox::Config::defaults(d.path());
+        config.password_file = None;
+        let p = Profile {
+            id: "fixture".into(),
+            config,
+        };
+        assert!(w.enqueue_source(
+            &p,
+            Task::Backup {
+                folders: vec![d.path().into()],
+                tag: Some("vaultbox-plan-daily".into())
+            },
+            true
+        ));
+        let ctx = egui::Context::default();
+        w.scheduling_paused = true;
+        w.tick(&ctx, false);
+        assert_eq!(w.runtime.jobs()[0].state, State::Queued);
+        assert!(w.status().contains("paused"));
+        w.scheduling_paused = false;
+        for _ in 0..3 {
+            w.tick(&ctx, false);
+        }
+        assert_eq!(w.runtime.jobs()[0].state, State::Queued);
+        assert!(w.runtime.jobs()[0].started.is_none());
+        assert!(w.password_job.is_none());
+        assert!(w.error.is_none());
+        assert!(w.status().contains("Unlock backups"));
+        // The actual Unlock control must remain usable while automatic work waits.
+        let draw = |w: &mut Workbench, events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1200., 800.),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| w.backup_access(ui, &p));
+                },
+            )
+        };
+        let output = draw(&mut w, vec![]);
+        let pos = output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::epaint::Shape::Text(text) if text.galley.text() == "Unlock backups" => {
+                    Some(text.pos + text.galley.size() * 0.5)
+                }
+                _ => None,
+            })
+            .expect("Unlock control");
+        for pressed in [true, false] {
+            draw(
+                &mut w,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        assert_eq!(w.runtime.jobs().len(), 2);
+        w.tick(&ctx, false);
+        assert_eq!(
+            w.password_job.as_deref(),
+            Some(w.runtime.jobs()[1].id.as_str())
+        );
+        assert_eq!(w.runtime.jobs()[0].state, State::Queued);
+        assert!(!w.running());
+        w.credentials
+            .validated(
+                &p.config.repository,
+                "fixture",
+                crate::credentials::Retention::Session,
+                w.credentials.generation(&p.config.repository),
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+        assert!(w.queue_wait_reason(&w.runtime.jobs()[0]).is_none());
+        w.scheduling_paused = true;
+        assert!(w.queue_wait_reason(&w.runtime.jobs()[0]).is_some());
+        assert!(w.queue_wait_reason(&w.runtime.jobs()[1]).is_none());
     }
 
     #[test]

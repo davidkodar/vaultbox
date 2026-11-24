@@ -128,12 +128,25 @@ impl Credentials {
                 "No saved credential. Enter the backup password."
             );
         }
-        let secret = keyring("lookup", repo, None, cancel)?;
-        ensure!(
-            !secret.is_empty(),
-            "No password was returned by the desktop keyring. Unlock backups and enter it again."
-        );
-        Ok(secret)
+        self.finish_lookup(repo, keyring("lookup", repo, None, cancel), cancel)
+    }
+    fn finish_lookup(
+        &self,
+        repo: &str,
+        result: Result<Zeroizing<String>>,
+        cancel: &AtomicBool,
+    ) -> Result<Zeroizing<String>> {
+        let result = result.and_then(|secret| {
+            ensure!(!secret.is_empty(), "No password was returned by the desktop keyring. Unlock backups and enter it again.");
+            Ok(secret)
+        });
+        // Do not repeatedly open wallet prompts from unattended schedules after a
+        // failed lookup. Keep the saved keyring preference; an explicit unlock
+        // with a validated password restores access. Cancellation is not rejection.
+        if result.is_err() && !cancel.load(Ordering::Relaxed) {
+            self.reject(repo);
+        }
+        result
     }
     /// Retain only after restic has successfully authenticated the repository.
     pub fn validated(
@@ -399,6 +412,42 @@ fn keyring_command(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn failed_wallet_lookup_holds_unattended_access_until_explicit_validation() {
+        let d = tempfile::tempdir().unwrap();
+        let c = super::Credentials::new(d.path().join("credentials.json"));
+        c.state.lock().unwrap().remembered.insert("repo".into());
+        assert!(c.available("repo"));
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        assert!(
+            c.finish_lookup("repo", Err(anyhow::anyhow!("Wallet unavailable")), &cancel)
+                .is_err()
+        );
+        assert!(!c.available("repo"));
+        assert!(c.remembered("repo"));
+        c.validated(
+            "repo",
+            "fixture",
+            super::Retention::Session,
+            c.generation("repo"),
+            &cancel,
+        )
+        .unwrap();
+        assert!(c.available("repo"));
+        cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(
+            c.finish_lookup("repo", Err(anyhow::anyhow!("Cancelled")), &cancel)
+                .is_err()
+        );
+        assert!(c.available("repo"));
+        cancel.store(false, std::sync::atomic::Ordering::Relaxed);
+        assert!(
+            c.finish_lookup("repo", Ok(zeroize::Zeroizing::new(String::new())), &cancel)
+                .is_err()
+        );
+        assert!(!c.available("repo"));
+    }
+
     use super::*;
     #[test]
     fn wallet_backpressure_remains_cancellable() {

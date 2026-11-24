@@ -750,3 +750,27 @@ The confirmation records your assessment of that particular restore, alongside
 its snapshot and destination. It does not certify all files or snapshots and does
 not replace restic repository integrity checks. It is retained with the restore
 job; no cloud files are changed by confirming it.
+
+## Waiting automatic backups
+
+Pausing schedules prevents queued automatic backups from starting; it does not
+cancel a running backup or stop manually requested work. Resume scheduling from
+the tray when ready. If a queued automatic backup loses password access, it stays
+queued without opening a password dialog or recording a failed backup attempt.
+Use **Unlock backups** or **Password options** on that provider to restore access.
+Those controls remain available while automatic work is waiting.
+
+Plans using an rclone repository also wait when the cloud credential store is
+locked. Unlock it in **Settings → Credentials**. Waiting reasons appear in the
+status bar, backup progress and Activity. A failed desktop-keyring lookup stops
+further automatic lookups for that repository during this session; explicitly
+unlock and validate the password to restore access. Saved keyring entries are
+not deleted, and cancelling a lookup does not invalidate credentials.
+
+After sleep or a period when Vaultbox was not running, each eligible plan queues
+one catch-up run and schedules its next interval from that dispatch time. It does
+not enqueue one backup for every missed interval. Interrupted jobs still require
+review before schedules resume. This does not wake the computer or run after logout.
+Network failures during an actual backup remain visible failures; Vaultbox does
+not infer internet reachability or silently replay a potentially partial operation.
+Review the result and run again, or allow the next scheduled attempt.

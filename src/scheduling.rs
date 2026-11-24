@@ -17,6 +17,7 @@ pub enum Readiness {
     StorageError,
     Recovery,
     Credentials,
+    CloudCredentials,
     Paused,
     Pending,
     Ready,
@@ -30,6 +31,7 @@ impl Readiness {
                 | Self::StorageError
                 | Self::Recovery
                 | Self::Credentials
+                | Self::CloudCredentials
         )
     }
     pub fn explanation(self) -> &'static str {
@@ -46,12 +48,15 @@ impl Readiness {
             Self::Credentials => {
                 "Blocked: scheduled backups need a saved keyring password or an existing private password file. Unlock backups to configure credentials."
             }
+            Self::CloudCredentials => {
+                "Waiting: unlock cloud credentials in Settings → Credentials. The scheduled backup has not started."
+            }
             Self::Paused => "Scheduling is temporarily paused. Running backups continue.",
             Self::Pending => {
                 "A backup for this plan is already queued or running. No duplicate will be scheduled."
             }
             Self::Ready => {
-                "Scheduling enabled while Vaultbox is running. Repository access and credentials are checked when each backup runs."
+                "Scheduling enabled while Vaultbox is running. After sleep or time with Vaultbox closed, one missed run catches up when eligible; missed intervals do not create a backlog. Repository access is checked when the backup runs."
             }
         }
     }
@@ -102,6 +107,9 @@ pub fn readiness(
     }
     if jobs.recovery_blocks(profile) {
         return Readiness::Recovery;
+    }
+    if plan.config.repository.starts_with("rclone:") && crate::cloud_store::waiting() {
+        return Readiness::CloudCredentials;
     }
     if !(credentials.remembered(&plan.config.repository)
         && credentials.available(&plan.config.repository))
@@ -195,6 +203,63 @@ mod tests {
             Credentials::new(root.join("credentials.json")),
         )
     }
+    #[test]
+    fn locked_cloud_holds_rclone_schedule_without_advancing_due_time() {
+        if std::env::var_os("VAULTBOX_TEST_SCHEDULE_CLOUD_CHILD").is_none() {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "scheduling::tests::locked_cloud_holds_rclone_schedule_without_advancing_due_time"])
+                .env("VAULTBOX_TEST_SCHEDULE_CLOUD_CHILD", "1").output().unwrap();
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stdout)
+            );
+            return;
+        }
+        let d = tempfile::tempdir().unwrap();
+        let (mut plans, mut profile, mut jobs, credentials) = fixture(d.path());
+        let root = d.path().join("cloud");
+        std::fs::create_dir(&root).unwrap();
+        crate::cloud_store::configure(root);
+        crate::cloud_store::lock();
+        assert_eq!(
+            readiness(
+                &plans.items[0],
+                Some(&profile),
+                &jobs,
+                &credentials,
+                false,
+                false
+            ),
+            Readiness::Ready
+        );
+        profile.config.repository = "rclone:fixture:backups".into();
+        plans.items[0].config = profile.config.clone();
+        assert_eq!(
+            readiness(
+                &plans.items[0],
+                Some(&profile),
+                &jobs,
+                &credentials,
+                false,
+                false
+            ),
+            Readiness::CloudCredentials
+        );
+        dispatch_due(
+            &mut plans,
+            &d.path().join("plans.json"),
+            &[profile],
+            &mut jobs,
+            &credentials,
+            false,
+            100,
+        )
+        .unwrap();
+        assert!(jobs.jobs().is_empty());
+        assert_eq!(plans.items[0].next_due, 1);
+    }
+
     #[test]
     fn displayed_blockers_and_dispatch_use_the_same_decision() {
         let d = tempfile::tempdir().unwrap();
