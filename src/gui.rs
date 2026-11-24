@@ -1952,7 +1952,7 @@ impl Gui {
             ui.label("Private storage, in one place.");
             ui.weak(format!(
                 "Version {} · Linux · {}",
-                env!("CARGO_PKG_VERSION"),
+                crate::build_info::version(),
                 std::env::consts::ARCH
             ));
             ui.label("A native desktop app for managing storage providers, encrypted drives and versioned backups.");
@@ -1964,7 +1964,7 @@ impl Gui {
                 ui.output_mut(|o| {
                     o.copied_text = format!(
                         "Vaultbox {}\nPlatform: Linux ({})\nProject: {}\nLicense: MIT",
-                        env!("CARGO_PKG_VERSION"),
+                        crate::build_info::version(),
                         std::env::consts::ARCH,
                         REPOSITORY
                     )

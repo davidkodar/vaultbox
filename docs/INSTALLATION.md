@@ -120,8 +120,13 @@ restore historical settings, or change remote data. An older build may reject a
 newer configuration schema; keep the current build and review compatibility before
 rolling back. Missing rollback files leave the current executable unchanged.
 
-Use `vaultbox --version` to print the package version. Development builds may share
-a package version; restart detection compares local executable identity instead.
+Use `vaultbox --version` to print the package version, Git revision and source
+state. About and **Copy app information** include the same identity. A build from
+modified or untracked source is labeled `modified source`; an archive without its
+own Git metadata reports `unknown; source archive`. This identifies the source at
+build time, not the current checkout, and is not a signature or authenticity check.
+No build timestamp, username or local path is included. Restart detection still
+compares local executable identity.
 
 ## Remove the application
 

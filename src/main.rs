@@ -2,6 +2,7 @@ mod account;
 mod activity_ui;
 mod background;
 mod backup_health;
+mod build_info;
 mod cloud_store;
 mod cloud_store_ui;
 mod connection_ui;
@@ -357,7 +358,7 @@ fn main() -> Result<()> {
         args.remove(0);
     }
     if args.first().is_some_and(|s| s == "--version" || s == "-V") {
-        println!("vaultbox {}", env!("CARGO_PKG_VERSION"));
+        println!("vaultbox {}", crate::build_info::version());
         return Ok(());
     }
     if args.first().is_some_and(|s| s == "--help" || s == "help") {

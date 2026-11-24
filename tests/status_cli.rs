@@ -50,3 +50,23 @@ fn status_exit_code_matches_failed_tool_checks_even_when_quota_succeeds() {
     assert_eq!(report["healthy"], true);
     assert_eq!(report["schema_version"], 1);
 }
+
+#[test]
+fn version_identifies_build_without_loading_configuration_or_tools() {
+    let temp = tempfile::tempdir().unwrap();
+    for flag in ["--version", "-V"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_vaultbox"))
+            .env_clear()
+            .env("HOME", temp.path())
+            .env("PATH", "/nonexistent")
+            .arg(flag)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert!(output.stderr.is_empty());
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert!(text.starts_with(concat!("vaultbox ", env!("CARGO_PKG_VERSION"), " (")));
+        assert!(text.contains("; "));
+        assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 0);
+    }
+}

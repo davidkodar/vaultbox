@@ -13,6 +13,7 @@ cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 python3 -m unittest discover -s tests -p 'test_install.py'
+python3 -m unittest discover -s tests -p 'test_build_identity.py'
 ```
 
 Tests invoke real command-line tools, including rclone, restic, SSH tooling and
