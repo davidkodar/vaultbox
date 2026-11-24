@@ -212,6 +212,7 @@ impl Runtime {
             progress: None,
             automatic,
             recovery_reviewed: false,
+            restore_confirmed: None,
             retention: None,
         });
         if !self.save() {
@@ -234,6 +235,34 @@ impl Runtime {
                     || job.config.repository == profile.config.repository)
         })
     }
+    pub fn confirm_restore(&mut self, id: &str, profile: &Profile) -> bool {
+        // A pending completion owns a journal snapshot. Do not race its commit.
+        if self.active() || self.finishing.is_some() || self.blocked {
+            return false;
+        }
+        let Some(index) = self.journal.jobs.iter().position(|j| {
+            j.id == id
+                && j.provider_id == profile.id
+                && j.config == profile.config
+                && j.state == State::Succeeded
+                && j.finished.is_some()
+                && matches!(j.task, Task::Restore { .. })
+        }) else {
+            return false;
+        };
+        if self.journal.jobs[index].restore_confirmed.is_some() {
+            return true;
+        }
+        self.journal.jobs[index].restore_confirmed = Some(history::now());
+        if !self.save() {
+            if let Some(job) = self.journal.jobs.iter_mut().find(|j| j.id == id) {
+                job.restore_confirmed = None;
+            }
+            return false;
+        }
+        true
+    }
+
     pub fn acknowledge_recovery(&mut self, id: &str) {
         if self.finishing.is_some() {
             return;
@@ -580,6 +609,55 @@ impl Drop for Runtime {
 mod tests {
     use super::*;
     use crate::credentials::{Credentials, Retention};
+    #[test]
+    fn restore_confirmation_requires_success_scope_and_durable_save() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("jobs.json");
+        let mut runtime = Runtime::new(path.clone());
+        let p = Profile {
+            id: "fixture".into(),
+            config: vaultbox::Config::defaults(d.path()),
+        };
+        assert!(runtime.enqueue_source(
+            &p,
+            Task::Restore {
+                snapshot: "snapshot".into(),
+                paths: vec!["/sample.txt".into()],
+                destination: d.path().join("restored")
+            },
+            false
+        ));
+        let id = runtime.jobs()[0].id.clone();
+        assert!(!runtime.confirm_restore(&id, &p));
+        runtime.fixture().jobs[0].state = State::Failed;
+        runtime.fixture().jobs[0].finished = Some(1);
+        assert!(!runtime.confirm_restore(&id, &p));
+        runtime.fixture().jobs[0].state = State::Succeeded;
+        let mut changed = p.clone();
+        changed.config.repository = "other".into();
+        assert!(!runtime.confirm_restore(&id, &changed));
+        runtime.fixture().jobs[0].task = Task::Check { read_data: true };
+        assert!(!runtime.confirm_restore(&id, &p));
+        runtime.fixture().jobs[0].task = Task::Restore {
+            snapshot: "snapshot".into(),
+            paths: vec!["/sample.txt".into()],
+            destination: d.path().join("restored"),
+        };
+        assert!(runtime.confirm_restore(&id, &p));
+        let persisted = Journal::load(&path).unwrap();
+        assert!(persisted.jobs[0].restore_confirmed.is_some());
+        assert!(crate::backup_health::latest_confirmed_restore(&persisted.jobs, &p).is_some());
+        assert!(
+            crate::backup_health::latest_confirmed_restore(&persisted.jobs, &changed).is_none()
+        );
+        runtime.fixture().jobs[0].restore_confirmed = None;
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(!runtime.confirm_restore(&id, &p));
+        assert!(runtime.jobs()[0].restore_confirmed.is_none());
+        assert!(runtime.blocked());
+    }
+
     #[test]
     fn locked_cloud_preflight_preserves_queue_without_recording_a_failed_operation() {
         let d = tempfile::tempdir().unwrap();

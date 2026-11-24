@@ -28,6 +28,16 @@ use vaultbox::{
 };
 use zeroize::{Zeroize, Zeroizing};
 
+fn file_manager_mount_root<'a>(
+    config: &'a Config,
+    path: &std::path::Path,
+) -> Option<&'a std::path::Path> {
+    [&config.backup_mount, &config.vault_mount]
+        .into_iter()
+        .find(|root| path.starts_with(root))
+        .map(PathBuf::as_path)
+}
+
 fn add_backup_folder(folders: &mut Vec<(PathBuf, bool)>, path: PathBuf) -> Result<()> {
     ensure!(
         path.is_absolute() && path.is_dir(),
@@ -313,15 +323,12 @@ impl Worker {
                 self.run(Command::new("systemctl").args(["--user", action, &self.c.vault_service]))
             }
             Action::Open(path) => {
-                let root = if path.starts_with(&self.c.backup_mount) {
-                    &self.c.backup_mount
-                } else {
-                    &self.c.vault_mount
-                };
-                ensure!(
-                    mounted(root)?,
-                    "Storage is not mounted. Start the live-vault service or mount the snapshot browser first."
-                );
+                if let Some(root) = file_manager_mount_root(&self.c, &path) {
+                    ensure!(
+                        mounted(root)?,
+                        "Storage is not mounted. Start the live-vault service or mount the snapshot browser first."
+                    );
+                }
                 ensure!(path.exists(), "Folder does not exist: {}", path.display());
                 let mut cmd =
                     vaultbox::file_manager::command(&self.catalog.settings.file_manager, &path)?;
@@ -1310,9 +1317,14 @@ impl Gui {
         ui.separator();
         Self::card(ui, |ui| self.workbench.backup_access(ui, &profile));
         ui.add_space(8.);
+        Self::card(ui, |ui| self.workbench.backup_health(ui, &profile));
+        ui.add_space(8.);
         self.workbench.backup_progress(ui, &profile);
         if self.backup_section == 2 {
             Self::card(ui, |ui| self.workbench.restores(ui, &profile));
+            if let Some(path) = self.workbench.take_restore_folder() {
+                self.start(Action::Open(path));
+            }
             return;
         }
         if self.backup_section == 1 {
@@ -3490,6 +3502,23 @@ impl Gui {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn restored_local_folders_do_not_require_a_remote_mount() {
+        let config = vaultbox::Config::defaults(std::path::Path::new("/home/fixture"));
+        assert_eq!(
+            super::file_manager_mount_root(&config, &config.backup_mount.join("snapshots/latest")),
+            Some(config.backup_mount.as_path())
+        );
+        assert_eq!(
+            super::file_manager_mount_root(&config, &config.vault_mount.join("Documents")),
+            Some(config.vault_mount.as_path())
+        );
+        assert!(
+            super::file_manager_mount_root(&config, std::path::Path::new("/tmp/restored-file"))
+                .is_none()
+        );
+    }
+
     use super::*;
     use std::path::Path;
     fn worker(dir: &Path) -> Worker {

@@ -226,6 +226,9 @@ pub struct Job {
     pub automatic: bool,
     #[serde(default)]
     pub recovery_reviewed: bool,
+    /// User opened the output of this successful restore and confirmed its contents.
+    #[serde(default)]
+    pub restore_confirmed: Option<u64>,
     #[serde(default)]
     pub retention: Option<crate::retention::Preview>,
 }
@@ -380,6 +383,7 @@ mod tests {
                     progress: None,
                     automatic: false,
                     recovery_reviewed: false,
+                    restore_confirmed: None,
                     retention: None,
                 })
                 .collect(),
@@ -421,6 +425,7 @@ mod tests {
             progress: None,
             automatic: false,
             recovery_reviewed: false,
+            restore_confirmed: None,
             retention: None,
         };
         let mut old = serde_json::to_value(&job).unwrap();
@@ -539,6 +544,7 @@ mod tests {
                 progress: None,
                 automatic: false,
                 recovery_reviewed: false,
+                restore_confirmed: None,
                 retention: None,
             }],
         };

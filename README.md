@@ -69,6 +69,10 @@ Click any screenshot to view it at full size.
 - Restic backups of selected folders with live progress, current-file information
   when reported by restic, completion summaries, and editable exclusion patterns.
 - Named backup plans with opt-in interval scheduling while Vaultbox is running.
+- Backup health showing the last successful run, source folders, schedule blockers
+  and plans due or overdue for success, based on retained jobs for the current setup.
+- A guided restore test with explicit user confirmation after opening recovered files;
+  confirmation is separate from repository integrity checks and stored with job history.
 - Repository snapshot history, including backups created outside Vaultbox with
   restic, and an in-app snapshot/file browser that does not require a FUSE mount.
 - Restores into a new destination with verification, repository integrity checks,

@@ -1,6 +1,7 @@
 mod account;
 mod activity_ui;
 mod background;
+mod backup_health;
 mod cloud_store;
 mod cloud_store_ui;
 mod connection_ui;

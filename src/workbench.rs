@@ -169,6 +169,9 @@ struct Browser {
     snapshots_loaded: bool,
     snapshot_loaded: bool,
     restore_entire: bool,
+    restore_test: bool,
+    restore_checked: Option<String>,
+    open_restore_folder: Option<PathBuf>,
     snapshot: String,
     snapshot_directory: String,
     snapshot_items: Vec<SnapshotItem>,
@@ -312,19 +315,73 @@ impl Workbench {
         } else {
             ui.label(label);
         }
-        if let Some(job) = self.runtime.jobs().iter().rev().find(|j| {
-            j.provider_id == p.id
-                && j.config == p.config
-                && matches!(j.task, Task::Backup { .. })
-                && j.state == State::Succeeded
-        }) {
-            ui.small(format!(
-                "Last completed: {}",
-                history::local_timestamp(job.finished.unwrap_or_default())
+        let jobs = self.runtime.jobs();
+        if let Some(job) = crate::backup_health::latest_backup(jobs, p, true) {
+            ui.label(format!(
+                "Last successful backup: {}",
+                job.finished
+                    .map(history::local_timestamp)
+                    .unwrap_or_else(|| "time unavailable".into())
             ));
         } else {
-            ui.small("Open Saved backups to discover existing recovery points.");
+            ui.label("No successful backup recorded for this setup. Load Saved backups to discover existing snapshots.");
         }
+        if let Some(job) = crate::backup_health::latest_backup(jobs, p, false)
+            && job.state != State::Succeeded
+        {
+            ui.colored_label(
+                ui.visuals().warn_fg_color,
+                format!("Latest backup attempt: {}", job.state.label()),
+            );
+        }
+        let overdue = plans
+            .iter()
+            .filter(|plan| {
+                plan.config == p.config && crate::backup_health::overdue(plan, jobs, history::now())
+            })
+            .count();
+        if overdue > 0 {
+            ui.colored_label(
+                ui.visuals().warn_fg_color,
+                format!("{overdue} plan(s) due or overdue for a successful backup"),
+            );
+        }
+        if let Some(job) = crate::backup_health::latest_confirmed_restore(jobs, p) {
+            ui.label(format!(
+                "Restore contents confirmed by you: {}",
+                history::local_timestamp(job.restore_confirmed.unwrap())
+            ));
+        } else {
+            ui.label("No user-confirmed restore test in retained history.");
+        }
+        ui.small("Based on retained Vaultbox jobs for this configuration; external backups are listed in Saved backups.");
+    }
+    pub fn backup_health(&self, ui: &mut egui::Ui, p: &Profile) {
+        ui.heading("Backup health");
+        self.backup_overview(ui, p, self.scheduling_paused);
+        ui.collapsing("Coverage and schedule details", |ui| {
+            if let Some(job) = crate::backup_health::latest_backup(self.runtime.jobs(), p, true)
+                && let Task::Backup { folders, .. } = &job.task {
+                ui.strong("Source folders in the last successful run");
+                for folder in folders { ui.label(folder.display().to_string()); }
+                ui.small("Exclusions apply. This is the run's source selection, not a guarantee that every file was included.");
+            }
+            if let Some(error) = &self.plans_error { ui.colored_label(ui.visuals().error_fg_color, error); }
+            for plan in self.plans.items.iter().filter(|plan| plan.provider_id == p.id) {
+                ui.separator();
+                ui.strong(&plan.name);
+                let readiness = self.plan_readiness(plan, p, self.scheduling_paused);
+                ui.label(readiness.schedule_label(plan));
+                ui.label(readiness.explanation());
+                if plan.enabled && plan.config == p.config && crate::backup_health::overdue(plan, self.runtime.jobs(), history::now()) {
+                    ui.colored_label(ui.visuals().warn_fg_color, "No successful run recorded within this plan's interval, or its first run is due. Review Plans and Activity.");
+                }
+            }
+            if crate::cloud_store::waiting() {
+                ui.colored_label(ui.visuals().warn_fg_color, "Cloud credentials are locked. Jobs that use the encrypted cloud configuration wait for unlock in Settings → Credentials.");
+            }
+            ui.small("Due times are scheduling targets, not guaranteed completion times. Vaultbox must be running and the computer awake. Repository integrity checks are separate from opening a restored file.");
+        });
     }
     pub fn backup_progress(&mut self, ui: &mut egui::Ui, p: &Profile) {
         let matches = |j: &&Job| {
@@ -348,6 +405,17 @@ impl Workbench {
         let Some(job) = latest else {
             return;
         };
+        if job.state == State::Succeeded {
+            ui.collapsing("Last backup details", |ui| {
+                if let Task::Backup { folders, .. } = &job.task {
+                    for folder in folders {
+                        ui.label(folder.display().to_string());
+                    }
+                }
+                ui.label(&job.detail);
+            });
+            return;
+        }
         egui::Frame::group(ui.style()).inner_margin(12.).show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
@@ -1627,9 +1695,69 @@ impl Workbench {
         );
     }
 
+    pub fn take_restore_folder(&mut self) -> Option<PathBuf> {
+        self.browser.open_restore_folder.take()
+    }
+
+    fn restore_test(&mut self, ui: &mut egui::Ui, p: &Profile) {
+        ui.checkbox(
+            &mut self.browser.restore_test,
+            "Guide me through a restore test",
+        );
+        if !self.browser.restore_test {
+            return;
+        }
+        egui::Frame::group(ui.style()).inner_margin(12.).show(ui, |ui| {
+            ui.strong("Try recovering one small file");
+            ui.label("1. Load saved backups below, select a snapshot and browse to a familiar small file.");
+            ui.label("2. Select that file and choose a new destination folder. Review and run the restore; Vaultbox verifies restored data.");
+            ui.label("3. After it succeeds, open the restored file in your usual app and check its contents. Then confirm below.");
+            let latest = self.runtime.jobs().iter().filter(|j| j.provider_id == p.id && j.config == p.config && matches!(j.task, Task::Restore { .. }))
+                .max_by_key(|j| j.finished.or(j.started).unwrap_or(j.created)).cloned();
+            if let Some(job) = latest {
+                ui.separator();
+                ui.label(format!("Latest restore: {}", job.state.label()));
+                if let Task::Restore { snapshot, paths, destination } = &job.task {
+                    ui.label(format!("Snapshot: {snapshot}"));
+                    ui.label(format!("Destination: {}", destination.display()));
+                    ui.small("Original snapshot paths are preserved inside this folder.");
+                    ui.collapsing("Restored selection", |ui| {
+                        if paths.is_empty() { ui.label("Entire snapshot"); }
+                        for path in paths { ui.label(path); }
+                    });
+                    if ui.button("Open restored folder").clicked() {
+                        self.browser.open_restore_folder = Some(destination.clone());
+                    }
+                    if ui.button("Copy destination path").clicked() { ui.output_mut(|o| o.copied_text = destination.display().to_string()); }
+                }
+                if let Some(confirmed) = job.restore_confirmed.filter(|_| job.state == State::Succeeded) {
+                    ui.label(format!("You confirmed the contents on {}", history::local_timestamp(confirmed)));
+                } else if job.state == State::Succeeded {
+                    let mut checked = self.browser.restore_checked.as_deref() == Some(&job.id);
+                    if ui.checkbox(&mut checked, "I opened the restored file and its contents look correct").changed() {
+                        self.browser.restore_checked = checked.then(|| job.id.clone());
+                    }
+                    if ui.add_enabled(checked && !self.runtime.active() && !self.runtime.blocked(), egui::Button::new("Record my restore test")).clicked() {
+                        if self.runtime.confirm_restore(&job.id, p) {
+                            self.browser.restore_checked = None;
+                        } else {
+                            self.error = Some("Could not record the restore test. Wait for active jobs to finish and check Activity for storage errors.".into());
+                        }
+                        self.runtime_error();
+                    }
+                } else {
+                    ui.label("Confirmation is available only after a successful restore. Failed or interrupted output may be incomplete; use a new destination when retrying.");
+                }
+            } else { ui.label("No restore recorded for this setup yet."); }
+            ui.small("Your confirmation applies only to this restore. It is retained with the job history, does not verify every snapshot, and does not replace repository integrity checks.");
+        });
+        ui.add_space(10.);
+    }
+
     pub fn restores(&mut self, ui: &mut egui::Ui, p: &Profile) {
         self.provider(p);
         ui.heading("Saved backups");
+        self.restore_test(ui, p);
         ui.weak("Recovery points stored in this repository, including backups made with the restic CLI.");
         ui.collapsing("About browsing and restoring", |ui| {
             ui.label("Browse without mounting. Files are decrypted locally when restored to a destination you choose.");

@@ -726,3 +726,27 @@ This protects stored credential files against theft without the separate unlock
 key. It does not make an unlocked, compromised computer safe: same-user malware,
 root, keyloggers, swap and hibernation remain outside this protection. See
 [SECURITY.md](../SECURITY.md) for the exact threat model and storage format.
+
+## Backup health and restore tests
+
+Overview and Backups show the last successful backup recorded by Vaultbox for the
+current provider configuration. A later failure does not replace that timestamp.
+Expand **Coverage and schedule details** for source folders, next due times and
+reasons schedules are blocked. Exclusions still apply to those source folders.
+An enabled plan is due or overdue when its first due time has arrived or its last
+recorded successful tagged run is older than its interval. Advancing the next run
+or performing an unrelated manual backup does not count as a successful plan run.
+
+This is local evidence, not a live audit of every repository. Load **Saved backups**
+to discover snapshots created outside Vaultbox. Retained history is bounded, and
+changing the provider configuration prevents old records from being presented as
+proof for the new setup.
+
+In **Backups → Saved backups**, enable **Guide me through a restore test**. Select
+a snapshot and a familiar small file, restore it into a new destination, then use
+**Open restored folder** to inspect the file in your usual application. After a
+successful restore, check the acknowledgement and choose **Record my restore test**.
+The confirmation records your assessment of that particular restore, alongside
+its snapshot and destination. It does not certify all files or snapshots and does
+not replace restic repository integrity checks. It is retained with the restore
+job; no cloud files are changed by confirming it.
