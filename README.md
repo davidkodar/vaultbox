@@ -12,41 +12,39 @@ preference, and uses your chosen file manager, including Strata.
 Actual Vaultbox interface with fictional demo data and simulated offline provider
 responses. No real cloud accounts are connected in these screenshots.
 
-### Storage overview
+**Storage overview** — capacity, mounted drives, backup plans and recent activity.
 
-See storage capacity, mounted drives, backup plans and recent activity.
+[![Vaultbox — storage overview](docs/images/01-overview.png)](docs/images/01-overview.png)
 
-![Vaultbox — storage overview](docs/images/01-overview.png)
+Click any screenshot to view it at full size.
 
-### Files
-
-Browse folders and files with familiar upload, download and organization controls.
-
-![Vaultbox — files](docs/images/02-files.png)
-
-### Backups
-
-Find saved snapshots and see backup status and encryption information.
-
-![Vaultbox — backups](docs/images/03-backups.png)
-
-### Activity
-
-Follow manual and automatic operations with clear results and filters.
-
-![Vaultbox — activity](docs/images/04-activity.png)
-
-### Connect your storage
-
-Choose a provider and follow its guided authorization flow.
-
-![Vaultbox — connect your storage](docs/images/05-connect.png)
-
-### Credential protection
-
-Manage encrypted cloud credentials, session locking and recovery.
-
-![Vaultbox — credential protection](docs/images/06-credentials.png)
+<table>
+  <tr>
+    <td width="33%" align="center">
+      <a href="docs/images/02-files.png"><img src="docs/images/02-files.png" width="280" alt="Vaultbox — files"></a><br>
+      <strong>Files</strong>
+    </td>
+    <td width="33%" align="center">
+      <a href="docs/images/03-backups.png"><img src="docs/images/03-backups.png" width="280" alt="Vaultbox — backups"></a><br>
+      <strong>Backups</strong>
+    </td>
+    <td width="33%" align="center">
+      <a href="docs/images/04-activity.png"><img src="docs/images/04-activity.png" width="280" alt="Vaultbox — activity"></a><br>
+      <strong>Activity</strong>
+    </td>
+  </tr>
+  <tr>
+    <td width="33%" align="center">
+      <a href="docs/images/05-connect.png"><img src="docs/images/05-connect.png" width="280" alt="Vaultbox — connect your storage"></a><br>
+      <strong>Connect your storage</strong>
+    </td>
+    <td width="33%" align="center">
+      <a href="docs/images/06-credentials.png"><img src="docs/images/06-credentials.png" width="280" alt="Vaultbox — credential protection"></a><br>
+      <strong>Credential protection</strong>
+    </td>
+    <td></td>
+  </tr>
+</table>
 
 ## Features
 
