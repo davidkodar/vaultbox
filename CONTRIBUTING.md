@@ -30,6 +30,15 @@ creates and removes a uniquely named runtime unit; it never starts or enables it
 Other tests create temporary local rclone/restic data. Review the ignored test
 annotations before running under containers, CI or restricted sandboxes.
 
+## Provider protocol checks
+
+Run `cargo test --locked --bin vaultbox provider_tests -- --ignored` with local TCP
+sockets allowed, rclone and ssh-keygen installed. These use isolated loopback SFTP
+and WebDAV servers, generated fixture credentials and the actual operation executor.
+The SFTP and connector-catalog checks require rclone with `host_keys` and all
+advertised backends; WebDAV also runs in CI. See the
+[provider support matrix](docs/PROVIDER_SUPPORT.md) for scope and real-account acceptance.
+
 ## Review expectations
 
 Explain the user-visible problem, resulting behavior and meaningful validation.

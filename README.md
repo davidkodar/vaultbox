@@ -126,7 +126,8 @@ on the installed rclone version. SSH-key generation and scheduling after logout 
 while the computer is off are not implemented. Tray visibility depends on desktop
 StatusNotifier support. Credential encryption protects stored files; it cannot
 protect an unlocked computer from malware running as the same user or administrator.
-See [Security](SECURITY.md) for the precise limits.
+See [Security](SECURITY.md) for the precise limits and the
+[provider support matrix](docs/PROVIDER_SUPPORT.md) for tested workflows and remaining gaps.
 
 ## Build and install
 
@@ -184,6 +185,7 @@ not automatically stop those mounts.
 | --- | --- |
 | [Installation](docs/INSTALLATION.md) | Requirements, build, update, launch and uninstall |
 | [User guide](docs/USER_GUIDE.md) | Providers, SSH, encryption, backups, restores, jobs, settings and background operation |
+| [Provider support](docs/PROVIDER_SUPPORT.md) | Verified protocols, real-account gaps and repeatable acceptance checks |
 | [Troubleshooting](docs/TROUBLESHOOTING.md) | Connection, mount, quota, portal and recovery errors |
 | [Architecture](docs/ARCHITECTURE.md) | Modules, storage formats, workers and safety boundaries |
 | [Contributing](CONTRIBUTING.md) | Development commands and test requirements |

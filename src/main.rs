@@ -25,6 +25,8 @@ mod password_prompt;
 mod path_edit;
 mod plans;
 mod process;
+#[cfg(test)]
+mod provider_tests;
 mod provision;
 mod rclone_document;
 mod repository_access;
