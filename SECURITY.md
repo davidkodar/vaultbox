@@ -1,5 +1,9 @@
 # Security
 
+For practical explanations, see [Privacy](docs/PRIVACY.md) and
+[Recovery](docs/RECOVERY.md). These describe current behavior; no independent
+security audit or certification is claimed.
+
 ## Report a vulnerability
 
 For this private repository, contact the repository owner privately through an

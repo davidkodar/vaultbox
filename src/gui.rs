@@ -1990,6 +1990,52 @@ impl Gui {
         });
         ui.add_space(8.);
         Self::card(ui, |ui| {
+            ui.heading("Privacy & recovery");
+            ui.label("Your storage connects through tools on this computer. Vaultbox has no telemetry or automatic crash-report upload.");
+            for (title, detail) in [
+                (
+                    "Who receives my data?",
+                    "rclone, restic and SSH communicate with your configured providers. Browser authorization contacts the provider. Opening a project link contacts GitHub. Vaultbox does not operate a relay for your files.",
+                ),
+                (
+                    "Where are my passwords?",
+                    "Managed cloud credentials are encrypted locally using your recovery passphrase; optional remembered access uses your desktop wallet. Backup passwords are separate. Original external configurations and password files keep their existing protection. iCloud credentials are handled by local rclone and retained in the encrypted managed store.",
+                ),
+                (
+                    "What stays on this computer?",
+                    "Settings, plans and activity can contain account names, server addresses and file paths. They are not encrypted by the cloud credential store. Mounted-drive caches, downloads and restored files can contain plaintext. Review diagnostic text before sharing it.",
+                ),
+                (
+                    "What do I need for recovery?",
+                    "Keep the cloud store's rclone.conf and store.json together, and its recovery passphrase separately. Also preserve your restic repository password, SSH access and encrypted-drive secrets. A cloud login cannot replace a lost backup password. Test a small restore before relying on a backup.",
+                ),
+                (
+                    "What happens when I lock or disconnect?",
+                    "Locking Vaultbox does not stop existing mounts or revoke cloud access. Removing a storage profile does not revoke provider tokens. Review connected apps with the provider to revoke access. No desktop app can guarantee secret protection after the computer or user session is compromised.",
+                ),
+            ] {
+                ui.collapsing(title, |ui| {
+                    ui.label(detail);
+                });
+            }
+            ui.horizontal_wrapped(|ui| {
+                ui.hyperlink_to(
+                    "Privacy guide",
+                    format!("{REPOSITORY}/blob/main/docs/PRIVACY.md"),
+                );
+                ui.hyperlink_to(
+                    "Recovery guide",
+                    format!("{REPOSITORY}/blob/main/docs/RECOVERY.md"),
+                );
+                ui.hyperlink_to(
+                    "Security details",
+                    format!("{REPOSITORY}/blob/main/SECURITY.md"),
+                );
+            });
+            ui.small("These summaries work offline. Linked guides currently require repository access. No independent security audit is claimed.");
+        });
+        ui.add_space(8.);
+        Self::card(ui, |ui| {
             ui.heading("Credits & license");
             ui.label("Vaultbox builds on the work of these open-source communities:");
             for (role, projects) in [

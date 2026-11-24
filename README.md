@@ -191,6 +191,8 @@ not automatically stop those mounts.
 | [Troubleshooting](docs/TROUBLESHOOTING.md) | Connection, mount, quota, portal and recovery errors |
 | [Architecture](docs/ARCHITECTURE.md) | Modules, storage formats, workers and safety boundaries |
 | [Contributing](CONTRIBUTING.md) | Development commands and test requirements |
+| [Privacy](docs/PRIVACY.md) | Data flows, local records, credentials and disconnecting accounts |
+| [Recovery](docs/RECOVERY.md) | What to preserve and how to test recovery on a replacement computer |
 | [Security](SECURITY.md) | Credentials, reporting vulnerabilities and known limitations |
 
 ## Data safety
