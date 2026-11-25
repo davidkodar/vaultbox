@@ -11,7 +11,7 @@ installed rclone version affect the available behavior.
 
 | Provider | Connection path | Verified here | Still needs real-provider acceptance |
 | --- | --- | --- | --- |
-| Hetzner Storage Box | SSH key and pinned host key | SFTP protocol suite; existing Hetzner backup use has been reported during development | Restricted-shell behavior, quota, account setup, reconnect and full workflow on a dedicated test account |
+| Hetzner Storage Box | SSH key and pinned host key | SFTP protocol suite; live existing-account read access over SSH/SFTP and rclone crypt; restricted-shell quota parsing and mount/service diagnostics | Guided account setup, live writes and restores, outage recovery, changed credentials and full workflow on a dedicated test account |
 | Generic SFTP | SSH key and pinned host key | Real loopback SFTP transfers; authorized and rejected keys; changed host-key rejection | Different SSH servers, encrypted keys/agents, reconnect and server-specific permissions |
 | Nextcloud / WebDAV | URL and app password | Real loopback WebDAV transfers; rejected credentials; read-only server enforcement | Nextcloud-specific behavior, HTTPS certificates, app-password expiry and reconnect |
 | Google Drive | Browser OAuth; read-only or file-management scope | Wizard authorization policy and configuration tests; installed connector availability | Browser consent, account/drive selection, permissions, file lifecycle, token renewal and restart |
@@ -30,6 +30,38 @@ Loopback tests use rclone's own SFTP/WebDAV servers. They are real protocol
 exchanges, but do not represent all server implementations. WebDAV fixtures use
 HTTP only on `127.0.0.1`; they do not establish HTTPS/TLS coverage. Demo screenshots
 and fabricated provider responses are not provider verification.
+
+## Existing Hetzner connection: read-only checks
+
+Live checks on Linux with rclone v1.75.2 verified an existing SSH-key connection
+with strict host-key verification, SFTP with pinned host keys, and a crypt remote.
+Vaultbox's `status --json` reported healthy checks and byte counters matching
+`df -k` on the restricted SSH shell. Live-vault and backup-browser mount states
+were also reported successfully.
+
+Separate rclone processes successfully inspected the SFTP root, existing restic
+repository directory and decrypted vault root twice. This verifies fresh-process
+read access with existing credentials. It does **not** establish outage recovery,
+credential renewal, guided setup or file-content correctness. Inspecting a restic
+repository directory through SFTP does not unlock its snapshots or test a restore.
+No remote files were created, modified or deleted during these checks.
+
+To inspect your own active profile without starting a job:
+
+```sh
+vaultbox status --json
+```
+
+This uses the same connection diagnostics as the desktop app and can run while
+Vaultbox is open. It contacts the configured provider and observes local mounts
+and services; it does not start a backup or mount. The output can contain account
+identifiers, local paths and diagnostic messages. Review and redact it before
+sharing; do not commit raw reports.
+
+SSH quota counters are converted from 1024-byte blocks to bytes. Decimal TB and
+binary TiB describe the same capacity using different units; Vaultbox must show
+the reported counters rather than substitute a plan's advertised capacity. A
+successful quota command does not independently validate billing or account limits.
 
 ## Repeatable protocol checks
 
