@@ -159,6 +159,29 @@ fn visible_files(items: &[FileItem], filter: &str, order: FileOrder) -> Vec<usiz
     indices
 }
 
+fn visible_snapshots(snapshots: &[Snapshot], filter: &str) -> Vec<usize> {
+    let query = filter.trim().to_lowercase();
+    snapshots
+        .iter()
+        .enumerate()
+        .filter_map(|(index, snapshot)| {
+            let matches = [
+                &snapshot.hostname,
+                &snapshot.time,
+                &snapshot.id,
+                &snapshot.short_id,
+            ]
+            .into_iter()
+            .chain(snapshot.paths.iter())
+            .any(|value| value.to_lowercase().contains(&query))
+                || crate::design::timestamp(&snapshot.time)
+                    .to_lowercase()
+                    .contains(&query);
+            matches.then_some(index)
+        })
+        .collect()
+}
+
 #[derive(Default)]
 struct Browser {
     provider: String,
@@ -174,6 +197,10 @@ struct Browser {
     visible: Vec<usize>,
     view_key: Option<(String, FileOrder)>,
     snapshots: Vec<Snapshot>,
+    snapshot_filter: String,
+    snapshot_view_key: Option<String>,
+    snapshot_visible: Vec<usize>,
+    focus_snapshots: bool,
     snapshots_loaded: bool,
     snapshot_loaded: bool,
     restore_entire: bool,
@@ -965,6 +992,8 @@ impl Workbench {
                                     && self.browser.config.as_ref() == Some(&job.config) =>
                             {
                                 self.browser.snapshots = items;
+                                self.browser.snapshot_view_key = None;
+                                self.browser.focus_snapshots = true;
                                 self.browser.snapshots_loaded = true;
                             }
                             Output::SnapshotFiles {
@@ -2116,21 +2145,50 @@ impl Workbench {
             }
         }
         if self.browser.snapshots_loaded {
-            ui.label(format!("{} saved backups", self.browser.snapshots.len()));
+            ui.horizontal_wrapped(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.browser.snapshot_filter)
+                        .hint_text("Find backup: computer, date, folder or ID")
+                        .desired_width(ui.available_width().clamp(160., 380.)),
+                )
+                .on_hover_text("Search loaded backup metadata; no remote request is made.");
+                if !self.browser.snapshot_filter.is_empty()
+                    && ui.button("Clear backup search").clicked()
+                {
+                    self.browser.snapshot_filter.clear();
+                }
+            });
+        }
+        if self.browser.snapshot_view_key.as_ref() != Some(&self.browser.snapshot_filter) {
+            self.browser.snapshot_visible =
+                visible_snapshots(&self.browser.snapshots, &self.browser.snapshot_filter);
+            self.browser.snapshot_view_key = Some(self.browser.snapshot_filter.clone());
+        }
+        if self.browser.snapshots_loaded {
+            ui.small(format!(
+                "{} of {} saved backups",
+                self.browser.snapshot_visible.len(),
+                self.browser.snapshots.len()
+            ));
+            if self.browser.snapshot_visible.is_empty() && !self.browser.snapshots.is_empty() {
+                ui.label("No backups match this search. Try a different computer, date or source folder.");
+            }
         }
         let mut browse = None;
-        egui::ScrollArea::vertical()
+        let snapshot_list = egui::ScrollArea::vertical()
             .id_salt("restore-snapshots")
+            .min_scrolled_height(140.)
             .max_height(170.)
             .show_rows(
                 ui,
                 42. + ui.text_style_height(&egui::TextStyle::Small) + ui.spacing().item_spacing.y,
-                self.browser.snapshots.len(),
+                self.browser.snapshot_visible.len(),
                 |ui, range| {
                     if pending.is_some() {
                         ui.disable();
                     }
-                    for s in &self.browser.snapshots[range] {
+                    for row in range {
+                        let s = &self.browser.snapshots[self.browser.snapshot_visible[row]];
                         if crate::design::nav(
                             ui,
                             &format!(
@@ -2161,6 +2219,9 @@ impl Workbench {
                     }
                 },
             );
+        if std::mem::take(&mut self.browser.focus_snapshots) {
+            ui.scroll_to_rect(snapshot_list.inner_rect, Some(egui::Align::Min));
+        }
         if let Some(snapshot) = browse {
             self.browser.snapshot = snapshot.clone();
             self.browser.snapshot_directory = "/".into();
@@ -2178,6 +2239,45 @@ impl Workbench {
         }
         if self.browser.snapshot.is_empty() {
             return;
+        }
+        let snapshot_available = !self.browser.snapshots_loaded
+            || self
+                .browser
+                .snapshots
+                .iter()
+                .any(|s| s.id == self.browser.snapshot);
+        ui.separator();
+        ui.strong("Selected backup");
+        if let Some(snapshot) = self
+            .browser
+            .snapshots
+            .iter()
+            .find(|s| s.id == self.browser.snapshot)
+        {
+            ui.add(
+                egui::Label::new(format!(
+                    "{} · {} · {}",
+                    crate::design::timestamp(&snapshot.time),
+                    snapshot.hostname,
+                    snapshot.short_id
+                ))
+                .wrap(),
+            )
+            .on_hover_text(&snapshot.id);
+            if !self
+                .browser
+                .snapshot_visible
+                .iter()
+                .any(|&index| self.browser.snapshots[index].id == snapshot.id)
+            {
+                ui.colored_label(ui.visuals().warn_fg_color, "Your selected backup is hidden by the search. The restore selection has not changed.");
+            }
+        } else {
+            ui.add(egui::Label::new(&self.browser.snapshot).truncate())
+                .on_hover_text(&self.browser.snapshot);
+        }
+        if !snapshot_available {
+            ui.colored_label(ui.visuals().warn_fg_color, "The selected backup is no longer in the refreshed list. Select an available backup before restoring.");
         }
         if ui.button("Create plan from this backup…").clicked()
             && let Some(snapshot) = self
@@ -2209,7 +2309,9 @@ impl Workbench {
             }
         }
         ui.small("A plan uses the same repository. Review source folders on this computer before enabling it.");
-        ui.horizontal(|ui| {
+        ui.add_space(8.);
+        ui.strong("Files to restore");
+        ui.horizontal_wrapped(|ui| {
             ui.label(&self.browser.snapshot_directory);
             if ui
                 .add_enabled(
@@ -2309,8 +2411,12 @@ impl Workbench {
                 }
             });
         }
+        ui.add_space(8.);
+        ui.strong("Restore destination on this computer");
+        ui.label("Choose a new folder. Original snapshot paths will be recreated inside it.");
         ui.add(
             egui::TextEdit::singleline(&mut self.destination)
+                .desired_width(f32::INFINITY)
                 .hint_text("New absolute destination folder (must not exist)"),
         );
         if ui
@@ -2339,6 +2445,7 @@ impl Workbench {
             .add_enabled(
                 pending.is_none()
                     && selected
+                    && snapshot_available
                     && !self.runtime.blocked()
                     && !self.destination_picker.busy(),
                 egui::Button::new("Review restore…"),
@@ -4018,6 +4125,89 @@ mod tests {
         );
         assert!(labels.iter().any(|text| text == "Scan failed"));
     }
+    #[test]
+    fn backup_search_matches_metadata_without_changing_restore_scope() {
+        let snapshots = vec![
+            Snapshot {
+                id: "a".repeat(64),
+                short_id: "aaaaaaaa".into(),
+                time: "2026-01-02T12:00:00Z".into(),
+                hostname: "Laptop".into(),
+                paths: vec!["/home/test/Årsbilder".into()],
+            },
+            Snapshot {
+                id: "b".repeat(64),
+                short_id: "bbbbbbbb".into(),
+                time: "2026-02-03T13:00:00Z".into(),
+                hostname: "Desktop".into(),
+                paths: vec!["/home/test/Documents".into()],
+            },
+        ];
+        for query in [
+            " LAPTOP ",
+            "2026-01-02",
+            "2026-01-02 12:00",
+            "ÅRSBILDER",
+            "aaaaaaaa",
+        ] {
+            assert_eq!(visible_snapshots(&snapshots, query), vec![0], "{query}");
+        }
+        assert_eq!(visible_snapshots(&snapshots, "documents"), vec![1]);
+        assert_eq!(visible_snapshots(&snapshots, ""), vec![0, 1]);
+        assert!(visible_snapshots(&snapshots, "missing").is_empty());
+        let temp = tempfile::tempdir().unwrap();
+        let mut w = Workbench::new(temp.path().join("jobs.json"));
+        let p = Profile {
+            id: "fixture".into(),
+            config: vaultbox::Config::defaults(temp.path()),
+        };
+        w.provider(&p);
+        w.browser.snapshots = snapshots;
+        w.browser.snapshots_loaded = true;
+        w.browser.snapshot = "a".repeat(64);
+        w.browser.selected_paths = vec!["/home/test/Årsbilder/photo [1].jpg".into()];
+        w.browser.snapshot_filter = "Desktop".into();
+        w.destination = temp.path().join("restore").display().to_string();
+        let ctx = egui::Context::default();
+        restore_frame(&mut w, &p, &ctx, vec![]);
+        let output = restore_frame(&mut w, &p, &ctx, vec![]);
+        assert_eq!(w.browser.snapshot_visible, vec![1]);
+        assert!(output.shapes.iter().any(|shape| matches!(&shape.shape, egui::epaint::Shape::Text(t) if t.galley.text().contains("selected backup is hidden"))));
+        assert_eq!(w.browser.snapshot, "a".repeat(64));
+        assert_eq!(
+            w.browser.selected_paths,
+            vec!["/home/test/Årsbilder/photo [1].jpg"]
+        );
+        assert!(!w.browser.restore_entire);
+        assert!(w.runtime.jobs().is_empty());
+        click_restore_label(&mut w, &p, &ctx, "Clear backup search");
+        assert_eq!(w.browser.snapshot_visible, vec![0, 1]);
+        assert_eq!(w.browser.snapshot, "a".repeat(64));
+        assert!(w.runtime.jobs().is_empty());
+        let refreshed = vec![w.browser.snapshots[1].clone()];
+        w.enqueue(&p, Task::Snapshots);
+        let job = w.runtime.fixture().jobs.last_mut().unwrap();
+        job.state = State::Running;
+        let id = job.id.clone();
+        w.runtime.test_running(Some(id));
+        let (tx, rx) = mpsc::channel();
+        w.runtime.test_receive(rx);
+        tx.send(Message::Done(Ok(Output::Snapshots(refreshed))))
+            .unwrap();
+        settle_completion(&mut w);
+        restore_frame(&mut w, &p, &ctx, vec![]);
+        assert_eq!(
+            w.browser.snapshot_visible,
+            vec![0],
+            "Refresh invalidates cached search indices"
+        );
+        assert_eq!(
+            w.browser.snapshot,
+            "a".repeat(64),
+            "Refresh must not silently choose another backup"
+        );
+    }
+
     #[test]
     fn restore_pointer_flow_requires_explicit_scope_and_preserves_literal_path() {
         let dir = tempfile::tempdir().unwrap();

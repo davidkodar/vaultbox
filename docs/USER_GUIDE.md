@@ -45,6 +45,17 @@ Backups opens on **Saved backups**, with separate tabs for Plans and Backup
 settings. Repository maintenance is under **More → Repository maintenance**. Folder selection and exclusion patterns live in Backup
 settings. **Back up now…** opens the folder review before you start a backup.
 
+After loading saved backups, use **Find backup** to search their computer name,
+date, source folders or snapshot ID. This filters loaded metadata locally and
+preserves its displayed order. **Clear backup search** shows all loaded backups.
+The **Selected backup** summary remains visible even when a search hides its row;
+searching never selects a different backup or changes your restore scope. If a
+refresh no longer lists the selected backup, choose an available backup before
+restoring.
+The restore browser separates **Files to restore** from **Restore destination on
+this computer**. Restored paths are recreated inside a new local destination;
+review is still required before queuing the restore.
+
 Active backup progress appears above backup health, with preparation, scanning,
 processing and finalization states. The health card links directly to restoration
 and plans. Password controls are under **Encrypted backups · Password and access**.
