@@ -21,13 +21,15 @@ pub enum Readiness {
     Paused,
     Pending,
     SourceDrives,
+    Offline,
     Ready,
 }
 impl Readiness {
     pub fn warning(self) -> bool {
         matches!(
             self,
-            Self::SourceDrives
+            Self::Offline
+                | Self::SourceDrives
                 | Self::MissingProvider
                 | Self::ChangedProvider
                 | Self::StorageError
@@ -38,6 +40,7 @@ impl Readiness {
     }
     pub fn explanation(self) -> &'static str {
         match self {
+            Self::Offline => crate::network_status::WAITING,
             Self::SourceDrives => {
                 "Waiting for the expected source drives. Reconnect them at their original locations; no backup has started."
             }
@@ -136,6 +139,12 @@ pub fn readiness(
     if paused {
         return Readiness::Paused;
     }
+    if plan.wait_for_network
+        && crate::network_status::remote_repository(&plan.config.repository)
+        && jobs.network_state() == crate::network_status::State::Offline
+    {
+        return Readiness::Offline;
+    }
     if jobs.jobs().iter().any(|j| {
         j.state.unfinished() && matches!(&j.task,Task::Backup{tag:Some(tag),..} if *tag==plan.tag())
     }) {
@@ -168,6 +177,7 @@ pub fn dispatch_due(
         if !jobs.enqueue_source(
             profile,
             Task::Backup {
+                wait_for_network: plan.wait_for_network,
                 source_mounts: plan.source_mounts.clone(),
                 folders: plan.folders.clone(),
                 tag: Some(plan.tag()),
@@ -199,6 +209,7 @@ mod tests {
         };
         let mut plans = Plans::load(&root.join("plans.json")).unwrap();
         plans.items.push(Plan {
+            wait_for_network: true,
             source_mounts: None,
             id: "plan".into(),
             name: "Daily".into(),
@@ -217,6 +228,173 @@ mod tests {
             Credentials::new(root.join("credentials.json")),
         )
     }
+    #[test]
+    fn offline_schedules_wait_then_catch_up_once_and_worker_rechecks() {
+        use crate::network_status::State as Network;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        let d = tempfile::tempdir().unwrap();
+        let (mut plans, mut profile, mut jobs, credentials) = fixture(d.path());
+        let online = Arc::new(AtomicBool::new(false));
+        let state = online.clone();
+        let probe: crate::network_status::Probe = Arc::new(move || {
+            if state.load(Ordering::Relaxed) {
+                Network::Available
+            } else {
+                Network::Offline
+            }
+        });
+        jobs.set_network_probe(probe.clone());
+        let refresh = |jobs: &mut Runtime, expected| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+            while jobs.network_state() != expected {
+                assert!(std::time::Instant::now() < deadline);
+                jobs.poll();
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+        refresh(&mut jobs, Network::Offline);
+        assert_eq!(
+            readiness(
+                &plans.items[0],
+                Some(&profile),
+                &jobs,
+                &credentials,
+                false,
+                false
+            ),
+            Readiness::Offline
+        );
+        dispatch_due(
+            &mut plans,
+            &d.path().join("plans.json"),
+            std::slice::from_ref(&profile),
+            &mut jobs,
+            &credentials,
+            false,
+            100,
+        )
+        .unwrap();
+        assert!(jobs.jobs().is_empty());
+        assert_eq!(plans.items[0].next_due, 1);
+        plans.items[0].wait_for_network = false;
+        assert_eq!(
+            readiness(
+                &plans.items[0],
+                Some(&profile),
+                &jobs,
+                &credentials,
+                false,
+                false
+            ),
+            Readiness::Ready
+        );
+        plans.items[0].wait_for_network = true;
+        let remote = profile.config.repository.clone();
+        profile.config.repository = d.path().join("local-repo").display().to_string();
+        plans.items[0].config = profile.config.clone();
+        assert_eq!(
+            readiness(
+                &plans.items[0],
+                Some(&profile),
+                &jobs,
+                &credentials,
+                false,
+                false
+            ),
+            Readiness::Ready
+        );
+        profile.config.repository = remote;
+        plans.items[0].config = profile.config.clone();
+        online.store(true, Ordering::Relaxed);
+        jobs.set_network_probe(probe);
+        refresh(&mut jobs, Network::Available);
+        dispatch_due(
+            &mut plans,
+            &d.path().join("plans.json"),
+            std::slice::from_ref(&profile),
+            &mut jobs,
+            &credentials,
+            false,
+            100,
+        )
+        .unwrap();
+        assert_eq!(jobs.jobs().len(), 1);
+        assert!(matches!(
+            &jobs.jobs()[0].task,
+            Task::Backup {
+                wait_for_network: true,
+                ..
+            }
+        ));
+        dispatch_due(
+            &mut plans,
+            &d.path().join("plans.json"),
+            std::slice::from_ref(&profile),
+            &mut jobs,
+            &credentials,
+            false,
+            999999,
+        )
+        .unwrap();
+        assert_eq!(jobs.jobs().len(), 1);
+        // Lose connectivity after the cached check, before worker startup.
+        online.store(false, Ordering::Relaxed);
+        let id = jobs.jobs()[0].id.clone();
+        jobs.launch(
+            &id,
+            "fixture".into(),
+            &credentials,
+            crate::credentials::Retention::Once,
+            || {},
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        while jobs.running() {
+            assert!(std::time::Instant::now() < deadline);
+            assert!(
+                !jobs
+                    .poll()
+                    .iter()
+                    .any(|e| matches!(e, crate::job_runtime::Event::Finished { .. }))
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(jobs.jobs()[0].state, crate::jobs::State::Queued);
+        assert!(jobs.jobs()[0].started.is_none());
+        assert_eq!(jobs.jobs()[0].detail, crate::network_status::WAITING);
+        let saved: crate::jobs::Journal =
+            serde_json::from_str(&std::fs::read_to_string(d.path().join("jobs.json")).unwrap())
+                .unwrap();
+        assert_eq!(saved.jobs[0].state, crate::jobs::State::Queued);
+        // An unknown cache allows a fresh worker probe, and starting clears the
+        // previous waiting text even if that fresh probe holds it again.
+        jobs.set_network_probe(Arc::new(|| Network::Offline));
+        jobs.launch(
+            &id,
+            "fixture".into(),
+            &credentials,
+            crate::credentials::Retention::Once,
+            || {},
+        );
+        assert!(jobs.jobs()[0].detail.is_empty());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        while jobs.running() {
+            assert!(std::time::Instant::now() < deadline);
+            jobs.poll();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(jobs.jobs()[0].state, crate::jobs::State::Queued);
+        // The same task remains available for manual operation or an explicit opt-out.
+        let mut manual = jobs.jobs()[0].clone();
+        manual.automatic = false;
+        assert!(!crate::job_runtime::waits_for_network(&manual));
+        let mut local = jobs.jobs()[0].clone();
+        local.config.repository = "/local/repo".into();
+        assert!(!crate::job_runtime::waits_for_network(&local));
+    }
+
     #[test]
     fn disconnected_source_holds_due_plan_then_reconnection_dispatches_once() {
         const CHILD: &str = "VAULTBOX_TEST_SOURCE_MOUNT_CHILD";
@@ -509,6 +687,7 @@ mod tests {
         jobs.enqueue_source(
             &profile,
             Task::Backup {
+                wait_for_network: true,
                 source_mounts: None,
                 folders: vec![d.path().into()],
                 tag: None,

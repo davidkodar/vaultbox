@@ -2577,6 +2577,7 @@ impl Gui {
                         crate::jobs::Task::Backup {
                             folders,
                             tag: None,
+                            wait_for_network: true,
                             source_mounts: None,
                         },
                     ) {

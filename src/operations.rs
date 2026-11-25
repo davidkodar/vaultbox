@@ -549,6 +549,7 @@ pub fn execute(
             folders,
             tag,
             source_mounts,
+            ..
         } => {
             if let Some(guards) = source_mounts {
                 crate::source_mounts::coverage(guards, folders)?;
@@ -1100,6 +1101,7 @@ mod tests {
         .unwrap();
         let result = execute(
             &Task::Backup {
+                wait_for_network: true,
                 source_mounts: None,
                 folders: vec![source.clone()],
                 tag: Some("vaultbox-plan-fixture".into()),
@@ -1202,6 +1204,7 @@ mod tests {
 
         fs::create_dir_all(&config.backup_mount).unwrap();
         let backup = Task::Backup {
+            wait_for_network: true,
             source_mounts: None,
             folders: vec![source],
             tag: Some("vaultbox-plan-fixture".into()),

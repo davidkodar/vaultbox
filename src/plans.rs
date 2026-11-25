@@ -53,6 +53,10 @@ impl Retention {
         .collect()
     }
 }
+pub fn wait_for_network_default() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Plan {
     pub id: String,
@@ -62,6 +66,8 @@ pub struct Plan {
     pub folders: Vec<PathBuf>,
     #[serde(default)]
     pub source_mounts: Option<Vec<crate::source_mounts::Guard>>,
+    #[serde(default = "wait_for_network_default")]
+    pub wait_for_network: bool,
     pub interval_hours: u32,
     pub enabled: bool,
     pub next_due: u64,
@@ -189,6 +195,7 @@ mod tests {
         let mut value = serde_json::json!({"id":"fixture", "name":"Daily", "provider_id":"fixture", "config": Config::defaults(d.path()), "folders":[d.path()], "interval_hours":24, "enabled":false, "next_due":0, "retention": Retention::default()});
         let legacy: Plan = serde_json::from_value(value.clone()).unwrap();
         assert!(legacy.source_mounts.is_none());
+        assert!(legacy.wait_for_network);
         legacy.validate().unwrap();
         value["source_mounts"] = serde_json::json!([{ "folder":d.path(), "target":d.path(), "uuid":"fixture", "fstype":"ext4", "fsroot":"/" }]);
         let protected: Plan = serde_json::from_value(value).unwrap();
@@ -222,6 +229,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let path = d.path().join("plans.json");
         let mut p = Plan {
+            wait_for_network: true,
             source_mounts: None,
             id: "test".into(),
             name: "Documents".into(),

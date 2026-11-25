@@ -601,6 +601,11 @@ impl Workbench {
                 "Waiting for source drives — reconnect the expected drives at their original locations",
             );
         }
+        if crate::job_runtime::waits_for_network(job)
+            && self.runtime.network_state() == crate::network_status::State::Offline
+        {
+            return Some(crate::network_status::WAITING);
+        }
         if crate::cloud_store::waiting() && crate::job_runtime::uses_cloud(job) {
             return Some("Waiting for cloud credentials — unlock in Settings → Credentials");
         }
@@ -1496,6 +1501,7 @@ impl Workbench {
     }
     pub fn schedule(&mut self, profiles: &[Profile], paused: bool) {
         self.scheduling_paused = paused;
+        self.runtime.poll_network();
         self.runtime.watch_sources(
             self.plans
                 .items
@@ -1570,6 +1576,7 @@ impl Workbench {
                     .clicked()
                 {
                     let mut plan = crate::plans::Plan {
+                        wait_for_network: true,
                         source_mounts: None,
                         id: jobs::id(),
                         name: self.plan_name.trim().into(),
@@ -1621,10 +1628,18 @@ impl Workbench {
                 if pending { ui.label("A backup for this plan is already queued or running."); }
                 if !same {ui.colored_label(ui.visuals().warn_fg_color,"Provider configuration changed. Review and create a new plan before running this one.");}
                 ui.horizontal_wrapped(|ui|{
-                    if ui.add_enabled(same && !self.runtime.blocked() && !pending,egui::Button::new("Run now")).clicked(){self.enqueue(p,Task::Backup {source_mounts: plan.source_mounts.clone(), folders:plan.folders.clone(),tag:Some(plan.tag())});}
+                    if ui.add_enabled(same && !self.runtime.blocked() && !pending,egui::Button::new("Run now")).clicked(){self.enqueue(p,Task::Backup {wait_for_network: plan.wait_for_network, source_mounts: plan.source_mounts.clone(), folders:plan.folders.clone(),tag:Some(plan.tag())});}
                     if ui.add_enabled(same && !self.runtime.blocked(),egui::Button::new("Preview retention")).clicked(){self.enqueue(p,Task::RetentionPreview {tag:plan.tag(),policy:plan.retention.clone()});}
                 });
                 ui.label(readiness.schedule_label(&plan));
+                if plan.wait_for_network && crate::network_status::remote_repository(&plan.config.repository) {
+                    ui.small(match self.runtime.network_state() {
+                        crate::network_status::State::Available => "Network interface available; provider reachability is checked when the backup runs.",
+                        crate::network_status::State::Offline => "No active network interface detected. Reconnecting releases waiting automatic backups.",
+                        crate::network_status::State::Unknown => "Network status is unknown. Repository access will be checked when the backup runs.",
+                    });
+                }
+
                 if let Some(guards) = &plan.source_mounts {
                     ui.small("Source-drive protection enabled");
                     if let Some(problem) = self.runtime.source_problem(guards) { ui.label(problem); }
@@ -1959,6 +1974,7 @@ impl Workbench {
                 .find(|s| s.id == self.browser.snapshot)
         {
             let plan = crate::plans::Plan {
+                wait_for_network: true,
                 source_mounts: None,
                 id: jobs::id(),
                 name: format!("{} backups", p.config.name),
@@ -2473,6 +2489,8 @@ impl Workbench {
                 ui.separator();
                 let credentials=plan.config.password_file.as_ref().is_some_and(|p|p.is_file()) || self.credentials.remembered(&plan.config.repository);
                 ui.add_enabled(credentials || plan.enabled,egui::Checkbox::new(&mut plan.enabled,"Enable scheduled backups"));
+                ui.checkbox(&mut plan.wait_for_network, "Wait for a network connection before automatic remote backups");
+                ui.small("Manual Run now and local repositories remain available. No external connectivity probe is sent. Turn this off for loopback services or unusual network setups.");
                 if !credentials{ui.small("Remember a validated password in the desktop keyring, or configure a private password file, before enabling unattended backups.");}
                 ui.horizontal(|ui|{ui.label("Every");ui.add(egui::DragValue::new(&mut plan.interval_hours).range(1..=8760).suffix(" hours"));});
                 ui.label("Retention policy — preview and review are required before deleting snapshots");
@@ -3142,6 +3160,7 @@ mod tests {
         w.plans.version = 1;
         for id in ["first", "second"] {
             w.plans.items.push(crate::plans::Plan {
+                wait_for_network: true,
                 source_mounts: None,
                 id: id.into(),
                 name: id.into(),
@@ -3717,6 +3736,7 @@ mod tests {
         let path = dir.path().join("plans.json");
         let mut saved = crate::plans::Plans::load(&path).unwrap();
         saved.items.push(crate::plans::Plan {
+            wait_for_network: true,
             source_mounts: None,
             id: "external-plan".into(),
             name: "External disabled plan".into(),
@@ -3973,6 +3993,7 @@ mod tests {
         assert!(w.enqueue_source(
             &p,
             Task::Backup {
+                wait_for_network: true,
                 source_mounts: None,
                 folders: vec![d.path().into()],
                 tag: Some("vaultbox-plan-daily".into())
@@ -4070,6 +4091,7 @@ mod tests {
             config: config.clone(),
         };
         w.plans.items.push(crate::plans::Plan {
+            wait_for_network: true,
             source_mounts: None,
             id: "plan".into(),
             name: "Test".into(),
@@ -4113,6 +4135,7 @@ mod tests {
         w.enqueue(
             &p,
             Task::Backup {
+                wait_for_network: true,
                 source_mounts: None,
                 folders: vec![d.path().into()],
                 tag: None,
@@ -4134,6 +4157,7 @@ mod tests {
         assert_eq!(w.recovery_count(), 1);
         assert_eq!(w.runtime.fixture().jobs[0].state, State::Interrupted);
         w.plans.items.push(crate::plans::Plan {
+            wait_for_network: true,
             source_mounts: None,
             id: "plan".into(),
             name: "Test".into(),
@@ -4294,6 +4318,7 @@ mod tests {
             config: vaultbox::Config::defaults(d.path()),
         };
         let plan = crate::plans::Plan {
+            wait_for_network: true,
             source_mounts: None,
             id: "stable".into(),
             name: "Original".into(),
@@ -4358,6 +4383,7 @@ mod tests {
         w.enqueue(
             &profile,
             Task::Backup {
+                wait_for_network: true,
                 source_mounts: None,
                 folders: plan.folders.clone(),
                 tag: Some(plan.tag()),
@@ -4387,6 +4413,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let mut w = Workbench::new(d.path().join("jobs.json"));
         let plan = crate::plans::Plan {
+            wait_for_network: true,
             source_mounts: None,
             id: "stable".into(),
             name: "Original".into(),

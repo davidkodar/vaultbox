@@ -15,6 +15,7 @@ provider, browser, operating system or installed command-line tools.
 | Google Drive, OneDrive or Dropbox setup | Provider authorization in your browser; rclone receives an access grant |
 | iCloud setup | Local rclone handles Apple credentials and two-factor verification; credentials are retained in the encrypted managed configuration for session renewal |
 | Open project/help links | Your browser opens GitHub or the linked project's website |
+| Check network availability for automatic backups | Local interface state only; no third-party connectivity request |
 | Check for an installed update | Local executable metadata only; no remote version check |
 
 Provider authorization tokens permit access within the granted scope. Treat them

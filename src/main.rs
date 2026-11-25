@@ -21,6 +21,7 @@ mod jobs;
 mod mount_monitor;
 mod mount_setup;
 mod native;
+mod network_status;
 mod onboarding;
 mod operations;
 mod password_prompt;
@@ -272,6 +273,7 @@ impl App {
         self.task(jobs::Task::Backup {
             folders,
             tag: None,
+            wait_for_network: true,
             source_mounts: None,
         })
     }
@@ -471,6 +473,7 @@ fn main() -> Result<()> {
         Some("tui") => app.menu(),
         Some("status") => app.status(args.get(1).is_some_and(|s| s == "--json")),
         Some("backup") => app.task(jobs::Task::Backup {
+            wait_for_network: true,
             source_mounts: None,
             folders: args[1..].iter().map(PathBuf::from).collect(),
             tag: None,

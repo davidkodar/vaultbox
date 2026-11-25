@@ -197,6 +197,10 @@ not automatically stop those mounts.
 
 ## Data safety
 
+Automatic remote backup plans can wait for a network connection and catch up once
+after reconnecting. Detection is local; provider reachability is still checked by
+the storage tool, and partially completed operations are not replayed automatically.
+
 Backup source preflight reports unavailable folders and unreadable exclusions before
 starting restic, with path-specific errors. Saved plans offer opt-in source-drive
 protection: remember connected filesystem UUIDs and wait when a drive is missing

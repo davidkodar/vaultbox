@@ -21,6 +21,7 @@ pub(crate) enum Message {
     CredentialWarning(String),
     CloudLocked,
     SourceUnavailable(String),
+    NetworkOffline,
     Done(Result<Output, String>),
 }
 pub enum Event {
@@ -44,6 +45,7 @@ struct Commit {
 pub struct Runtime {
     journal: Journal,
     source_monitor: crate::source_mounts::Monitor,
+    network_monitor: crate::network_status::Monitor,
     path: PathBuf,
     blocked: bool,
     error: Option<String>,
@@ -56,6 +58,17 @@ pub struct Runtime {
     _lock: Option<std::fs::File>,
     execution: Execution,
     permit: Option<Permit>,
+}
+pub fn waits_for_network(job: &Job) -> bool {
+    job.automatic
+        && matches!(
+            job.task,
+            Task::Backup {
+                wait_for_network: true,
+                ..
+            }
+        )
+        && crate::network_status::remote_repository(&job.config.repository)
 }
 pub fn uses_cloud(job: &Job) -> bool {
     !job.task.needs_password() || job.config.repository.starts_with("rclone:")
@@ -101,6 +114,7 @@ impl Runtime {
         };
         Self {
             source_monitor: Default::default(),
+            network_monitor: Default::default(),
             journal,
             path,
             blocked,
@@ -282,6 +296,16 @@ impl Runtime {
         }
         self.source_monitor.watch(guards);
     }
+    pub fn poll_network(&mut self) {
+        self.network_monitor.poll();
+    }
+    pub fn network_state(&self) -> crate::network_status::State {
+        self.network_monitor.state()
+    }
+    #[cfg(test)]
+    pub fn set_network_probe(&mut self, probe: crate::network_status::Probe) {
+        self.network_monitor = crate::network_status::Monitor::new(probe);
+    }
     pub fn source_problem(&self, guards: &[crate::source_mounts::Guard]) -> Option<String> {
         self.source_monitor.problem(guards)
     }
@@ -312,12 +336,18 @@ impl Runtime {
         {
             return;
         }
+        if waits_for_network(job) && self.network_state() == crate::network_status::State::Offline {
+            return;
+        }
         let Some(permit) = self.execution.acquire(self.cancel.clone(), false) else {
             return;
         };
         let password = Zeroizing::new(password);
         self.journal.jobs[index].state = State::Running;
         self.journal.jobs[index].started = Some(history::now());
+        self.journal.jobs[index].detail.clear();
+        self.journal.jobs[index].progress = None;
+        self.journal.jobs[index].finished = None;
         // Saving can trim older completed jobs and change vector indices.
         let job = self.journal.jobs[index].clone();
         if !self.save() {
@@ -342,7 +372,13 @@ impl Runtime {
                 retention,
             )
         });
+        let network_probe = self.network_monitor.probe();
         self.worker = Some(thread::spawn(move || {
+            if waits_for_network(&job) && network_probe() == crate::network_status::State::Offline {
+                let _ = tx.send(Message::NetworkOffline);
+                wake();
+                return;
+            }
             if let Task::Backup {
                 source_mounts: Some(guards),
                 folders,
@@ -397,6 +433,7 @@ impl Runtime {
     }
     pub fn poll(&mut self) -> Vec<Event> {
         self.source_monitor.poll();
+        self.network_monitor.poll();
         if let Some(rx) = &self.finishing {
             match rx.try_recv() {
                 Ok(commit) => {
@@ -439,6 +476,7 @@ impl Runtime {
                                     Message::Done(_)
                                         | Message::CloudLocked
                                         | Message::SourceUnavailable(_)
+                                        | Message::NetworkOffline
                                 )
                             })
                         {
@@ -464,6 +502,26 @@ impl Runtime {
                 Message::Update(Update::Log(line)) => events.push(Event::Log(line)),
                 Message::Update(Update::Progress(progress)) => {
                     self.journal.jobs[index].progress = Some(progress)
+                }
+                Message::NetworkOffline => {
+                    let job = &mut self.journal.jobs[index];
+                    job.state = if self.cancel.load(Ordering::Relaxed) {
+                        State::Cancelled
+                    } else {
+                        State::Queued
+                    };
+                    job.started = None;
+                    job.finished = (job.state == State::Cancelled).then(history::now);
+                    job.detail = if job.state == State::Cancelled {
+                        "Cancelled before the backup started.".into()
+                    } else {
+                        crate::network_status::WAITING.into()
+                    };
+                    self.network_monitor.record_offline();
+                    self.running = None;
+                    self.permit = None;
+                    self.rx = None;
+                    self.save();
                 }
                 Message::SourceUnavailable(reason) => {
                     let job = &mut self.journal.jobs[index];
@@ -747,6 +805,36 @@ mod tests {
         );
     }
     #[test]
+    fn cancellation_wins_over_an_offline_preflight_hold() {
+        let d = tempfile::tempdir().unwrap();
+        let mut runtime = Runtime::new(d.path().join("jobs.json"));
+        let profile = Profile {
+            id: "fixture".into(),
+            config: vaultbox::Config::defaults(d.path()),
+        };
+        runtime.enqueue_source(
+            &profile,
+            Task::Backup {
+                folders: vec![d.path().into()],
+                tag: None,
+                source_mounts: None,
+                wait_for_network: true,
+            },
+            true,
+        );
+        runtime.running = Some(runtime.jobs()[0].id.clone());
+        runtime.journal.jobs[0].state = State::Running;
+        runtime.request_cancel();
+        let (tx, rx) = mpsc::channel();
+        runtime.rx = Some(rx);
+        tx.send(Message::NetworkOffline).unwrap();
+        drop(tx);
+        runtime.poll();
+        assert_eq!(runtime.jobs()[0].state, State::Cancelled);
+        assert!(runtime.jobs()[0].finished.is_some());
+        assert!(!runtime.jobs()[0].detail.contains("Waiting"));
+    }
+    #[test]
     fn source_disappearance_before_start_preserves_queued_intent() {
         let d = tempfile::tempdir().unwrap();
         let path = d.path().join("jobs.json");
@@ -767,6 +855,7 @@ mod tests {
             Task::Backup {
                 folders: vec![d.path().into()],
                 tag: Some("fixture-plan".into()),
+                wait_for_network: true,
                 source_mounts: Some(vec![guard.clone()]),
             },
             true,
@@ -803,6 +892,7 @@ mod tests {
         assert!(runtime.enqueue_source(
             &profile,
             Task::Backup {
+                wait_for_network: true,
                 source_mounts: None,
                 folders: vec![d.path().into()],
                 tag: None

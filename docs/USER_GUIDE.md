@@ -843,3 +843,36 @@ The top-level **Back up now…** creates a separate, unprotected one-off backup 
 says so in its review. Use the saved plan's **Run now** when you want its protection.
 Source-drive protection does not detect Internet availability or retry interrupted
 cloud operations.
+
+## Automatic backups while offline
+
+Backup plans default to **Wait for a network connection before automatic remote
+backups**, configurable in **Edit plan**. When no active non-loopback IPv4 or IPv6
+interface is detected, remote automatic plans wait without advancing their due
+time. Already queued automatic backups also wait. Reconnection releases one due
+backup per plan, not a backlog; a worker checks again before repository access.
+A pre-start offline hold is not recorded as a failed backup. If dispatch happened
+before the first network sample, the durable queued job is retained for later
+instead of losing that scheduled run.
+
+The check reads local interface state in a background worker approximately every
+three seconds. It sends no ping, DNS query or request to a third-party connectivity
+service and retains no interface names or addresses. It does not certify Internet,
+VPN or provider reachability. LAN-only links and virtual interfaces can count as
+available. A provider outage, a stale VPN, or a disconnect during an operation can
+still produce a normal failure; interrupted writes are not automatically replayed.
+Unknown or stale detection does not impose an offline hold: the worker tries a
+fresh local check and otherwise lets the storage tool report connection failures.
+
+Local-path repositories and manual backups (including a plan's **Run now**) are
+not held by this network check. Cancel an already queued automatic run first if
+you want to run the same plan manually; duplicate plan jobs remain blocked.
+Source-drive protection and credential requirements
+still apply. For a loopback server or a network setup that the detector cannot
+represent, turn off the option and save the plan. Queued jobs keep their original
+setting. Existing plans and automatic queued backups adopt the default when the
+field is absent; no files are rewritten just by loading them.
+
+The detector uses Linux
+[`getifaddrs`](https://man7.org/linux/man-pages/man3/getifaddrs.3.html) interface
+flags and address families. There is no NetworkManager or `nmcli` dependency.
