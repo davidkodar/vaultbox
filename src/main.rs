@@ -36,6 +36,7 @@ mod retention;
 mod scheduling;
 mod security;
 mod service_status;
+mod source_mounts;
 mod startup;
 mod status;
 mod terminal;
@@ -268,7 +269,11 @@ impl App {
                 })
                 .collect::<Result<Vec<_>>>()?
         };
-        self.task(jobs::Task::Backup { folders, tag: None })
+        self.task(jobs::Task::Backup {
+            folders,
+            tag: None,
+            source_mounts: None,
+        })
     }
     fn task(&self, task: jobs::Task) -> Result<()> {
         terminal::run(
@@ -466,6 +471,7 @@ fn main() -> Result<()> {
         Some("tui") => app.menu(),
         Some("status") => app.status(args.get(1).is_some_and(|s| s == "--json")),
         Some("backup") => app.task(jobs::Task::Backup {
+            source_mounts: None,
             folders: args[1..].iter().map(PathBuf::from).collect(),
             tag: None,
         }),

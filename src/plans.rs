@@ -60,6 +60,8 @@ pub struct Plan {
     pub provider_id: String,
     pub config: Config,
     pub folders: Vec<PathBuf>,
+    #[serde(default)]
+    pub source_mounts: Option<Vec<crate::source_mounts::Guard>>,
     pub interval_hours: u32,
     pub enabled: bool,
     pub next_due: u64,
@@ -91,6 +93,9 @@ impl Plan {
             !self.folders.is_empty() && self.folders.iter().all(|p| p.is_absolute()),
             "Select at least one absolute folder path"
         );
+        if let Some(guards) = &self.source_mounts {
+            crate::source_mounts::coverage(guards, &self.folders)?;
+        }
         self.retention.validate()?;
         Ok(())
     }
@@ -179,6 +184,22 @@ impl Plans {
 mod tests {
     use super::*;
     #[test]
+    fn legacy_plans_remain_readable_and_source_guards_roundtrip() {
+        let d = tempfile::tempdir().unwrap();
+        let mut value = serde_json::json!({"id":"fixture", "name":"Daily", "provider_id":"fixture", "config": Config::defaults(d.path()), "folders":[d.path()], "interval_hours":24, "enabled":false, "next_due":0, "retention": Retention::default()});
+        let legacy: Plan = serde_json::from_value(value.clone()).unwrap();
+        assert!(legacy.source_mounts.is_none());
+        legacy.validate().unwrap();
+        value["source_mounts"] = serde_json::json!([{ "folder":d.path(), "target":d.path(), "uuid":"fixture", "fstype":"ext4", "fsroot":"/" }]);
+        let protected: Plan = serde_json::from_value(value).unwrap();
+        protected.validate().unwrap();
+        let mut roundtrip: Plan =
+            serde_json::from_str(&serde_json::to_string(&protected).unwrap()).unwrap();
+        assert_eq!(roundtrip.source_mounts, protected.source_mounts);
+        roundtrip.folders.push(d.path().join("other"));
+        assert!(roundtrip.validate().is_err());
+    }
+    #[test]
     fn detects_external_edits_and_creation_before_save() {
         let d = tempfile::tempdir().unwrap();
         let path = d.path().join("plans.json");
@@ -201,6 +222,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let path = d.path().join("plans.json");
         let mut p = Plan {
+            source_mounts: None,
             id: "test".into(),
             name: "Documents".into(),
             provider_id: "p".into(),

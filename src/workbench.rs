@@ -203,6 +203,11 @@ impl JobFilter {
             }
     }
 }
+type SourceCapture = Receiver<(
+    Vec<PathBuf>,
+    Result<Vec<crate::source_mounts::Guard>, String>,
+)>;
+
 pub struct Workbench {
     runtime: crate::job_runtime::Runtime,
     job_filter: JobFilter,
@@ -233,6 +238,7 @@ pub struct Workbench {
     plan_edit: Option<crate::plans::Plan>,
     plan_remove: Option<crate::plans::Plan>,
     plan_folders: String,
+    source_capture: Option<SourceCapture>,
     retention_confirmation: String,
     notifications: bool,
     scheduling_paused: bool,
@@ -262,6 +268,7 @@ impl Workbench {
             plan_edit: None,
             plan_remove: None,
             plan_folders: String::new(),
+            source_capture: None,
             retention_confirmation: String::new(),
             runtime,
             path: path.clone(),
@@ -583,6 +590,16 @@ impl Workbench {
     fn queue_wait_reason(&self, job: &Job) -> Option<&'static str> {
         if job.state != State::Queued {
             return None;
+        }
+        if let Task::Backup {
+            source_mounts: Some(guards),
+            ..
+        } = &job.task
+            && self.runtime.source_problem(guards).is_some()
+        {
+            return Some(
+                "Waiting for source drives — reconnect the expected drives at their original locations",
+            );
         }
         if crate::cloud_store::waiting() && crate::job_runtime::uses_cloud(job) {
             return Some("Waiting for cloud credentials — unlock in Settings → Credentials");
@@ -1479,6 +1496,15 @@ impl Workbench {
     }
     pub fn schedule(&mut self, profiles: &[Profile], paused: bool) {
         self.scheduling_paused = paused;
+        self.runtime.watch_sources(
+            self.plans
+                .items
+                .iter()
+                .filter_map(|p| p.source_mounts.as_ref())
+                .flatten()
+                .cloned()
+                .collect(),
+        );
         if self.plans_error.is_some() || self.plan_edit.is_some() || self.plan_remove.is_some() {
             return;
         }
@@ -1544,6 +1570,7 @@ impl Workbench {
                     .clicked()
                 {
                     let mut plan = crate::plans::Plan {
+                        source_mounts: None,
                         id: jobs::id(),
                         name: self.plan_name.trim().into(),
                         provider_id: p.id.clone(),
@@ -1594,10 +1621,15 @@ impl Workbench {
                 if pending { ui.label("A backup for this plan is already queued or running."); }
                 if !same {ui.colored_label(ui.visuals().warn_fg_color,"Provider configuration changed. Review and create a new plan before running this one.");}
                 ui.horizontal_wrapped(|ui|{
-                    if ui.add_enabled(same && !self.runtime.blocked() && !pending,egui::Button::new("Run now")).clicked(){self.enqueue(p,Task::Backup {folders:plan.folders.clone(),tag:Some(plan.tag())});}
+                    if ui.add_enabled(same && !self.runtime.blocked() && !pending,egui::Button::new("Run now")).clicked(){self.enqueue(p,Task::Backup {source_mounts: plan.source_mounts.clone(), folders:plan.folders.clone(),tag:Some(plan.tag())});}
                     if ui.add_enabled(same && !self.runtime.blocked(),egui::Button::new("Preview retention")).clicked(){self.enqueue(p,Task::RetentionPreview {tag:plan.tag(),policy:plan.retention.clone()});}
                 });
                 ui.label(readiness.schedule_label(&plan));
+                if let Some(guards) = &plan.source_mounts {
+                    ui.small("Source-drive protection enabled");
+                    if let Some(problem) = self.runtime.source_problem(guards) { ui.label(problem); }
+                } else { ui.small("Source-drive protection is not configured. Use Edit plan to remember connected drives."); }
+
                 if !plan.enabled { ui.small("Run now starts one backup only. Open Edit plan and select Enable scheduled backups to turn on the recurring schedule."); }
                 ui.horizontal_wrapped(|ui|{
                     if ui.add_enabled(same && !self.runtime.blocked(),egui::Button::new("Edit plan…")).clicked(){match plan_folder_text(&plan.folders) { Ok(text) => { self.plan_folders=text;self.plan_new=false;self.plan_edit=Some(plan.clone()); }, Err(error) => self.error=Some(error.to_string()) }}
@@ -1927,6 +1959,7 @@ impl Workbench {
                 .find(|s| s.id == self.browser.snapshot)
         {
             let plan = crate::plans::Plan {
+                source_mounts: None,
                 id: jobs::id(),
                 name: format!("{} backups", p.config.name),
                 provider_id: p.id.clone(),
@@ -2388,10 +2421,56 @@ impl Workbench {
     pub fn dialogs(&mut self, ctx: &egui::Context, _p: &Profile) {
         if let Some(mut plan) = self.plan_edit.take() {
             let mut keep = true;
-            crate::dialog::window(if self.plan_new {"Create plan from existing backup"} else {"Edit backup plan"}).collapsible(false).default_width(560.).show(ctx,|ui| {
+            if let Some(rx) = &self.source_capture {
+                match rx.try_recv() {
+                    Ok((folders, result)) => {
+                        self.source_capture = None;
+                        let current: Vec<PathBuf> = self
+                            .plan_folders
+                            .split('\n')
+                            .filter(|s| !s.is_empty())
+                            .map(PathBuf::from)
+                            .collect();
+                        if current != folders {
+                            self.error = Some("Folders changed during detection. Remember the connected drives again.".into());
+                        } else {
+                            match result {
+                                Ok(guards) => plan.source_mounts = Some(guards),
+                                Err(error) => self.error = Some(error),
+                            }
+                        }
+                    }
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        self.source_capture = None;
+                        self.error = Some("Source-drive detection stopped. Try again.".into());
+                    }
+                    Err(mpsc::TryRecvError::Empty) => {
+                        ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                    }
+                }
+            }
+            crate::dialog::window(if self.plan_new {"Create plan from existing backup"} else {"Edit backup plan"}).collapsible(false).default_width(560.).default_height(740.).vscroll(true).max_height(ctx.available_rect().height() * 0.85).show(ctx,|ui| {
                 ui.label("Use the existing repository; saved snapshots are kept. No retention deletion runs automatically.");
                 ui.label("Plan name");ui.text_edit_singleline(&mut plan.name);
                 ui.label("Source folders — one absolute path per line");ui.add(egui::TextEdit::multiline(&mut self.plan_folders).desired_rows(3).desired_width(f32::INFINITY));
+                ui.separator();
+                ui.strong("Source-drive protection");
+                ui.small("Connect ALL intended source drives before remembering them. Vaultbox cannot tell whether an empty mount folder is intentional during setup. Only UUID-backed local filesystems are supported.");
+                if let Some(guards) = &plan.source_mounts {
+                    egui::ScrollArea::vertical().id_salt("source-drives").max_height(90.).show(ui, |ui| {
+                        for guard in guards { ui.label(format!("{} · Mounted at {} · UUID {}", guard.folder.display(), guard.target.display(), guard.uuid)); }
+                    });
+                } else { ui.label("Not configured — folders are checked for access only."); }
+                if ui.add_enabled(self.source_capture.is_none(), egui::Button::new("Remember connected source drives")).clicked() {
+                    let folders: Vec<PathBuf> = self.plan_folders.split('\n').filter(|s| !s.is_empty()).map(PathBuf::from).collect();
+                    let (tx, rx) = mpsc::channel(); self.source_capture = Some(rx);
+                    let repaint = ctx.clone();
+                    std::thread::spawn(move || { let result = crate::source_mounts::capture(&folders).map_err(|e| format!("{e:#}")); let _ = tx.send((folders, result)); repaint.request_repaint(); });
+                }
+                if self.source_capture.is_some() { ui.label("Detecting source filesystems…"); }
+                if plan.source_mounts.is_some() && ui.add_enabled(self.source_capture.is_none(), egui::Button::new("Remove drive protection")).clicked() { plan.source_mounts = None; }
+                ui.small("Review the detected filesystems, then Save plan. Already queued jobs retain their original protection.");
+                ui.separator();
                 let credentials=plan.config.password_file.as_ref().is_some_and(|p|p.is_file()) || self.credentials.remembered(&plan.config.repository);
                 ui.add_enabled(credentials || plan.enabled,egui::Checkbox::new(&mut plan.enabled,"Enable scheduled backups"));
                 if !credentials{ui.small("Remember a validated password in the desktop keyring, or configure a private password file, before enabling unattended backups.");}
@@ -2399,7 +2478,7 @@ impl Workbench {
                 ui.label("Retention policy — preview and review are required before deleting snapshots");
                 ui.horizontal_wrapped(|ui|{for (label,value) in [("Latest",&mut plan.retention.last),("Daily",&mut plan.retention.daily),("Weekly",&mut plan.retention.weekly),("Monthly",&mut plan.retention.monthly)]{ui.label(label);ui.add(egui::DragValue::new(value).range(0..=10000));}});
                 ui.small("Changing folders preserves this plan's snapshot tag. Retention previews include its earlier backups. Already queued jobs keep their original settings.");
-                if ui.button("Save plan").clicked(){
+                if ui.add_enabled(self.source_capture.is_none(), egui::Button::new("Save plan")).clicked(){
                     plan.folders=self.plan_folders.split('\n').filter(|s|!s.is_empty()).map(PathBuf::from).collect();
                     match plan_folder_text(&plan.folders).and_then(|_|plan.validate()){Err(e)=>self.error=Some(e.to_string()),Ok(())=>{
                         let mut next=self.plans.clone();
@@ -2418,6 +2497,8 @@ impl Workbench {
             });
             if keep {
                 self.plan_edit = Some(plan);
+            } else {
+                self.source_capture = None;
             }
         }
         if let Some(plan) = self.plan_remove.clone() {
@@ -3061,6 +3142,7 @@ mod tests {
         w.plans.version = 1;
         for id in ["first", "second"] {
             w.plans.items.push(crate::plans::Plan {
+                source_mounts: None,
                 id: id.into(),
                 name: id.into(),
                 provider_id: p.id.clone(),
@@ -3635,6 +3717,7 @@ mod tests {
         let path = dir.path().join("plans.json");
         let mut saved = crate::plans::Plans::load(&path).unwrap();
         saved.items.push(crate::plans::Plan {
+            source_mounts: None,
             id: "external-plan".into(),
             name: "External disabled plan".into(),
             provider_id: p.id.clone(),
@@ -3890,6 +3973,7 @@ mod tests {
         assert!(w.enqueue_source(
             &p,
             Task::Backup {
+                source_mounts: None,
                 folders: vec![d.path().into()],
                 tag: Some("vaultbox-plan-daily".into())
             },
@@ -3986,6 +4070,7 @@ mod tests {
             config: config.clone(),
         };
         w.plans.items.push(crate::plans::Plan {
+            source_mounts: None,
             id: "plan".into(),
             name: "Test".into(),
             provider_id: profile.id.clone(),
@@ -4028,6 +4113,7 @@ mod tests {
         w.enqueue(
             &p,
             Task::Backup {
+                source_mounts: None,
                 folders: vec![d.path().into()],
                 tag: None,
             },
@@ -4048,6 +4134,7 @@ mod tests {
         assert_eq!(w.recovery_count(), 1);
         assert_eq!(w.runtime.fixture().jobs[0].state, State::Interrupted);
         w.plans.items.push(crate::plans::Plan {
+            source_mounts: None,
             id: "plan".into(),
             name: "Test".into(),
             provider_id: p.id.clone(),
@@ -4207,6 +4294,7 @@ mod tests {
             config: vaultbox::Config::defaults(d.path()),
         };
         let plan = crate::plans::Plan {
+            source_mounts: None,
             id: "stable".into(),
             name: "Original".into(),
             provider_id: profile.id.clone(),
@@ -4270,6 +4358,7 @@ mod tests {
         w.enqueue(
             &profile,
             Task::Backup {
+                source_mounts: None,
                 folders: plan.folders.clone(),
                 tag: Some(plan.tag()),
             },
@@ -4298,6 +4387,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let mut w = Workbench::new(d.path().join("jobs.json"));
         let plan = crate::plans::Plan {
+            source_mounts: None,
             id: "stable".into(),
             name: "Original".into(),
             provider_id: "fixture".into(),

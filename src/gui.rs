@@ -2572,10 +2572,14 @@ impl Gui {
         if let Some((profile, folders)) = self.backup_review.take() {
             match crate::backup_review::show(ctx, &profile, &folders) {
                 Some(crate::backup_review::Choice::Start) => {
-                    if self
-                        .workbench
-                        .enqueue(&profile, crate::jobs::Task::Backup { folders, tag: None })
-                    {
+                    if self.workbench.enqueue(
+                        &profile,
+                        crate::jobs::Task::Backup {
+                            folders,
+                            tag: None,
+                            source_mounts: None,
+                        },
+                    ) {
                         self.backup_focus_progress = true;
                     }
                 }

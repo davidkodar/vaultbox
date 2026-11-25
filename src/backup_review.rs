@@ -17,6 +17,7 @@ pub fn show(ctx: &egui::Context, profile: &Profile, folders: &[PathBuf]) -> Opti
             ui.heading(&profile.config.name);
             ui.label("Create one encrypted restic backup of the selected folders.");
             ui.small("This does not enable or change a recurring backup plan.");
+            ui.small("For saved source-drive protection, use Run now on the protected plan. This one-off backup checks folder access only.");
             ui.add_space(10.);
             ui.strong(format!("{} source folders", folders.len()));
             egui::ScrollArea::vertical().max_height(160.).show(ui, |ui| {

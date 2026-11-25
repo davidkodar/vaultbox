@@ -21,6 +21,8 @@ pub enum Task {
         preview: crate::retention::Preview,
     },
     Backup {
+        #[serde(default)]
+        source_mounts: Option<Vec<crate::source_mounts::Guard>>,
         folders: Vec<PathBuf>,
         tag: Option<String>,
     },
@@ -414,6 +416,7 @@ mod tests {
             provider_name: "Fixture".into(),
             config: Config::defaults(d.path()),
             task: Task::Backup {
+                source_mounts: None,
                 folders: vec![d.path().into()],
                 tag: None,
             },
@@ -473,6 +476,7 @@ mod tests {
                 is_dir: false,
             },
             Task::Backup {
+                source_mounts: None,
                 folders: vec!["/tmp/source".into()],
                 tag: None,
             },

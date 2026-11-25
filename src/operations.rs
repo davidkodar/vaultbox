@@ -545,7 +545,15 @@ pub fn execute(
             )))
         }
 
-        Task::Backup { folders, tag } => {
+        Task::Backup {
+            folders,
+            tag,
+            source_mounts,
+        } => {
+            if let Some(guards) = source_mounts {
+                crate::source_mounts::coverage(guards, folders)?;
+                crate::source_mounts::verify(guards, cancel)?;
+            }
             runtime.config.backup(folders)?;
             let mut cmd = runtime.restic();
             cmd.args(["--json", "backup", "--exclude-file"])
@@ -1092,6 +1100,7 @@ mod tests {
         .unwrap();
         let result = execute(
             &Task::Backup {
+                source_mounts: None,
                 folders: vec![source.clone()],
                 tag: Some("vaultbox-plan-fixture".into()),
             },
@@ -1193,6 +1202,7 @@ mod tests {
 
         fs::create_dir_all(&config.backup_mount).unwrap();
         let backup = Task::Backup {
+            source_mounts: None,
             folders: vec![source],
             tag: Some("vaultbox-plan-fixture".into()),
         };

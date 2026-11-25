@@ -20,6 +20,7 @@ pub(crate) enum Message {
     Update(Update),
     CredentialWarning(String),
     CloudLocked,
+    SourceUnavailable(String),
     Done(Result<Output, String>),
 }
 pub enum Event {
@@ -42,6 +43,7 @@ struct Commit {
 }
 pub struct Runtime {
     journal: Journal,
+    source_monitor: crate::source_mounts::Monitor,
     path: PathBuf,
     blocked: bool,
     error: Option<String>,
@@ -98,6 +100,7 @@ impl Runtime {
             }
         };
         Self {
+            source_monitor: Default::default(),
             journal,
             path,
             blocked,
@@ -266,6 +269,23 @@ impl Runtime {
             }
         }
     }
+    pub fn watch_sources(&mut self, mut guards: Vec<crate::source_mounts::Guard>) {
+        for job in &self.journal.jobs {
+            if job.state.unfinished()
+                && let Task::Backup {
+                    source_mounts: Some(saved),
+                    ..
+                } = &job.task
+            {
+                guards.extend(saved.clone());
+            }
+        }
+        self.source_monitor.watch(guards);
+    }
+    pub fn source_problem(&self, guards: &[crate::source_mounts::Guard]) -> Option<String> {
+        self.source_monitor.problem(guards)
+    }
+
     pub fn launch(
         &mut self,
         id: &str,
@@ -282,6 +302,14 @@ impl Runtime {
         };
         let job = &self.journal.jobs[index];
         if job.state != State::Queued || (crate::cloud_store::waiting() && uses_cloud(job)) {
+            return;
+        }
+        if let Task::Backup {
+            source_mounts: Some(guards),
+            ..
+        } = &job.task
+            && self.source_problem(guards).is_some()
+        {
             return;
         }
         let Some(permit) = self.execution.acquire(self.cancel.clone(), false) else {
@@ -315,6 +343,18 @@ impl Runtime {
             )
         });
         self.worker = Some(thread::spawn(move || {
+            if let Task::Backup {
+                source_mounts: Some(guards),
+                folders,
+                ..
+            } = &job.task
+                && let Err(error) = crate::source_mounts::coverage(guards, folders)
+                    .and_then(|_| crate::source_mounts::verify(guards, &cancel))
+            {
+                let _ = tx.send(Message::SourceUnavailable(format!("{error:#}")));
+                wake();
+                return;
+            }
             if uses_cloud(&job)
                 && crate::cloud_store::enabled()
                 && crate::cloud_store::key(&cancel).is_err()
@@ -356,6 +396,7 @@ impl Runtime {
         }));
     }
     pub fn poll(&mut self) -> Vec<Event> {
+        self.source_monitor.poll();
         if let Some(rx) = &self.finishing {
             match rx.try_recv() {
                 Ok(commit) => {
@@ -392,9 +433,14 @@ impl Runtime {
                     Err(mpsc::TryRecvError::Empty) => break,
                     Err(mpsc::TryRecvError::Disconnected) => {
                         if self.running.is_some()
-                            && !messages
-                                .iter()
-                                .any(|m| matches!(m, Message::Done(_) | Message::CloudLocked))
+                            && !messages.iter().any(|m| {
+                                matches!(
+                                    m,
+                                    Message::Done(_)
+                                        | Message::CloudLocked
+                                        | Message::SourceUnavailable(_)
+                                )
+                            })
                         {
                             messages.push(Message::Done(Err("The job worker stopped unexpectedly. Inspect partial output before trying again.".into())));
                         }
@@ -418,6 +464,22 @@ impl Runtime {
                 Message::Update(Update::Log(line)) => events.push(Event::Log(line)),
                 Message::Update(Update::Progress(progress)) => {
                     self.journal.jobs[index].progress = Some(progress)
+                }
+                Message::SourceUnavailable(reason) => {
+                    let job = &mut self.journal.jobs[index];
+                    job.state = if self.cancel.load(Ordering::Relaxed) {
+                        State::Cancelled
+                    } else {
+                        State::Queued
+                    };
+                    job.started = None;
+                    job.finished = None;
+                    job.detail = format!("Waiting for source drive: {reason}");
+                    self.source_monitor.invalidate();
+                    self.running = None;
+                    self.permit = None;
+                    self.rx = None;
+                    self.save();
                 }
                 Message::CloudLocked => {
                     let job = &mut self.journal.jobs[index];
@@ -685,6 +747,50 @@ mod tests {
         );
     }
     #[test]
+    fn source_disappearance_before_start_preserves_queued_intent() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("jobs.json");
+        let mut runtime = Runtime::new(path.clone());
+        let profile = Profile {
+            id: "fixture".into(),
+            config: vaultbox::Config::defaults(d.path()),
+        };
+        let guard = crate::source_mounts::Guard {
+            folder: d.path().into(),
+            target: d.path().into(),
+            uuid: "fixture-drive".into(),
+            fstype: "ext4".into(),
+            fsroot: "/".into(),
+        };
+        runtime.enqueue_source(
+            &profile,
+            Task::Backup {
+                folders: vec![d.path().into()],
+                tag: Some("fixture-plan".into()),
+                source_mounts: Some(vec![guard.clone()]),
+            },
+            true,
+        );
+        runtime.running = Some(runtime.jobs()[0].id.clone());
+        runtime.journal.jobs[0].state = State::Running;
+        let (tx, rx) = mpsc::channel();
+        runtime.rx = Some(rx);
+        tx.send(Message::SourceUnavailable(
+            "Expected drive disconnected".into(),
+        ))
+        .unwrap();
+        drop(tx);
+        let events = runtime.poll();
+        assert!(!runtime.running());
+        assert_eq!(runtime.jobs()[0].state, State::Queued);
+        assert!(!events.iter().any(|e| matches!(e, Event::Finished { .. })));
+        let saved: Journal = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        assert_eq!(saved.jobs[0].state, State::Queued);
+        assert!(
+            matches!(&saved.jobs[0].task, Task::Backup { source_mounts: Some(guards), .. } if guards == &[guard])
+        );
+    }
+    #[test]
     fn completion_persistence_does_not_block_poll_or_release_admission_early() {
         use std::os::fd::AsRawFd;
         use std::time::{Duration, Instant};
@@ -697,6 +803,7 @@ mod tests {
         assert!(runtime.enqueue_source(
             &profile,
             Task::Backup {
+                source_mounts: None,
                 folders: vec![d.path().into()],
                 tag: None
             },

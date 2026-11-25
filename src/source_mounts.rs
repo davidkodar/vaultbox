@@ -1,0 +1,242 @@
+//! Opt-in, UUID-based source-drive protection. All probes run off the GUI thread.
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    process::Command,
+    sync::{
+        atomic::AtomicBool,
+        mpsc::{self, Receiver},
+    },
+    time::{Duration, Instant},
+};
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Guard {
+    pub folder: PathBuf,
+    pub target: PathBuf,
+    pub uuid: String,
+    pub fstype: String,
+    pub fsroot: String,
+}
+#[derive(Deserialize)]
+struct Mount {
+    target: PathBuf,
+    uuid: Option<String>,
+    fstype: String,
+    fsroot: String,
+}
+#[derive(Deserialize)]
+struct Report {
+    filesystems: Vec<Mount>,
+}
+fn parse(folder: &Path, text: &str) -> Result<Guard> {
+    let mut report: Report = serde_json::from_str(text).context("Invalid findmnt response")?;
+    ensure!(
+        report.filesystems.len() == 1,
+        "Cannot identify a single mounted filesystem for {}",
+        folder.display()
+    );
+    let m = report.filesystems.remove(0);
+    let uuid = m.uuid.filter(|s| !s.is_empty()).context("No filesystem UUID is available. Drive protection currently requires a UUID-backed local filesystem")?;
+    ensure!(
+        m.target.is_absolute() && !m.fstype.is_empty() && m.fsroot.starts_with('/'),
+        "Incomplete filesystem identity"
+    );
+    Ok(Guard {
+        folder: folder.into(),
+        target: m.target,
+        uuid,
+        fstype: m.fstype,
+        fsroot: m.fsroot,
+    })
+}
+fn inspect(folder: &Path, cancel: &AtomicBool) -> Result<Guard> {
+    ensure!(folder.is_absolute(), "Source folder must be absolute");
+    let text = crate::process::capture(
+        Command::new("findmnt")
+            .args(["--json", "--target"])
+            .arg(folder)
+            .args(["--output", "TARGET,FSTYPE,UUID,FSROOT"]),
+        Duration::from_secs(10),
+        cancel,
+    )?;
+    parse(folder, &text)
+}
+pub fn capture(folders: &[PathBuf]) -> Result<Vec<Guard>> {
+    ensure!(!folders.is_empty(), "Choose source folders first");
+    let cancel = AtomicBool::new(false);
+    folders
+        .iter()
+        .map(|folder| inspect(folder, &cancel))
+        .collect()
+}
+pub fn coverage(guards: &[Guard], folders: &[PathBuf]) -> Result<()> {
+    ensure!(
+        !guards.is_empty()
+            && guards.len() == folders.len()
+            && guards.iter().zip(folders).all(|(g, p)| &g.folder == p
+                && g.target.is_absolute()
+                && !g.uuid.is_empty()
+                && !g.fstype.is_empty()
+                && g.fsroot.starts_with('/')),
+        "Source folders changed or drive protection is incomplete. Reconnect all intended drives and remember them again, or explicitly remove protection"
+    );
+    Ok(())
+}
+fn matches(expected: &Guard, actual: &Guard) -> Result<()> {
+    ensure!(
+        expected == actual,
+        "Source drive unavailable or changed for {}. Reconnect the expected filesystem at {} (UUID {}). The backup has not started",
+        expected.folder.display(),
+        expected.target.display(),
+        expected.uuid
+    );
+    Ok(())
+}
+pub fn verify(guards: &[Guard], cancel: &AtomicBool) -> Result<()> {
+    for guard in guards {
+        matches(
+            guard,
+            &inspect(&guard.folder, cancel).with_context(|| {
+                format!("Cannot verify source drive for {}", guard.folder.display())
+            })?,
+        )?;
+    }
+    Ok(())
+}
+
+type Results = BTreeMap<Guard, Result<(), String>>;
+#[derive(Default)]
+pub struct Monitor {
+    watched: Vec<Guard>,
+    results: Results,
+    checked: Option<Instant>,
+    rx: Option<Receiver<(Vec<Guard>, Results)>>,
+}
+impl Monitor {
+    pub fn watch(&mut self, mut guards: Vec<Guard>) {
+        guards.sort();
+        guards.dedup();
+        if self.watched != guards {
+            self.watched = guards;
+            self.results.clear();
+            self.checked = None;
+        }
+        self.poll();
+    }
+    pub fn poll(&mut self) {
+        if let Some(rx) = &self.rx {
+            match rx.try_recv() {
+                Ok((guards, results)) => {
+                    self.rx = None;
+                    if guards == self.watched {
+                        self.results = results;
+                        self.checked = Some(Instant::now());
+                    }
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.rx = None;
+                    self.results.clear();
+                    self.checked = Some(Instant::now());
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if self.rx.is_none()
+            && !self.watched.is_empty()
+            && self
+                .checked
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(5))
+        {
+            let guards = self.watched.clone();
+            let (tx, rx) = mpsc::channel();
+            self.rx = Some(rx);
+            std::thread::spawn(move || {
+                let results = guards
+                    .iter()
+                    .map(|g| {
+                        (
+                            g.clone(),
+                            verify(std::slice::from_ref(g), &AtomicBool::new(false))
+                                .map_err(|e| format!("{e:#}")),
+                        )
+                    })
+                    .collect();
+                let _ = tx.send((guards, results));
+            });
+        }
+    }
+    pub fn problem(&self, guards: &[Guard]) -> Option<String> {
+        if self
+            .checked
+            .is_none_or(|t| t.elapsed() > Duration::from_secs(20))
+        {
+            return Some("Checking source drives…".into());
+        }
+        guards.iter().find_map(|g| match self.results.get(g) {
+            Some(Ok(())) => None,
+            Some(Err(e)) => Some(e.clone()),
+            None => Some("Checking source drives…".into()),
+        })
+    }
+    pub fn invalidate(&mut self) {
+        self.results.clear();
+        self.checked = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn identity(target: &str, uuid: &str, root: &str) -> Guard {
+        parse(Path::new("/media/photos/Album"), &serde_json::json!({"filesystems":[{"target":target,"uuid":uuid,"fstype":"ext4","fsroot":root}]}).to_string()).unwrap()
+    }
+    #[test]
+    fn empty_mount_directory_on_parent_and_wrong_disk_are_rejected() {
+        let expected = identity("/media/photos", "photos-uuid", "/");
+        assert!(matches(&expected, &expected).is_ok());
+        assert!(matches(&expected, &identity("/", "system-uuid", "/")).is_err());
+        assert!(matches(&expected, &identity("/media/photos", "wrong-uuid", "/")).is_err());
+        assert!(
+            matches(
+                &expected,
+                &identity("/media/photos", "photos-uuid", "/other-subvolume")
+            )
+            .is_err()
+        );
+    }
+    #[test]
+    fn unavailable_identity_and_incomplete_coverage_fail_closed() {
+        assert!(parse(Path::new("/tmp"), r#"{"filesystems":[]}"#).is_err());
+        assert!(
+            parse(
+                Path::new("/tmp"),
+                r#"{"filesystems":[{"target":"/tmp","uuid":null,"fstype":"tmpfs","fsroot":"/"}]}"#
+            )
+            .is_err()
+        );
+        let guard = identity("/media/photos", "photos-uuid", "/");
+        assert!(
+            coverage(
+                std::slice::from_ref(&guard),
+                std::slice::from_ref(&guard.folder)
+            )
+            .is_ok()
+        );
+        assert!(coverage(&[guard], &[PathBuf::from("/changed")]).is_err());
+        assert!(coverage(&[], &[]).is_err());
+    }
+    #[test]
+    fn unknown_and_stale_monitor_results_never_allow_dispatch() {
+        let guard = identity("/media/photos", "photos-uuid", "/");
+        let mut monitor = Monitor::default();
+        assert!(monitor.problem(std::slice::from_ref(&guard)).is_some());
+        monitor.results.insert(guard.clone(), Ok(()));
+        monitor.checked = Some(Instant::now());
+        assert!(monitor.problem(std::slice::from_ref(&guard)).is_none());
+        monitor.invalidate();
+        assert!(monitor.problem(&[guard]).is_some());
+    }
+}

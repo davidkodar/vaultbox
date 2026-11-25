@@ -198,8 +198,9 @@ not automatically stop those mounts.
 ## Data safety
 
 Backup source preflight reports unavailable folders and unreadable exclusions before
-starting restic, with path-specific errors. Empty mount directories still require
-you to verify that the intended drive is connected.
+starting restic, with path-specific errors. Saved plans offer opt-in source-drive
+protection: remember connected filesystem UUIDs and wait when a drive is missing
+or replaced. One-off backups still require you to verify that source drives are mounted.
 
 Credentials and personal configurations belong outside this repository. Do not
 commit rclone configuration, SSH keys, restic passwords, job/history files, backup

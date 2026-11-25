@@ -20,13 +20,15 @@ pub enum Readiness {
     CloudCredentials,
     Paused,
     Pending,
+    SourceDrives,
     Ready,
 }
 impl Readiness {
     pub fn warning(self) -> bool {
         matches!(
             self,
-            Self::MissingProvider
+            Self::SourceDrives
+                | Self::MissingProvider
                 | Self::ChangedProvider
                 | Self::StorageError
                 | Self::Recovery
@@ -36,6 +38,9 @@ impl Readiness {
     }
     pub fn explanation(self) -> &'static str {
         match self {
+            Self::SourceDrives => {
+                "Waiting for the expected source drives. Reconnect them at their original locations; no backup has started."
+            }
             Self::Disabled => "Automatic backups are disabled for this plan.",
             Self::MissingProvider => "Blocked: the storage provider is no longer available.",
             Self::ChangedProvider => {
@@ -121,6 +126,13 @@ pub fn readiness(
     {
         return Readiness::Credentials;
     }
+    if plan
+        .source_mounts
+        .as_ref()
+        .is_some_and(|guards| jobs.source_problem(guards).is_some())
+    {
+        return Readiness::SourceDrives;
+    }
     if paused {
         return Readiness::Paused;
     }
@@ -156,6 +168,7 @@ pub fn dispatch_due(
         if !jobs.enqueue_source(
             profile,
             Task::Backup {
+                source_mounts: plan.source_mounts.clone(),
                 folders: plan.folders.clone(),
                 tag: Some(plan.tag()),
             },
@@ -186,6 +199,7 @@ mod tests {
         };
         let mut plans = Plans::load(&root.join("plans.json")).unwrap();
         plans.items.push(Plan {
+            source_mounts: None,
             id: "plan".into(),
             name: "Daily".into(),
             provider_id: profile.id.clone(),
@@ -203,6 +217,145 @@ mod tests {
             Credentials::new(root.join("credentials.json")),
         )
     }
+    #[test]
+    fn disconnected_source_holds_due_plan_then_reconnection_dispatches_once() {
+        const CHILD: &str = "VAULTBOX_TEST_SOURCE_MOUNT_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "scheduling::tests::disconnected_source_holds_due_plan_then_reconnection_dispatches_once"])
+                .env(CHILD, "1").output().unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let (mut plans, profile, mut jobs, credentials) = fixture(d.path());
+        let bin = d.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let probe = bin.join("findmnt");
+        std::fs::write(
+            &probe,
+            r#"#!/bin/sh
+/usr/bin/cat "$VAULTBOX_MOUNT_FIXTURE"
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let report = d.path().join("mount.json");
+        unsafe {
+            std::env::set_var("PATH", &bin);
+            std::env::set_var("VAULTBOX_MOUNT_FIXTURE", &report);
+        }
+        let guard = crate::source_mounts::Guard {
+            folder: d.path().into(),
+            target: d.path().into(),
+            uuid: "expected-drive".into(),
+            fstype: "ext4".into(),
+            fsroot: "/".into(),
+        };
+        let guards = vec![guard.clone()];
+        plans.items[0].source_mounts = Some(guards.clone());
+        let write_report = |uuid: &str, target: &std::path::Path| {
+            std::fs::write(&report, serde_json::json!({"filesystems":[{"target":target,"uuid":uuid,"fstype":"ext4","fsroot":"/"}]}).to_string()).unwrap();
+        };
+        // The selected folder still exists, on the parent/system disk.
+        write_report("system-disk", std::path::Path::new("/"));
+        jobs.watch_sources(guards.clone());
+        assert_eq!(
+            readiness(
+                &plans.items[0],
+                Some(&profile),
+                &jobs,
+                &credentials,
+                false,
+                false
+            ),
+            Readiness::SourceDrives
+        );
+        dispatch_due(
+            &mut plans,
+            &d.path().join("plans.json"),
+            std::slice::from_ref(&profile),
+            &mut jobs,
+            &credentials,
+            false,
+            100,
+        )
+        .unwrap();
+        assert!(jobs.jobs().is_empty());
+        assert_eq!(plans.items[0].next_due, 1);
+        assert!(
+            crate::source_mounts::verify(&guards, &std::sync::atomic::AtomicBool::new(false))
+                .is_err()
+        );
+        // A different disk at the same path must not release the hold either.
+        write_report("wrong-drive", d.path());
+        assert!(
+            crate::source_mounts::verify(&guards, &std::sync::atomic::AtomicBool::new(false))
+                .is_err()
+        );
+        // Reopen the runtime to get a fresh probe, as after application restart.
+        drop(jobs);
+        let mut jobs = Runtime::new(d.path().join("jobs.json"));
+        write_report("expected-drive", d.path());
+        jobs.watch_sources(guards.clone());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while jobs.source_problem(&guards).is_some() {
+            assert!(std::time::Instant::now() < deadline);
+            jobs.poll();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        dispatch_due(
+            &mut plans,
+            &d.path().join("plans.json"),
+            std::slice::from_ref(&profile),
+            &mut jobs,
+            &credentials,
+            false,
+            100,
+        )
+        .unwrap();
+        assert_eq!(jobs.jobs().len(), 1);
+        assert!(
+            matches!(&jobs.jobs()[0].task, Task::Backup { source_mounts: Some(saved), .. } if saved == &guards)
+        );
+        // Cached checks cannot authorize repository access after a drive changes.
+        write_report("wrong-drive", d.path());
+        let id = jobs.jobs()[0].id.clone();
+        jobs.launch(
+            &id,
+            "fixture".into(),
+            &credentials,
+            crate::credentials::Retention::Once,
+            || {},
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while jobs.running() {
+            assert!(std::time::Instant::now() < deadline);
+            jobs.poll();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(jobs.jobs()[0].state, crate::jobs::State::Queued);
+        assert!(jobs.jobs()[0].detail.contains("Waiting for source drive"));
+
+        dispatch_due(
+            &mut plans,
+            &d.path().join("plans.json"),
+            &[profile],
+            &mut jobs,
+            &credentials,
+            false,
+            999999,
+        )
+        .unwrap();
+        assert_eq!(jobs.jobs().len(), 1);
+    }
+
     #[test]
     fn locked_cloud_holds_rclone_schedule_without_advancing_due_time() {
         if std::env::var_os("VAULTBOX_TEST_SCHEDULE_CLOUD_CHILD").is_none() {
@@ -356,6 +509,7 @@ mod tests {
         jobs.enqueue_source(
             &profile,
             Task::Backup {
+                source_mounts: None,
                 folders: vec![d.path().into()],
                 tag: None,
             },

@@ -801,3 +801,45 @@ and selected source folders. Choose **Start backup** to queue one backup, or
 the same review. No folders selected means Start backup is disabled. Confirmation
 brings queued/running feedback into view; password requests and errors remain
 explicit. This does not turn on a recurring schedule.
+
+## Protect a plan against disconnected source drives
+
+Use **Backups → Plans → Edit plan → Remember connected source drives** while all
+intended source drives are mounted. Review the detected mount locations and UUIDs,
+then choose **Save plan**. Do not capture protection while a source drive is absent:
+its empty mount directory may belong to the system disk, which would save the wrong
+expectation. Protection currently supports local filesystems with a readable UUID;
+network filesystems, tmpfs and unidentified filesystems are rejected during setup.
+Detection runs in a background worker using util-linux
+[`findmnt`](https://man7.org/linux/man-pages/man8/findmnt.8.html), with explicit
+JSON columns rather than parsing its human-readable table.
+
+A protected plan compares each source's filesystem UUID, filesystem type, mount
+location and filesystem root (including a bind mount or subvolume root). An existing
+empty mount directory on the parent filesystem does not satisfy the check, nor does
+a different filesystem mounted at the same location. Unknown, failed and stale
+checks keep the plan waiting. The UI shows the reason; reconnect the original drive
+at its saved location. Checks refresh approximately every five seconds, although
+multiple unavailable sources can take longer. Successful checks permit one due run,
+not a backlog of missed intervals.
+
+Protection applies to automatic backups and **Run now** on that saved plan. Queued
+jobs retain their original guard settings even if you edit the plan. A worker
+rechecks before accessing the repository and again before running the backup. A
+failure at the early check returns the job to waiting without recording a failed
+backup. A later disconnect can still fail the operation; partial work is never
+blindly replayed. This is preflight protection, not a guarantee against unplugging
+a drive during a backup or an authenticated hardware-identity check. A cloned
+filesystem UUID is not a distinct identity.
+
+Existing plans remain compatible and explicitly show **not configured** until you
+opt in. Changing protected source folders requires remembering their drives again
+or explicitly removing protection before saving. After moving or replacing a drive,
+review the paths and identities before updating them. **Remove drive protection**
+only takes effect when you save the plan. Older Vaultbox builds do not enforce this
+new protection; do not rely on it after rolling back to one.
+
+The top-level **Back up now…** creates a separate, unprotected one-off backup and
+says so in its review. Use the saved plan's **Run now** when you want its protection.
+Source-drive protection does not detect Internet availability or retry interrupted
+cloud operations.
