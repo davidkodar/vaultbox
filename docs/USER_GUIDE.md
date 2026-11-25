@@ -49,7 +49,13 @@ Active backup progress appears above backup health, with preparation, scanning,
 processing and finalization states. The health card links directly to restoration
 and plans. Password controls are under **Encrypted backups · Password and access**.
 Files has clickable folder breadcrumbs; narrow windows keep name and size visible
-while hiding the secondary kind/date columns. Provider indicators identify running,
+while hiding the secondary kind/date columns. Select an item to see its size,
+modification time and reviewed actions above the listing. In narrow windows, hover
+the selection summary for its details. Rename and trash are under **More actions**.
+The action area stays
+in place as selection changes. **Ctrl+F** focuses the current-folder filename
+filter; **Clear search** removes it. Filtering out the selected item also clears
+its selection, so hidden files cannot remain actionable. Provider indicators identify running,
 waiting or attention states. Their tooltips and accessibility labels include the
 status text. In short windows, the complete sidebar scrolls so all navigation
 remains reachable.
