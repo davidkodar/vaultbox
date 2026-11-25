@@ -41,9 +41,18 @@ Overview, Files, Backups and Connection & security to that provider.
 Activity, Settings, Getting started and Quit Vaultbox are grouped at the bottom. Manage accounts
 from **Connection & security → Manage storage accounts**.
 
-Backups opens on **Saved backups**, with separate tabs for Plans, Maintenance
-and Backup settings. Folder selection and exclusion patterns live in Backup
+Backups opens on **Saved backups**, with separate tabs for Plans and Backup
+settings. Repository maintenance is under **More → Repository maintenance**. Folder selection and exclusion patterns live in Backup
 settings. **Back up now…** opens the folder review before you start a backup.
+
+Active backup progress appears above backup health, with preparation, scanning,
+processing and finalization states. The health card links directly to restoration
+and plans. Password controls are under **Encrypted backups · Password and access**.
+Files has clickable folder breadcrumbs; narrow windows keep name and size visible
+while hiding the secondary kind/date columns. Provider indicators identify running,
+waiting or attention states. Their tooltips and accessibility labels include the
+status text. In short windows, the complete sidebar scrolls so all navigation
+remains reachable.
 
 Status checks run independently in the background. The Files page shows a
 loading indicator and Cancel loading while connecting; navigation and appearance
@@ -463,8 +472,8 @@ keeps snapshots and history and requires its queued/running backups to finish or
 be cancelled first. Manual create/update/remove actions appear in Activity.
 Failed saves leave the active in-memory plan unchanged.
 
-The Backups page has four views: **Back up**, **Plans**, **Saved backups**, and
-**Maintenance**. Folder selection carries into new plan creation. Deep links
+The Backups page has **Backup settings**, **Plans**, and **Saved backups** tabs.
+Advanced tools are under **More → Repository maintenance**. Folder selection carries into new plan creation. Deep links
 `vaultbox open plans`, `vaultbox open restore`, and `vaultbox open maintenance`
 open those views directly; they do not start storage operations.
 
@@ -483,7 +492,7 @@ Vaultbox trash. Detailed listing output is limited to 32 MiB; exceeding the limi
 fails explicitly instead of presenting a partial result. Use the totals-only scan
 or choose a smaller folder for larger listings.
 
-**Backups → Maintenance → Repository statistics** compares restic restore-size
+**Backups → More → Repository maintenance → Repository statistics** compares restic restore-size
 with raw-data statistics. Files repeated across snapshots count repeatedly toward
 restore size; referenced blob data is deduplicated. Neither measure is account
 quota or total billed storage. The two scans are sequential and follow restic's

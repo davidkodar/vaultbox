@@ -10,12 +10,16 @@ pub struct Row<'a> {
     pub seconds: Option<f64>,
 }
 
-pub fn badge(ui: &mut egui::Ui, status: &str) {
+pub fn status_style(ui: &egui::Ui, status: &str) -> (Color32, &'static str) {
     let dark = ui.visuals().dark_mode;
     let (color, explanation) = match status {
         "Failed" => (
             ui.visuals().error_fg_color,
             "Failed: review the details before retrying.",
+        ),
+        "Needs attention" => (
+            ui.visuals().warn_fg_color,
+            "Review the latest failed operation or unresolved interruption in Activity.",
         ),
         "Interrupted" => (
             ui.visuals().warn_fg_color,
@@ -37,6 +41,10 @@ pub fn badge(ui: &mut egui::Ui, status: &str) {
             },
             "Operation in progress.",
         ),
+        "Waiting" | "Waiting for password" | "Waiting for network" | "Drive disconnected" => (
+            ui.visuals().warn_fg_color,
+            "Waiting for a prerequisite; the operation has not started.",
+        ),
         "Cancelled" => (
             ui.visuals().text_color(),
             "Cancelled: deliberately stopped; partial transfers may need review.",
@@ -46,7 +54,17 @@ pub fn badge(ui: &mut egui::Ui, status: &str) {
             "Waiting or informational status.",
         ),
     };
-    let color = crate::theme::readable_status(color, &[ui.visuals().window_fill]);
+    (
+        crate::theme::readable_status(
+            color,
+            &[ui.visuals().window_fill, ui.visuals().extreme_bg_color],
+        ),
+        explanation,
+    )
+}
+
+pub fn badge(ui: &mut egui::Ui, status: &str) {
+    let (color, explanation) = status_style(ui, status);
     egui::Frame::none()
         .fill(color.gamma_multiply(0.10))
         .rounding(5.)

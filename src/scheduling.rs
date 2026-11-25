@@ -85,6 +85,12 @@ impl Readiness {
                     "paused for this session"
                 } else if self == Self::Pending {
                     "waiting for current backup"
+                } else if self == Self::Offline {
+                    "waiting for network"
+                } else if self == Self::SourceDrives {
+                    "waiting for source drives"
+                } else if matches!(self, Self::Credentials | Self::CloudCredentials) {
+                    "waiting for credentials"
                 } else {
                     "blocked"
                 },

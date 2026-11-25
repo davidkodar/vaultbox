@@ -257,7 +257,7 @@ fn question(ui: &mut egui::Ui, wizard: &mut Wizard) {
 }
 pub fn show(ctx: &egui::Context, wizard: &mut Wizard, can_add: bool) -> Outcome {
     let mut result = Outcome::default();
-    crate::dialog::window(if wizard.renewal {"Reconnect cloud account"} else {"Connect your storage"})
+    crate::dialog::window(ctx, if wizard.renewal {"Reconnect cloud account"} else {"Connect your storage"})
         .default_width(740.)
         .max_width((ctx.screen_rect().width()-48.).clamp(260.,740.)).resizable(false).show(ctx,|ui| {
             ui.set_max_width(740.);

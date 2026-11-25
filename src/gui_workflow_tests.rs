@@ -346,3 +346,35 @@ fn backup_cancel_empty_selection_and_failure_are_visible() {
         },
     );
 }
+
+#[test]
+fn compact_backup_navigation_and_dialog_cancellation() {
+    isolated(
+        "gui::workflow_tests::compact_backup_navigation_and_dialog_cancellation",
+        |root| {
+            let mut h = Harness::new(root, egui::vec2(780., 600.));
+            h.click("Backups");
+            h.start_review();
+            h.frame(vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }]);
+            assert!(h.app.backup_review.is_none());
+            assert!(h.jobs().is_empty());
+            h.click("More");
+            h.click("Repository maintenance");
+            assert_eq!(h.app.backup_section, 3);
+            h.click("Browse and restore files");
+            assert_eq!(h.app.backup_section, 2);
+            h.start_review();
+            h.click("Start backup");
+            h.wait_for("Enter your backup password");
+            h.click("Cancel operation");
+            h.wait_state(crate::jobs::State::Cancelled);
+            assert!(!root.join("backup-args").exists());
+        },
+    );
+}

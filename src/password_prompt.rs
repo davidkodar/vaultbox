@@ -31,11 +31,9 @@ impl Prompt {
             self.focused = false;
         }
         let mut decision = Decision::Pending;
-        crate::dialog::window("Backup password required")
+        crate::dialog::window(ctx, "Backup password required")
             .id(egui::Id::new(("repository-password", request)))
-            .collapsible(false)
             .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
             .show(ctx, |ui| {
                 ui.set_width(500.0_f32.min((ctx.screen_rect().width() - 64.).max(240.)));
                 ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
@@ -95,7 +93,7 @@ impl Prompt {
                 if enter && password.is_empty() {
                     field.request_focus();
                 }
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     if ui
                         .add_enabled(
                             !password.is_empty(),

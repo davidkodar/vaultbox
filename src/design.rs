@@ -110,10 +110,23 @@ pub fn icon(ui: &egui::Ui, rect: egui::Rect, icon: Icon, color: Color32) {
 }
 
 pub fn nav(ui: &mut egui::Ui, label: &str, glyph: Icon, selected: bool) -> Response {
+    nav_status(ui, label, glyph, selected, None)
+}
+
+pub fn nav_status(
+    ui: &mut egui::Ui,
+    label: &str,
+    glyph: Icon,
+    selected: bool,
+    status: Option<&str>,
+) -> Response {
+    let accessible = status
+        .map(|status| format!("{label}: {status}"))
+        .unwrap_or_else(|| label.to_owned());
     let (rect, response) =
         ui.allocate_exact_size(Vec2::new(ui.available_width(), 42.), Sense::click());
     response.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label)
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), &accessible)
     });
     let active = selected || response.hovered();
     let fill = if selected {
@@ -140,8 +153,12 @@ pub fn nav(ui: &mut egui::Ui, label: &str, glyph: Icon, selected: bool) -> Respo
         color,
     );
     let font = egui::FontId::proportional(14.);
-    let mut job =
-        egui::text::LayoutJob::simple(label.to_owned(), font, color, (rect.width() - 54.).max(1.));
+    let mut job = egui::text::LayoutJob::simple(
+        label.to_owned(),
+        font,
+        color,
+        (rect.width() - if status.is_some() { 70. } else { 54. }).max(1.),
+    );
     job.wrap.max_rows = 1;
     let galley = ui.fonts(|f| f.layout_job(job));
     ui.painter().galley(
@@ -149,7 +166,14 @@ pub fn nav(ui: &mut egui::Ui, label: &str, glyph: Icon, selected: bool) -> Respo
         galley,
         color,
     );
-    response.on_hover_text(label)
+    if let Some(status) = status {
+        let (color, _) = crate::activity_ui::status_style(ui, status);
+        ui.painter()
+            .circle_filled(egui::pos2(rect.right() - 12., rect.center().y), 4., color);
+    }
+    response
+        .on_disabled_hover_text(&accessible)
+        .on_hover_text(accessible)
 }
 
 pub fn primary(ui: &mut egui::Ui, label: &str) -> Response {

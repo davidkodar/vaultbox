@@ -10,7 +10,7 @@ pub enum Choice {
 }
 pub fn show(ctx: &egui::Context, profile: &Profile, folders: &[PathBuf]) -> Option<Choice> {
     let mut choice = None;
-    crate::dialog::window("Review backup")
+    crate::dialog::window(ctx, "Review backup")
         .default_width(520.)
         .resizable(false)
         .show(ctx, |ui| {
@@ -32,6 +32,10 @@ pub fn show(ctx: &egui::Context, profile: &Profile, folders: &[PathBuf]) -> Opti
                 if ui.button("Cancel").clicked() { choice = Some(Choice::Cancel); }
             });
         });
+    // Escape dismisses review; Enter never implicitly starts a storage operation.
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        choice = Some(Choice::Cancel);
+    }
     choice
 }
 

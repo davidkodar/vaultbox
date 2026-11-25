@@ -39,6 +39,13 @@ impl FileOrder {
 }
 
 fn progress_ui(ui: &mut egui::Ui, progress: &jobs::Progress, binary: bool, backup: bool) {
+    if backup {
+        ui.strong(match progress.total {
+            Some(total) if total > 0 && progress.bytes >= total => "Finalizing snapshot",
+            Some(total) if total > 0 => "Processing backup files",
+            _ => "Scanning source folders",
+        });
+    }
     if let Some(total) = progress.total.filter(|n| *n > 0) {
         ui.add(
             egui::ProgressBar::new((progress.bytes as f64 / total as f64).clamp(0., 1.) as f32)
@@ -54,11 +61,11 @@ fn progress_ui(ui: &mut egui::Ui, progress: &jobs::Progress, binary: bool, backu
             ui.label("Finishing the snapshot; waiting for restic to confirm completion.");
         }
     } else {
-        ui.add(
-            egui::ProgressBar::new(0.)
-                .animate(true)
-                .text("Scanning files · total size not yet known"),
-        );
+        ui.add(egui::ProgressBar::new(0.).animate(true).text(if backup {
+            "Scanning files · total size not yet known"
+        } else {
+            "Transferring · total size not yet known"
+        }));
         ui.label(format!(
             "{} processed so far",
             vaultbox::capacity::format_bytes(Some(progress.bytes), binary)
@@ -431,12 +438,14 @@ impl Workbench {
         egui::Frame::group(ui.style()).inner_margin(12.).show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
-                ui.strong(if job.state.unfinished() {"Backup in progress"} else {"Latest backup"});
-                ui.label(if self.password_job.as_deref() == Some(&job.id) {"Waiting for repository password"} else {job.state.label()});
+                ui.strong(match job.state { State::Running => "Backup in progress", State::Queued => "Backup queued", _ => "Latest backup" });
+                crate::activity_ui::badge(ui, if self.password_job.as_deref() == Some(&job.id) {"Waiting for password"} else {job.state.label()});
                 ui.small(if job.automatic {"Automatic"} else {"Started manually"});
             });
             if let Task::Backup { folders, .. } = &job.task {
-                ui.label(format!("Source folders: {}", folders.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(" · ")));
+                ui.collapsing(format!("{} source folders", folders.len()), |ui| {
+                    for folder in folders { ui.add(egui::Label::new(folder.display().to_string()).wrap()); }
+                });
             }
             if let Some(elapsed) = job.elapsed_seconds(history::now()) {
                 ui.small(format!("Elapsed: {}m {}s", elapsed / 60, elapsed % 60));
@@ -619,6 +628,41 @@ impl Workbench {
             return Some(
                 "Automatic backup waiting — choose Unlock backups to restore password access",
             );
+        }
+        None
+    }
+
+    pub fn provider_status(&self, p: &Profile) -> Option<&'static str> {
+        let matches = |j: &&Job| j.provider_id == p.id && j.config == p.config;
+        if self
+            .runtime
+            .jobs()
+            .iter()
+            .filter(matches)
+            .any(|j| j.state == State::Running)
+        {
+            return Some("Running");
+        }
+        if self
+            .runtime
+            .jobs()
+            .iter()
+            .filter(matches)
+            .any(|j| j.state == State::Queued)
+        {
+            return Some("Waiting");
+        }
+        if self.runtime.recovery_blocks(p)
+            || self
+                .runtime
+                .jobs()
+                .iter()
+                .rev()
+                .filter(matches)
+                .find(|j| !j.task.read_only())
+                .is_some_and(|j| j.state == State::Failed)
+        {
+            return Some("Needs attention");
         }
         None
     }
@@ -1138,12 +1182,36 @@ impl Workbench {
                     },
                 );
             }
-            ui.strong(if self.browser.directory.is_empty() {
-                "All files".to_owned()
-            } else {
-                format!("All files / {}", self.browser.directory)
+        });
+        let mut navigate = None;
+        ui.horizontal_wrapped(|ui| {
+            ui.add_enabled_ui(pending.is_none(), |ui| {
+                if ui
+                    .selectable_label(self.browser.directory.is_empty(), "All files")
+                    .clicked()
+                {
+                    navigate = Some(String::new());
+                }
+                let mut path = String::new();
+                for segment in self.browser.directory.split('/').filter(|s| !s.is_empty()) {
+                    if !path.is_empty() {
+                        path.push('/');
+                    }
+                    path.push_str(segment);
+                    ui.weak("/");
+                    if ui
+                        .selectable_label(path == self.browser.directory, segment)
+                        .clicked()
+                    {
+                        navigate = Some(path.clone());
+                    }
+                }
             });
         });
+        if let Some(directory) = navigate {
+            self.enqueue(p, Task::List { directory });
+        }
+        ui.add_space(6.);
         let compact_toolbar = ui.available_width() < 740.;
         ui.horizontal_wrapped(|ui| {
             if ui
@@ -1187,7 +1255,11 @@ impl Workbench {
                     ui.add(
                         egui::TextEdit::singleline(&mut self.browser.filter)
                             .hint_text("Search in this folder")
-                            .desired_width(if compact_toolbar { 180. } else { 260. })
+                            .desired_width(if compact_toolbar {
+                                ui.available_width().clamp(80., 180.)
+                            } else {
+                                260.
+                            })
                             .frame(false),
                     );
                 });
@@ -1227,13 +1299,22 @@ impl Workbench {
             ui.small("Folder contents unknown · Folders first");
         }
         let width = (ui.available_width() - ui.spacing().item_spacing.x * 3.).max(1.);
-        let widths = [width * 0.46, width * 0.1, width * 0.16, width * 0.28];
+        let compact_files = width < 560.;
+        let widths = if compact_files {
+            [width * 0.72, 0., width * 0.28, 0.]
+        } else {
+            [width * 0.46, width * 0.1, width * 0.16, width * 0.28]
+        };
         let height = ui.spacing().interact_size.y.max(38.);
         let mut open = None;
         if !self.browser.items.is_empty() {
             ui.separator();
             ui.horizontal(|ui| {
-                for (label, width) in ["Name", "Kind", "Size", "Modified"].into_iter().zip(widths) {
+                for (label, width) in ["Name", "Kind", "Size", "Modified"]
+                    .into_iter()
+                    .zip(widths)
+                    .filter(|(_, width)| *width > 0.)
+                {
                     file_cell(
                         ui,
                         [width, height],
@@ -1249,7 +1330,7 @@ impl Workbench {
                     &self.browser.filter,
                     self.browser.order as u8,
                 ))
-                .max_height((ui.available_height() - 100.).clamp(240., 560.))
+                .max_height((ui.available_height() - 100.).clamp(120., 560.))
                 .show_rows(ui, height, visible.len(), |ui, rows| {
                     if pending.is_some() {
                         ui.disable();
@@ -1316,16 +1397,26 @@ impl Workbench {
                                 if response.clicked() {
                                     self.browser.selected = Some(item.clone());
                                 }
-                                if response.double_clicked() && item.is_dir {
+                                if (response.double_clicked()
+                                    || (response.has_focus()
+                                        && ui.input(|i| i.key_pressed(egui::Key::Enter))))
+                                    && item.is_dir
+                                {
                                     open =
                                         operations::child(&self.browser.directory, &item.path).ok();
                                 }
-                                file_cell(
-                                    ui,
-                                    [widths[1], height],
-                                    egui::Label::new(if item.is_dir { "Folder" } else { "File" })
+                                if !compact_files {
+                                    file_cell(
+                                        ui,
+                                        [widths[1], height],
+                                        egui::Label::new(if item.is_dir {
+                                            "Folder"
+                                        } else {
+                                            "File"
+                                        })
                                         .truncate(),
-                                );
+                                    );
+                                }
                                 let size = if item.is_dir {
                                     "—".into()
                                 } else if item.size < 0 {
@@ -1341,13 +1432,15 @@ impl Workbench {
                                     [widths[2], height],
                                     egui::Label::new(size).truncate(),
                                 );
-                                file_cell(
-                                    ui,
-                                    [widths[3], height],
-                                    egui::Label::new(crate::design::timestamp(&item.mod_time))
-                                        .truncate(),
-                                )
-                                .on_hover_text(&item.mod_time);
+                                if !compact_files {
+                                    file_cell(
+                                        ui,
+                                        [widths[3], height],
+                                        egui::Label::new(crate::design::timestamp(&item.mod_time))
+                                            .truncate(),
+                                    )
+                                    .on_hover_text(&item.mod_time);
+                                }
                             });
                         });
                     }
@@ -2465,7 +2558,7 @@ impl Workbench {
                     }
                 }
             }
-            crate::dialog::window(if self.plan_new {"Create plan from existing backup"} else {"Edit backup plan"}).collapsible(false).default_width(560.).default_height(740.).vscroll(true).max_height(ctx.available_rect().height() * 0.85).show(ctx,|ui| {
+            crate::dialog::window(ctx, if self.plan_new {"Create plan from existing backup"} else {"Edit backup plan"}).default_width(560.).max_height(ctx.available_rect().height() * 0.85).show(ctx,|ui| {
                 ui.label("Use the existing repository; saved snapshots are kept. No retention deletion runs automatically.");
                 ui.label("Plan name");ui.text_edit_singleline(&mut plan.name);
                 ui.label("Source folders — one absolute path per line");ui.add(egui::TextEdit::multiline(&mut self.plan_folders).desired_rows(3).desired_width(f32::INFINITY));
@@ -2520,7 +2613,7 @@ impl Workbench {
             }
         }
         if let Some(plan) = self.plan_remove.clone() {
-            crate::dialog::window("Remove backup plan?").collapsible(false).show(ctx,|ui|{
+            crate::dialog::window(ctx, "Remove backup plan?").show(ctx,|ui|{
                 ui.strong(&plan.name);ui.label("Remove this schedule and its saved policy. Existing snapshots, restored files and activity history are kept.");
                 let pending=self.runtime.jobs().iter().any(|j|j.state.unfinished() && matches!(&j.task,Task::Backup{tag:Some(tag),..} if *tag==plan.tag()));
                 if pending{ui.label("Finish or cancel this plan's queued and running backups before removing it.");}
@@ -2529,8 +2622,7 @@ impl Workbench {
             });
         }
         if let Some(error) = self.error.clone() {
-            crate::dialog::window("Storage job needs attention")
-                .collapsible(false)
+            crate::dialog::window(ctx, "Storage job needs attention")
                 .default_width(560.)
                 .show(ctx, |ui| {
                     crate::error_help::show(ui, &error, false);
@@ -2541,8 +2633,7 @@ impl Workbench {
         }
         if let Some((profile, mut task)) = self.compose.take() {
             let mut keep = true;
-            crate::dialog::window(task.label())
-                .collapsible(false)
+            crate::dialog::window(ctx, task.label())
                 .default_width(520.)
                 .show(ctx, |ui| {
                     ui.strong(&profile.config.name);
@@ -2626,7 +2717,7 @@ impl Workbench {
         }
         if let Some(review) = self.review.take() {
             let mut keep = true;
-            crate::dialog::window(&review.title).collapsible(false).default_width(540.).show(ctx,|ui|{
+            crate::dialog::window(ctx, &review.title).default_width(540.).show(ctx,|ui|{
             ui.strong(&review.profile.config.name);ui.label(if review.task.read_only(){"Read-only operation"}else{"Review the exact source and destination before queuing this change."});
             if review.task.needs_password() { ui.label(format!("Repository: {}", review.profile.config.repository)); }
             egui::ScrollArea::vertical().id_salt("review-operation-details").max_height((ctx.screen_rect().height()*0.4).max(100.)).show(ui, |ui| task_summary(ui,&review.task));
