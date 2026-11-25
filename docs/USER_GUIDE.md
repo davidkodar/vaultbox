@@ -792,3 +792,12 @@ can change after checking; restic still reports errors encountered during backup
 An unmounted drive can leave an ordinary empty directory behind: this check does
 not establish removable-drive identity or prove the expected filesystem is mounted.
 Confirm the drive is connected before relying on a backup of it.
+
+### Starting a manual backup
+
+**Back up now…** opens a centered **Review backup** dialog showing the provider
+and selected source folders. Choose **Start backup** to queue one backup, or
+**Choose folders** to change the selection first. The folder-selection button uses
+the same review. No folders selected means Start backup is disabled. Confirmation
+brings queued/running feedback into view; password requests and errors remain
+explicit. This does not turn on a recurring schedule.

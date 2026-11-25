@@ -475,6 +475,9 @@ pub(crate) struct Gui {
     page: usize,
     guide_goal: crate::getting_started::Goal,
     backup_section: usize,
+    backup_review: Option<(Profile, Vec<PathBuf>)>,
+    backup_focus_progress: bool,
+    backup_focus_sources: bool,
     settings_section: usize,
     cloud_credentials: crate::cloud_store_ui::Panel,
     activity_section: usize,
@@ -777,6 +780,9 @@ impl Gui {
             page: 0,
             guide_goal: Default::default(),
             backup_section: 2,
+            backup_review: None,
+            backup_focus_progress: false,
+            backup_focus_sources: false,
             settings_section: 0,
             cloud_credentials: Default::default(),
             activity_section: 0,
@@ -1312,7 +1318,7 @@ impl Gui {
                     .on_hover_text("Review your source folders before starting a backup")
                     .clicked()
                 {
-                    self.backup_section = 0;
+                    self.review_backup(&profile);
                 }
             });
         });
@@ -1321,6 +1327,9 @@ impl Gui {
         ui.add_space(8.);
         Self::card(ui, |ui| self.workbench.backup_health(ui, &profile));
         ui.add_space(8.);
+        if std::mem::take(&mut self.backup_focus_progress) {
+            ui.scroll_to_cursor(Some(egui::Align::Min));
+        }
         self.workbench.backup_progress(ui, &profile);
         if self.backup_section == 2 {
             Self::card(ui, |ui| self.workbench.restores(ui, &profile));
@@ -1359,6 +1368,9 @@ impl Gui {
             return;
         }
         if self.backup_section == 0 {
+            if std::mem::take(&mut self.backup_focus_sources) {
+                ui.scroll_to_cursor(Some(egui::Align::Min));
+            }
             Self::card(ui, |ui| {
                 ui.heading("Folders to protect");
                 for (path, selected) in &mut self.folders {
@@ -1392,19 +1404,8 @@ impl Gui {
                     }
                 });
                 ui.horizontal_wrapped(|ui| {
-                    if ui.button("Back up selected folders").clicked() {
-                        self.workbench.enqueue(
-                            &profile,
-                            crate::jobs::Task::Backup {
-                                folders: self
-                                    .folders
-                                    .iter()
-                                    .filter(|(_, s)| *s)
-                                    .map(|(p, _)| p.clone())
-                                    .collect(),
-                                tag: None,
-                            },
-                        );
+                    if ui.button("Back up selected folders…").clicked() {
+                        self.review_backup(&profile);
                     }
                     if ui.button("Save folder selection").clicked() {
                         let mut c = self.catalog.clone();
@@ -2554,7 +2555,39 @@ impl Gui {
         c.password_file = None;
         self.edit(Profile { id, config: c }, true);
     }
+    fn review_backup(&mut self, profile: &Profile) {
+        self.backup_review = Some((
+            profile.clone(),
+            self.folders
+                .iter()
+                .filter(|(_, selected)| *selected)
+                .map(|(path, _)| path.clone())
+                .collect(),
+        ));
+    }
     fn modals(&mut self, ctx: &egui::Context) {
+        if self.quit {
+            self.backup_review = None;
+        }
+        if let Some((profile, folders)) = self.backup_review.take() {
+            match crate::backup_review::show(ctx, &profile, &folders) {
+                Some(crate::backup_review::Choice::Start) => {
+                    if self
+                        .workbench
+                        .enqueue(&profile, crate::jobs::Task::Backup { folders, tag: None })
+                    {
+                        self.backup_focus_progress = true;
+                    }
+                }
+                Some(crate::backup_review::Choice::Edit) => {
+                    self.backup_section = 0;
+                    self.backup_focus_sources = true;
+                }
+                Some(crate::backup_review::Choice::Cancel) => {}
+                None => self.backup_review = Some((profile, folders)),
+            }
+        }
+
         if let Some(mut editor) = self.editor.take() {
             let mut keep = true;
             crate::dialog::window(if editor.new {"Connect existing storage"}else{"Connection settings"})
@@ -2781,7 +2814,8 @@ fn mount_label(m: Option<bool>) -> &'static str {
 }
 impl Gui {
     fn has_open_setup(&self) -> bool {
-        self.workbench.has_drafts()
+        self.backup_review.is_some()
+            || self.workbench.has_drafts()
             || self.editor.is_some()
             || self.wizard.is_some()
             || self.provision.is_some()
@@ -2927,6 +2961,7 @@ impl Gui {
             ctx,
             self.legacy_permit.is_some()
                 || self.pending.is_some()
+                || self.backup_review.is_some()
                 || self.quit
                 || self.cloud_credentials.busy(),
         );
@@ -3138,7 +3173,8 @@ impl Gui {
             ctx.request_repaint_after(Duration::from_millis(100));
             return;
         }
-        let modal = self.workbench.has_drafts()
+        let modal = self.backup_review.is_some()
+            || self.workbench.has_drafts()
             || self.mount_setup.is_some()
             || self.provision.is_some()
             || self.pending.is_some()
