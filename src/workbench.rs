@@ -166,6 +166,7 @@ struct Browser {
     loaded: bool,
     requested: bool,
     directory: String,
+    history: crate::folder_history::History,
     items: Vec<FileItem>,
     selected: Option<FileItem>,
     filter: String,
@@ -949,6 +950,10 @@ impl Workbench {
                                 if job.provider_id == self.browser.provider
                                     && self.browser.config.as_ref() == Some(&job.config) =>
                             {
+                                self.browser.history.loaded(&job.id, &directory);
+                                if self.browser.directory != directory {
+                                    self.browser.filter.clear();
+                                }
                                 self.browser.directory = directory;
                                 self.browser.items = items;
                                 self.browser.view_key = None;
@@ -1145,7 +1150,36 @@ impl Workbench {
                 }
             }
         }
+        let show_root_label = ui.available_width() >= 740.;
+        let back_key = ui.is_enabled()
+            && pending.is_none()
+            && ui.input_mut(|i| i.consume_key(egui::Modifiers::ALT, egui::Key::ArrowLeft));
+        let forward_key = ui.is_enabled()
+            && pending.is_none()
+            && ui.input_mut(|i| i.consume_key(egui::Modifiers::ALT, egui::Key::ArrowRight));
+        let mut history_requested = false;
         ui.horizontal_wrapped(|ui| {
+            for (forward, label, shortcut) in
+                [(false, "Back", "Alt+Left"), (true, "Forward", "Alt+Right")]
+            {
+                let target = self.browser.history.target(forward);
+                let clicked = ui
+                    .add_enabled(
+                        pending.is_none() && target.is_some(),
+                        egui::Button::new(label),
+                    )
+                    .on_hover_text(shortcut)
+                    .clicked();
+                if !history_requested
+                    && (clicked || if forward { forward_key } else { back_key })
+                    && let Some((index, directory)) = target
+                    && self.enqueue(p, Task::List { directory })
+                    && let Some(job) = self.runtime.jobs().last()
+                {
+                    self.browser.history.requested(job.id.clone(), index);
+                    history_requested = true;
+                }
+            }
             if ui
                 .add_enabled(pending.is_none(), egui::Button::new("Refresh folder"))
                 .clicked()
@@ -1160,8 +1194,9 @@ impl Workbench {
             if ui
                 .add_enabled(
                     pending.is_none() && !self.browser.directory.is_empty(),
-                    egui::Button::new("Parent folder"),
+                    egui::Button::new("Up"),
                 )
+                .on_hover_text("Open the parent folder")
                 .clicked()
             {
                 self.enqueue(
@@ -1182,7 +1217,7 @@ impl Workbench {
                     },
                 );
             }
-            if self.browser.directory.is_empty() {
+            if self.browser.directory.is_empty() && show_root_label {
                 ui.strong("All files");
             }
         });
@@ -3148,6 +3183,110 @@ mod tests {
         assert!(w.browser.filter.is_empty());
         assert_eq!(w.browser.visible.len(), 200);
         assert!(w.runtime.jobs().is_empty());
+    }
+
+    #[test]
+    fn folder_history_shortcuts_wait_for_completion_and_reset_with_storage() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut w = Workbench::new(temp.path().join("jobs.json"));
+        let p = Profile {
+            id: "fixture".into(),
+            config: vaultbox::Config::defaults(temp.path()),
+        };
+        w.provider(&p);
+        w.browser.loaded = true;
+        w.browser.directory = "B".into();
+        for directory in ["", "A", "B"] {
+            w.browser.history.loaded("fixture", directory);
+        }
+        w.browser.filter = "old folder filter".into();
+        let ctx = egui::Context::default();
+        let shortcut = |w: &mut Workbench, key| {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(900., 700.),
+                    )),
+                    events: vec![egui::Event::Key {
+                        key,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers::ALT,
+                    }],
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| w.files(ui, &p));
+                },
+            );
+        };
+        let complete = |w: &mut Workbench, result| {
+            let job = w.runtime.fixture().jobs.last_mut().unwrap();
+            job.state = State::Running;
+            let id = job.id.clone();
+            w.runtime.test_running(Some(id));
+            let (tx, rx) = mpsc::channel();
+            w.runtime.test_receive(rx);
+            tx.send(Message::Done(result)).unwrap();
+            settle_completion(w);
+        };
+        shortcut(&mut w, egui::Key::ArrowLeft);
+        assert!(matches!(&w.runtime.jobs()[0].task, Task::List { directory } if directory == "A"));
+        shortcut(&mut w, egui::Key::ArrowLeft);
+        assert_eq!(
+            w.runtime.jobs().len(),
+            1,
+            "Do not queue another navigation while loading"
+        );
+        assert_eq!(w.browser.directory, "B");
+        complete(&mut w, Err("Fixture connection failed".into()));
+        assert_eq!(w.browser.directory, "B");
+        assert_eq!(w.browser.filter, "old folder filter");
+        assert!(w.browser.history.target(true).is_none());
+        shortcut(&mut w, egui::Key::ArrowLeft);
+        complete(
+            &mut w,
+            Ok(Output::Files {
+                directory: "A".into(),
+                items: vec![],
+            }),
+        );
+        assert_eq!(w.browser.directory, "A");
+        assert!(w.browser.filter.is_empty());
+        shortcut(&mut w, egui::Key::ArrowRight);
+        assert!(
+            matches!(&w.runtime.jobs().last().unwrap().task, Task::List { directory } if directory == "B")
+        );
+        complete(
+            &mut w,
+            Ok(Output::Files {
+                directory: "B".into(),
+                items: vec![],
+            }),
+        );
+        w.browser.filter = "keep on refresh".into();
+        w.enqueue(
+            &p,
+            Task::List {
+                directory: "B".into(),
+            },
+        );
+        complete(
+            &mut w,
+            Ok(Output::Files {
+                directory: "B".into(),
+                items: vec![],
+            }),
+        );
+        assert_eq!(w.browser.filter, "keep on refresh");
+        assert_eq!(w.browser.history.target(false).unwrap().1, "A");
+        let mut other = p.clone();
+        other.id = "other".into();
+        w.provider(&other);
+        assert!(w.browser.history.target(false).is_none());
+        assert!(w.browser.history.target(true).is_none());
     }
 
     fn settle_completion(workbench: &mut Workbench) {

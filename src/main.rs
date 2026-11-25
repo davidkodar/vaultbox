@@ -13,6 +13,7 @@ mod dialog;
 mod error_help;
 mod execution;
 mod file_picker;
+mod folder_history;
 mod getting_started;
 mod gui;
 mod history;

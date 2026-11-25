@@ -48,7 +48,14 @@ settings. **Back up now…** opens the folder review before you start a backup.
 Active backup progress appears above backup health, with preparation, scanning,
 processing and finalization states. The health card links directly to restoration
 and plans. Password controls are under **Encrypted backups · Password and access**.
-Files has clickable folder breadcrumbs; narrow windows keep name and size visible
+Files has clickable folder breadcrumbs and **Back / Forward** navigation
+(**Alt+Left / Alt+Right**). History changes only after a successful folder load;
+failed or cancelled loads leave the current location intact. **Up** opens the
+parent folder. Navigation history is kept in memory for up to 100 locations and
+resets when switching storage or changing its connection. Refresh preserves the
+current search filter; successfully opening a different folder clears it.
+
+In Files, narrow windows keep name and size visible
 while hiding the secondary kind/date columns. Select an item to see its size,
 modification time and reviewed actions above the listing. In narrow windows, hover
 the selection summary for its details. Rename and trash are under **More actions**.
