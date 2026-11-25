@@ -3739,3 +3739,7 @@ mod tests {
         assert_ne!(mount_label(None), mount_label(Some(false)));
     }
 }
+
+#[cfg(test)]
+#[path = "gui_workflow_tests.rs"]
+mod workflow_tests;

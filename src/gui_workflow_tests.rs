@@ -1,0 +1,348 @@
+//! Actual Gui::draw + pointer/keyboard workflows with an isolated tool boundary.
+//! No real accounts, desktop wallet, network, file picker, or GPU is required.
+use super::*;
+use std::{os::unix::fs::PermissionsExt, path::Path, process::Command};
+
+const RESTIC: &str = r#"#!/bin/sh
+case " $* " in
+  *" version "*) echo 'restic 0.18.1 compiled with go1.24.0 on linux/amd64'; exit 0;;
+  *" backup "*)
+    [ "$RESTIC_PASSWORD" = 'fixture-only-secret' ] || { echo 'wrong password or no key found' >&2; exit 12; }
+    printf '%s\n' "$@" > "$VAULTBOX_UI_ROOT/backup-args"
+    echo '{"message_type":"status","bytes_done":50,"total_bytes":100,"files_done":1,"total_files":2,"seconds_remaining":1,"current_files":["Documents/note.txt"]}'
+    attempts=0
+    while [ ! -f "$VAULTBOX_UI_ROOT/finish" ]; do
+      attempts=$((attempts + 1))
+      [ "$attempts" -lt 1000 ] || { echo 'UI fixture completion timed out' >&2; exit 124; }
+      /bin/sleep 0.01
+    done
+    if [ -f "$VAULTBOX_UI_ROOT/fail" ]; then echo 'some files were not backed up: fixture permission denied' >&2; exit 3; fi
+    echo '{"message_type":"summary","snapshot_id":"fixture-snapshot","total_files_processed":2,"files_new":2,"files_changed":0,"files_unmodified":0,"total_bytes_processed":100,"data_added":100}'
+    exit 0;;
+  *" snapshots "*)
+    [ "$RESTIC_PASSWORD" = 'fixture-only-secret' ] || { echo 'wrong password or no key found' >&2; exit 12; }
+    /bin/cat "$VAULTBOX_UI_ROOT/snapshots.json"; exit 0;;
+esac
+# Fail closed: never delegate an unexpected operation to a real storage tool.
+echo 'Unsupported UI fixture operation' >&2
+exit 1
+"#;
+
+fn isolated(name: &str, body: impl FnOnce(&Path)) {
+    if let Some(root) = std::env::var_os("VAULTBOX_UI_ROOT") {
+        assert_eq!(
+            fs::read_to_string(Path::new(&root).join("UI_TEST_ONLY")).unwrap(),
+            "Vaultbox GUI workflow fixture"
+        );
+        body(Path::new(&root));
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    fs::write(root.join("UI_TEST_ONLY"), "Vaultbox GUI workflow fixture").unwrap();
+    let bin = root.join("bin");
+    fs::create_dir(&bin).unwrap();
+    fs::create_dir(root.join("runtime")).unwrap();
+    fs::set_permissions(root.join("runtime"), fs::Permissions::from_mode(0o700)).unwrap();
+    for tool in [
+        "restic",
+        "rclone",
+        "ssh",
+        "systemctl",
+        "mountpoint",
+        "fusermount",
+        "fusermount3",
+        "gdbus",
+        "secret-tool",
+        "notify-send",
+    ] {
+        let script = match tool {
+            "restic" => RESTIC,
+            "rclone" => {
+                "#!/bin/sh\ncase \" $* \" in *' about '*) echo '{\"total\":1000,\"used\":100,\"free\":900}' ;; *' version '*) echo 'rclone v1.75.2' ;; *) exit 1 ;; esac\n"
+            }
+            _ => "#!/bin/sh\nexit 1\n",
+        };
+        fs::write(bin.join(tool), script).unwrap();
+        fs::set_permissions(bin.join(tool), fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name, "--nocapture"])
+        .env_clear()
+        .env("VAULTBOX_UI_ROOT", root)
+        .env("HOME", root)
+        .env("PATH", bin)
+        .env("XDG_CONFIG_HOME", root.join("config"))
+        .env("XDG_STATE_HOME", root.join("state"))
+        .env("XDG_DATA_HOME", root.join("data"))
+        .env("XDG_RUNTIME_DIR", root.join("runtime"))
+        .env(
+            "DBUS_SESSION_BUS_ADDRESS",
+            "unix:path=/nonexistent/vaultbox-ui-test",
+        )
+        .env("LC_ALL", "C")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+struct Harness {
+    app: Gui,
+    ctx: egui::Context,
+    root: PathBuf,
+    size: egui::Vec2,
+}
+impl Harness {
+    fn new(root: &Path, size: egui::Vec2) -> Self {
+        let mut config = Config::defaults(root);
+        config.name = "UI fixture storage".into();
+        config.vault_enabled = false;
+        config.capacity_source = vaultbox::CapacitySource::Rclone;
+        config.quota_remote = "fixture:".into();
+        config.repository = root.join("repository").display().to_string();
+        config.password_file = None;
+        config.excludes = root.join("excludes");
+        fs::write(&config.excludes, "target\n").unwrap();
+        let source = root.join("Documents with spaces");
+        fs::create_dir_all(&source).unwrap();
+        config.folders = vec![source.clone()];
+        fs::write(root.join("snapshots.json"), serde_json::json!([{"id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "short_id":"aaaaaaaa", "time":"2026-01-01T12:00:00Z", "hostname":"fixture-computer", "paths":[source]}]).to_string()).unwrap();
+        let mut catalog = Catalog::initial(config);
+        catalog.settings.appearance = vaultbox::catalog::Appearance::Dark;
+        catalog.settings.guide_dismissed = true;
+        catalog.settings.notifications = false;
+        let ctx = egui::Context::default();
+        let app = Gui::new(catalog, root.join("config/app.toml"), None, &ctx);
+        Self {
+            app,
+            ctx,
+            root: root.into(),
+            size,
+        }
+    }
+    fn frame(&mut self, events: Vec<egui::Event>) -> egui::FullOutput {
+        self.ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, self.size)),
+                events,
+                ..Default::default()
+            },
+            |ctx| self.app.draw(ctx),
+        )
+    }
+    fn labels(output: &egui::FullOutput) -> Vec<String> {
+        output
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::epaint::Shape::Text(t)
+                    if s.clip_rect
+                        .intersects(egui::Rect::from_min_size(t.pos, t.galley.size())) =>
+                {
+                    Some(t.galley.text().into())
+                }
+                _ => None,
+            })
+            .collect()
+    }
+    fn wait_for(&mut self, text: &str) {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            let labels = Self::labels(&self.frame(vec![]));
+            if labels.iter().any(|s| s.contains(text)) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "Missing visible {text:?}; rendered: {labels:?}"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+    fn click(&mut self, label: &str) {
+        // Hit the actual rendered control, allowing layout to settle and scrolling
+        // content into view. No callbacks or task-enqueue helpers are called here.
+        for _ in 0..3 {
+            self.frame(vec![]);
+        }
+        for attempt in 0..30 {
+            let output = self.frame(vec![]);
+            let found = output.shapes.iter().find_map(|s| match &s.shape {
+                egui::epaint::Shape::Text(t) if t.galley.text() == label => {
+                    Some((t.pos + t.galley.size() * 0.5, s.clip_rect))
+                }
+                _ => None,
+            });
+            if let Some((pos, clip)) = found {
+                if clip.contains(pos)
+                    && egui::Rect::from_min_size(egui::Pos2::ZERO, self.size).contains(pos)
+                {
+                    self.frame(vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed: true,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ]);
+                    self.frame(vec![egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    }]);
+                    return;
+                }
+                let delta = if pos.y < clip.min.y { 220. } else { -220. };
+                self.frame(vec![
+                    egui::Event::PointerMoved(egui::pos2(self.size.x * 0.65, self.size.y * 0.6)),
+                    egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: egui::vec2(0., delta),
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ]);
+            } else {
+                // egui can cull fully off-screen text. First reach the top,
+                // then scan down, rather than assuming every label is painted.
+                self.frame(vec![
+                    egui::Event::PointerMoved(egui::pos2(self.size.x * 0.65, self.size.y * 0.6)),
+                    egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: egui::vec2(0., if attempt < 5 { 500. } else { -180. }),
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ]);
+            }
+        }
+        panic!(
+            "Control not visible: {label}; {:?}",
+            Self::labels(&self.frame(vec![]))
+        );
+    }
+    fn jobs(&self) -> Vec<crate::jobs::Job> {
+        let path = self.root.join("state/vaultbox/jobs.json");
+        if !path.exists() {
+            return vec![];
+        }
+        serde_json::from_str::<crate::jobs::Journal>(&fs::read_to_string(path).unwrap())
+            .unwrap()
+            .jobs
+    }
+    fn wait_state(&mut self, expected: crate::jobs::State) {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            self.frame(vec![]);
+            if self.jobs().last().is_some_and(|j| j.state == expected) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "Expected {expected:?}");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+    fn start_review(&mut self) {
+        self.click("Back up now…");
+        self.wait_for("Review backup");
+        assert!(
+            self.app.backup_review.is_some(),
+            "Top-level Backup must open the review"
+        );
+    }
+    fn unlock(&mut self) {
+        self.wait_for("Enter your backup password");
+        self.frame(vec![egui::Event::Text("fixture-only-secret".into())]);
+        self.click("Use for this operation only");
+        self.click("Unlock and continue");
+    }
+}
+impl Drop for Harness {
+    fn drop(&mut self) {
+        self.app.status_cancel.store(true, Ordering::Relaxed);
+        self.app.execution.stop();
+        let _ = fs::write(self.root.join("finish"), "finish");
+    }
+}
+
+#[test]
+fn backup_success_runs_through_real_controls_and_loads_snapshots() {
+    isolated(
+        "gui::workflow_tests::backup_success_runs_through_real_controls_and_loads_snapshots",
+        |root| {
+            let mut h = Harness::new(root, egui::vec2(1440., 1000.));
+            h.click("Backups");
+            h.start_review();
+            assert!(h.jobs().is_empty());
+            h.click("Start backup");
+            h.wait_for("Enter your backup password");
+            assert!(
+                !root.join("backup-args").exists(),
+                "Backup must wait for credentials"
+            );
+            h.unlock();
+            h.wait_for("Reading: Documents/note.txt");
+            h.wait_for("50%");
+            let args = fs::read_to_string(root.join("backup-args")).unwrap();
+            assert!(
+                args.lines()
+                    .any(|s| s == root.join("Documents with spaces").to_str().unwrap())
+            );
+            assert!(!args.contains("fixture-only-secret"));
+            fs::write(root.join("finish"), "success").unwrap();
+            h.wait_state(crate::jobs::State::Succeeded);
+            h.click("Last backup details");
+            h.wait_for("fixture-snapshot");
+            h.click("Saved backups");
+            h.click("Load saved backups");
+            h.unlock();
+            h.wait_state(crate::jobs::State::Succeeded);
+            h.wait_for("fixture-computer");
+            let journal = fs::read_to_string(root.join("state/vaultbox/jobs.json")).unwrap();
+            assert!(!journal.contains("fixture-only-secret"));
+            let history = fs::read_to_string(root.join("state/vaultbox/history.jsonl")).unwrap();
+            assert!(!history.contains("fixture-only-secret"));
+        },
+    );
+}
+
+#[test]
+fn backup_cancel_empty_selection_and_failure_are_visible() {
+    isolated(
+        "gui::workflow_tests::backup_cancel_empty_selection_and_failure_are_visible",
+        |root| {
+            let mut h = Harness::new(root, egui::vec2(1100., 800.));
+            h.click("Backups");
+            h.start_review();
+            h.click("Cancel");
+            assert!(h.jobs().is_empty());
+            h.start_review();
+            h.click("Choose folders");
+            h.click(root.join("Documents with spaces").to_str().unwrap());
+            h.click("Back up selected folders…");
+            h.wait_for("Choose at least one folder");
+            h.click("Start backup");
+            assert!(h.jobs().is_empty());
+            h.click("Choose folders");
+            h.click(root.join("Documents with spaces").to_str().unwrap());
+            h.click("Back up selected folders…");
+            h.click("Start backup");
+            h.wait_for("Enter your backup password");
+            h.click("Cancel operation");
+            h.wait_state(crate::jobs::State::Cancelled);
+            assert!(!root.join("backup-args").exists());
+            h.start_review();
+            h.click("Start backup");
+            h.unlock();
+            h.wait_for("Reading: Documents/note.txt");
+            fs::write(root.join("fail"), "partial backup").unwrap();
+            fs::write(root.join("finish"), "finish").unwrap();
+            h.wait_state(crate::jobs::State::Failed);
+            h.wait_for("The backup may be incomplete");
+        },
+    );
+}

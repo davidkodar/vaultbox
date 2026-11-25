@@ -60,3 +60,29 @@ git commit -s
 
 Do not add automated co-author trailers or generated-by footers. The sign-off must
 be made by someone entitled to submit the change; it is not a substitute for review.
+
+## GUI workflow regression tests
+
+```sh
+cargo test --locked --offline --bin vaultbox gui::workflow_tests
+```
+
+These tests render the real `Gui::draw` implementation and send pointer and keyboard
+input to visible controls. They cover the top-level backup button, folder review,
+empty selection, review/password cancellation, password entry, live progress,
+completion details, loading saved snapshots and actionable partial-backup errors.
+They run at desktop and smaller window sizes and scroll to controls as needed.
+Assertions include durable job states and exclusion of the fixture password from
+command arguments and persisted records.
+
+Each scenario starts a separate child process with a temporary HOME, configuration,
+state directory and a PATH containing only fixture tools. The restic fixture emits
+controlled protocol responses and rejects unsupported commands; it never delegates
+to a real provider or system wallet. No GPU or display server is needed. The tests
+run as a named CI step.
+
+These are GUI workflow integration tests, not proof of native Wayland rendering,
+portal behavior, real provider authorization or recovery of real backup data.
+Keep the existing real-tool protocol and restore tests as complementary checks,
+and visually verify changes to layout or desktop integration. Test fixtures and
+source belong in the repository; captures and debug artifacts stay outside it.

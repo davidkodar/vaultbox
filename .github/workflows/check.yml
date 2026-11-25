@@ -21,10 +21,14 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked --lib --test status_cli --test workflows
+      - name: GUI workflow regression tests
+        # Actual Gui::draw and pointer/keyboard input; isolated fake storage tools.
+        # No display server, GPU, cloud account or desktop wallet is used.
+        run: cargo test --locked --bin vaultbox gui::workflow_tests
       - name: Portable binary tests
         # These three checks require a running systemd user manager; ignored
         # real-tool tests are also run separately on the development machine.
-        run: cargo test --locked --bin vaultbox -- --skip mount_setup::tests::unit_escapes_arguments_and_rejects_invalid_settings --skip mount_setup::tests::install_preserves_existing_units_and_nonempty_mounts --skip mount_setup::tests::managed_cache_edit_roundtrips_through_systemd_without_starting_mount
+        run: cargo test --locked --bin vaultbox -- --skip gui::workflow_tests --skip mount_setup::tests::unit_escapes_arguments_and_rejects_invalid_settings --skip mount_setup::tests::install_preserves_existing_units_and_nonempty_mounts --skip mount_setup::tests::managed_cache_edit_roundtrips_through_systemd_without_starting_mount
 
       - name: WebDAV protocol contract
         # Loopback only, generated fixture credentials, no cloud accounts.
