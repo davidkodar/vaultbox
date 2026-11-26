@@ -3611,6 +3611,21 @@ impl Gui {
                         if self.workbench.active() && ui.small_button("View activity").clicked() {
                             self.page = 8;
                         }
+                        if self.workbench.waiting_for_cloud_unlock()
+                            && ui.small_button("Unlock cloud credentials")
+                                .on_hover_text("Open the encrypted cloud credential store in Settings. Waiting jobs continue when their requirements are met.")
+                                .clicked()
+                        {
+                            self.page = 6;
+                            self.settings_section = 5;
+                        }
+                        if self.schedules_paused
+                            && ui.small_button("Resume schedules")
+                                .on_hover_text("Allow due automatic backups to run again. Network, source-drive and credential checks still apply.")
+                                .clicked()
+                        {
+                            self.schedules_paused = false;
+                        }
                         if self.legacy_permit.is_some()
                             && ui.small_button("Cancel operation").clicked()
                         {

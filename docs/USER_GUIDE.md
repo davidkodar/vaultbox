@@ -949,3 +949,9 @@ total; otherwise it identifies preparation or scanning. Backup bytes represent
 source data processed, not uploaded data. Totals can change during scanning.
 A full bar means finalization is underway, not that a snapshot has been saved.
 Use **View activity** for file details, reported errors and cancellation controls.
+
+When queued work needs the encrypted cloud credential store, the footer offers
+**Unlock cloud credentials** to open Settings → Credentials. **Resume schedules**
+appears while automatic scheduling is paused; resuming still respects network,
+source-drive and credential checks. Waiting status identifies the provider and
+queue count. Desktop-keyring operations show their own status.

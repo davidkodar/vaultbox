@@ -269,7 +269,7 @@ mod tests {
     #[test]
     fn status_header_keeps_long_names_clear_of_actions() {
         use eframe::egui;
-        for width in [320., 550., 900.] {
+        for width in [320., 550., 720., 900.] {
             let ctx = egui::Context::default();
             for _ in 0..3 {
                 let _ = ctx.run(egui::RawInput {
@@ -286,6 +286,8 @@ mod tests {
                                 buttons.push(ui.small_button("Hide details").rect);
                                 buttons.push(ui.small_button("View activity").rect);
                                 buttons.push(ui.small_button("Cancel operation").rect);
+                                buttons.push(ui.small_button("Unlock cloud credentials").rect);
+                                buttons.push(ui.small_button("Resume schedules").rect);
                             });
                         for rect in buttons {
                             assert!(!text.rect.intersects(rect), "Text overlaps an action at width {width}");

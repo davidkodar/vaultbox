@@ -907,7 +907,19 @@ impl Workbench {
         None
     }
 
+    pub fn waiting_for_cloud_unlock(&self) -> bool {
+        crate::cloud_store::waiting()
+            && self
+                .runtime
+                .jobs()
+                .iter()
+                .any(|job| job.state == State::Queued && crate::job_runtime::uses_cloud(job))
+    }
+
     pub fn status(&self) -> String {
+        if self.credential_task.is_some() {
+            return "Updating desktop keyring…".into();
+        }
         if self.password_job.is_some() {
             return "Waiting for backup password".into();
         }
@@ -928,8 +940,10 @@ impl Workbench {
                 .runtime
                 .jobs()
                 .iter()
-                .find_map(|j| self.queue_wait_reason(j))
-                .map(str::to_owned)
+                .find_map(|job| {
+                    self.queue_wait_reason(job)
+                        .map(|reason| format!("{} · {reason} · {queued} queued", job.provider_name))
+                })
                 .unwrap_or_else(|| format!("{queued} storage jobs queued")),
         }
     }
@@ -3687,6 +3701,16 @@ fn analysis_results<'a>(ui: &mut egui::Ui, mut jobs: impl Iterator<Item = &'a cr
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn keyring_work_has_a_specific_status_without_queue_counts() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut workbench = super::Workbench::new(temp.path().join("jobs.json"));
+        let (_sender, receiver) = std::sync::mpsc::channel();
+        workbench.credential_task = Some(receiver);
+        assert!(workbench.active());
+        assert_eq!(workbench.status(), "Updating desktop keyring…");
+    }
+
     #[test]
     fn compact_progress_distinguishes_unknown_totals_and_finalizing() {
         use super::compact_progress;
