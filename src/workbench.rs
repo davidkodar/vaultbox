@@ -2171,13 +2171,114 @@ impl Workbench {
                     && job.state.unfinished()
                     && matches!(job.task, Task::Snapshots | Task::SnapshotFiles { .. })
             })
-            .map(|job| format!("{}: {}", job.state.label(), job.task.label()));
-        if let Some(status) = &pending {
-            ui.label(status);
+            .cloned();
+        let failed_list = self
+            .runtime
+            .jobs()
+            .iter()
+            .rev()
+            .find(|job| {
+                job.provider_id == p.id
+                    && job.config == p.config
+                    && matches!(job.task, Task::Snapshots)
+            })
+            .filter(|job| {
+                matches!(
+                    job.state,
+                    State::Failed | State::Cancelled | State::Interrupted
+                )
+            })
+            .cloned();
+        let failed_folder = self.runtime.jobs().iter().rev().find(|job| {
+            job.provider_id == p.id && job.config == p.config
+                && matches!(&job.task, Task::SnapshotFiles { snapshot, .. } if snapshot == &self.browser.snapshot)
+        }).filter(|job| matches!(job.state, State::Failed | State::Cancelled | State::Interrupted)).cloned();
+        if self.runtime.blocked() {
+            ui.colored_label(ui.visuals().error_fg_color, "Backup browsing is unavailable. Resolve the job-journal error in Activity before continuing.");
+        }
+        if let Some(job) = &pending {
+            ui.horizontal_wrapped(|ui| {
+                if job.state == State::Running {
+                    ui.spinner();
+                }
+                let message = if self.password_job.as_deref() == Some(&job.id) {
+                    "Waiting for your backup password".to_owned()
+                } else if let Some(reason) = self.queue_wait_reason(job) {
+                    reason.to_owned()
+                } else if job.state == State::Queued {
+                    format!("Waiting to {}", job.task.label().to_lowercase())
+                } else if matches!(job.task, Task::Snapshots) {
+                    if self.browser.snapshots_loaded {
+                        "Refreshing saved backups…"
+                    } else {
+                        "Loading saved backups…"
+                    }
+                    .into()
+                } else {
+                    "Loading backup folder…".into()
+                };
+                ui.label(message);
+                if ui.button("Cancel loading backups").clicked() {
+                    self.cancel_job(&job.id);
+                }
+            });
+            ui.weak("You can use other pages while this request completes.");
+        }
+        if pending.is_none() {
+            for job in [failed_list.as_ref(), failed_folder.as_ref()]
+                .into_iter()
+                .flatten()
+            {
+                egui::Frame::group(ui.style())
+                    .inner_margin(12.)
+                    .show(ui, |ui| {
+                        let operation = if matches!(job.task, Task::Snapshots) {
+                            "Saved backups"
+                        } else {
+                            "Backup folder"
+                        };
+                        ui.strong(format!(
+                            "{operation}: {}",
+                            match job.state {
+                                State::Cancelled => "loading cancelled",
+                                State::Interrupted => "loading interrupted",
+                                _ => "could not load",
+                            }
+                        ));
+                        if let Task::SnapshotFiles { directory, .. } = &job.task {
+                            ui.label(format!("Requested folder: {directory}"));
+                        }
+                        let label = if matches!(job.task, Task::Snapshots) {
+                            "Retry saved backups"
+                        } else {
+                            "Retry backup folder"
+                        };
+                        if ui
+                            .add_enabled(!self.runtime.blocked(), egui::Button::new(label))
+                            .clicked()
+                        {
+                            self.enqueue(p, job.task.clone());
+                        }
+                        if job.state != State::Cancelled
+                            && let Some(destination) =
+                                crate::error_help::show(ui, &job.detail, job.state == State::Failed)
+                        {
+                            self.error_destination = Some(destination);
+                        }
+                    });
+            }
+        }
+        if self.browser.snapshots_loaded
+            && (failed_list.is_some()
+                || pending
+                    .as_ref()
+                    .is_some_and(|j| matches!(j.task, Task::Snapshots)))
+        {
+            ui.weak("Showing previously loaded saved backups. The repository may have changed since this list was loaded.");
         }
         if ui
             .add_enabled(
-                pending.is_none(),
+                pending.is_none() && !self.runtime.blocked(),
                 egui::Button::new(if self.browser.snapshots_loaded {
                     "Refresh saved backups"
                 } else {
@@ -2188,31 +2289,16 @@ impl Workbench {
         {
             self.enqueue(p, Task::Snapshots);
         }
-        if self.browser.snapshots.is_empty() && pending.is_none() {
+        if self.browser.snapshots.is_empty()
+            && pending.is_none()
+            && failed_list.is_none()
+            && !self.runtime.blocked()
+        {
             ui.label(if self.browser.snapshots_loaded {
-                "This repository has no snapshots."
+                "No saved backups in this repository yet. Create a backup to add your first recovery point."
             } else {
                 "Load saved backups to see dates, source computers and folders, then select a backup to browse."
             });
-        }
-        if pending.is_none()
-            && let Some(job) = self.runtime.jobs().iter().rev().find(|job| {
-                job.provider_id == p.id
-                    && job.config == p.config
-                    && matches!(job.task, Task::Snapshots | Task::SnapshotFiles { .. })
-            })
-            && matches!(
-                job.state,
-                State::Failed | State::Cancelled | State::Interrupted
-            )
-        {
-            if job.state == State::Failed {
-                if let Some(destination) = crate::error_help::show(ui, &job.detail, true) {
-                    self.error_destination = Some(destination);
-                }
-            } else {
-                ui.label(format!("{}: {}", job.state.label(), job.detail));
-            }
         }
         if self.browser.snapshots_loaded {
             ui.horizontal_wrapped(|ui| {
@@ -2482,8 +2568,18 @@ impl Workbench {
             );
         }
         if self.browser.snapshot_loaded
+            && (failed_folder.is_some()
+                || pending
+                    .as_ref()
+                    .is_some_and(|j| matches!(j.task, Task::SnapshotFiles { .. })))
+        {
+            ui.weak(format!("Showing previously loaded contents of {}. The latest request has not confirmed these contents.", self.browser.snapshot_directory));
+        }
+        if self.browser.snapshot_loaded
             && self.browser.snapshot_items.is_empty()
             && pending.is_none()
+            && failed_folder.is_none()
+            && !self.runtime.blocked()
         {
             ui.label("This snapshot folder is empty.");
         }
@@ -3261,6 +3357,66 @@ fn analysis_results<'a>(ui: &mut egui::Ui, mut jobs: impl Iterator<Item = &'a cr
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn backup_load_failures_preserve_selection_and_retry_exact_folder() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut w = Workbench::new(temp.path().join("jobs.json"));
+        let p = Profile {
+            id: "fixture".into(),
+            config: vaultbox::Config::defaults(temp.path()),
+        };
+        w.provider(&p);
+        w.browser.snapshots_loaded = true;
+        w.browser.snapshot = "fixture-snapshot".into();
+        w.browser.snapshot_loaded = true;
+        w.browser.snapshot_directory = "/Documents".into();
+        w.browser.selected_paths = vec!["/Documents/keep.txt".into()];
+        w.enqueue(&p, Task::Snapshots);
+        w.runtime.fixture().jobs.last_mut().unwrap().state = State::Failed;
+        w.enqueue(
+            &p,
+            Task::SnapshotFiles {
+                snapshot: "fixture-snapshot".into(),
+                directory: "/Pictures/Årsbilder [1]".into(),
+            },
+        );
+        let ctx = egui::Context::default();
+        for state in [State::Failed, State::Cancelled, State::Interrupted] {
+            w.runtime.fixture().jobs.last_mut().unwrap().state = state;
+            let output = restore_frame(&mut w, &p, &ctx, vec![]);
+            let labels: Vec<_> = output
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::epaint::Shape::Text(t) => Some(t.galley.text()),
+                    _ => None,
+                })
+                .collect();
+            assert!(labels.contains(&"Retry saved backups"));
+            assert!(labels.contains(&"Retry backup folder"));
+            assert!(!labels.contains(&"This snapshot folder is empty."));
+            assert!(
+                !labels
+                    .iter()
+                    .any(|s| s.starts_with("No saved backups in this repository"))
+            );
+            assert_eq!(w.browser.selected_paths, vec!["/Documents/keep.txt"]);
+        }
+        for _ in 0..3 {
+            restore_frame(&mut w, &p, &ctx, vec![]);
+        }
+        click_restore_label(&mut w, &p, &ctx, "Retry backup folder");
+        assert_eq!(w.runtime.jobs().len(), 3);
+        assert!(
+            matches!(&w.runtime.jobs().last().unwrap().task, Task::SnapshotFiles { snapshot, directory } if snapshot == "fixture-snapshot" && directory == "/Pictures/Årsbilder [1]")
+        );
+        assert_eq!(w.browser.snapshot_directory, "/Documents");
+        assert_eq!(w.browser.selected_paths, vec!["/Documents/keep.txt"]);
+        w.password_job = Some(w.runtime.jobs().last().unwrap().id.clone());
+        let output = restore_frame(&mut w, &p, &ctx, vec![]);
+        assert!(output.shapes.iter().any(|s| matches!(&s.shape, egui::epaint::Shape::Text(t) if t.galley.text() == "Waiting for your backup password")));
+    }
+
     #[test]
     fn folder_failure_is_not_empty_and_retry_targets_the_requested_folder() {
         let temp = tempfile::tempdir().unwrap();

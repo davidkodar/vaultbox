@@ -64,6 +64,8 @@ folder still includes its contents even if a separately selected child is remove
 Active backup progress appears above backup health, with preparation, scanning,
 processing and finalization states. The health card links directly to restoration
 and plans. Password controls are under **Encrypted backups · Password and access**.
+Saved backups distinguishes waiting for a password, queued requests, active loading and unsuccessful requests. Previously loaded recovery points remain visible during refresh. Repository-list errors and backup-folder errors have separate retry actions; retrying a folder preserves your restore selection and targets the original snapshot and path. Empty-repository and empty-folder messages appear only when the latest relevant load has not failed or been cancelled.
+
 Files keeps previously loaded contents visible while connecting or refreshing and labels them as potentially out of date. Failed, interrupted and cancelled loads are distinct from a confirmed empty folder. **Retry folder** retries the requested location, even when the page still displays an earlier folder.
 
 Files has clickable folder breadcrumbs and **Back / Forward** navigation
