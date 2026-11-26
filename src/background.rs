@@ -66,15 +66,54 @@ struct Tray {
     status: String,
     paused: bool,
 }
+fn tray_pixmaps() -> Vec<ksni::Icon> {
+    [
+        (
+            16,
+            include_bytes!("../assets/tray/vaultbox-16.argb").as_slice(),
+        ),
+        (
+            22,
+            include_bytes!("../assets/tray/vaultbox-22.argb").as_slice(),
+        ),
+        (
+            32,
+            include_bytes!("../assets/tray/vaultbox-32.argb").as_slice(),
+        ),
+        (
+            48,
+            include_bytes!("../assets/tray/vaultbox-48.argb").as_slice(),
+        ),
+    ]
+    .into_iter()
+    .map(|(size, bytes)| ksni::Icon {
+        width: size,
+        height: size,
+        data: bytes.to_vec(),
+    })
+    .collect()
+}
+impl Tray {
+    fn description(&self) -> String {
+        if self.paused && self.status != "Schedules paused" {
+            format!("{} · Scheduled backups paused", self.status)
+        } else {
+            self.status.clone()
+        }
+    }
+}
 impl ksni::Tray for Tray {
     fn id(&self) -> String {
         "vaultbox".into()
     }
     fn title(&self) -> String {
-        format!("Vaultbox · {}", self.status)
+        format!("Vaultbox · {}", self.description())
     }
     fn icon_name(&self) -> String {
         "vaultbox".into()
+    }
+    fn icon_pixmap(&self) -> Vec<ksni::Icon> {
+        tray_pixmaps()
     }
     fn activate(&mut self, _x: i32, _y: i32) {
         let _ = self.tx.send(Control::Open(String::new()));
@@ -83,8 +122,8 @@ impl ksni::Tray for Tray {
         ksni::ToolTip {
             icon_name: "vaultbox".into(),
             title: "Vaultbox".into(),
-            description: self.status.clone(),
-            ..Default::default()
+            description: self.description(),
+            icon_pixmap: tray_pixmaps(),
         }
     }
     fn watcher_offline(&self, _reason: ksni::OfflineReason) -> bool {
@@ -94,7 +133,7 @@ impl ksni::Tray for Tray {
         use ksni::menu::*;
         vec![
             StandardItem {
-                label: self.status.clone(),
+                label: self.description(),
                 enabled: false,
                 ..Default::default()
             }
@@ -108,9 +147,25 @@ impl ksni::Tray for Tray {
             }
             .into(),
             StandardItem {
-                label: "Jobs & transfers".into(),
+                label: "Activity".into(),
                 activate: Box::new(|t: &mut Self| {
                     let _ = t.tx.send(Control::Open("jobs".into()));
+                }),
+                ..Default::default()
+            }
+            .into(),
+            StandardItem {
+                label: "Backups".into(),
+                activate: Box::new(|t: &mut Self| {
+                    let _ = t.tx.send(Control::Open("backups".into()));
+                }),
+                ..Default::default()
+            }
+            .into(),
+            StandardItem {
+                label: "Settings".into(),
+                activate: Box::new(|t: &mut Self| {
+                    let _ = t.tx.send(Control::Open("settings".into()));
                 }),
                 ..Default::default()
             }
@@ -239,6 +294,57 @@ impl Drop for Host {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn tray_fallback_and_actions_work_without_an_icon_theme() {
+        use ksni::Tray as _;
+        let (tx, rx) = mpsc::channel();
+        let mut tray = Tray {
+            tx,
+            status: "Backup running".into(),
+            paused: true,
+        };
+        for icon in tray.icon_pixmap() {
+            assert_eq!(icon.data.len(), (icon.width * icon.height * 4) as usize);
+            assert_eq!(&icon.data[..4], &[0, 0, 0, 0]);
+            let center = ((icon.height / 2 * icon.width + icon.width / 2) * 4) as usize;
+            let [a, r, g, b] = icon.data[center..center + 4] else {
+                unreachable!()
+            };
+            assert_eq!(a, 255);
+            assert!(
+                g > b && b > r,
+                "Expected the teal icon, including antialiasing"
+            );
+        }
+        assert!(
+            tray.tool_tip()
+                .description
+                .contains("Scheduled backups paused")
+        );
+        tray.activate(0, 0);
+        assert!(matches!(rx.recv().unwrap(), Control::Open(p) if p.is_empty()));
+        let mut destinations = Vec::new();
+        for item in tray.menu() {
+            match item {
+                ksni::MenuItem::Standard(item) if item.enabled => {
+                    (item.activate)(&mut tray);
+                    match rx.recv().unwrap() {
+                        Control::Open(page) => destinations.push(page),
+                        Control::Quit => {}
+                        other => panic!("Unexpected tray command: {other:?}"),
+                    }
+                }
+                ksni::MenuItem::Checkmark(item) => {
+                    assert!(item.checked);
+                    (item.activate)(&mut tray);
+                    assert!(matches!(rx.recv().unwrap(), Control::TogglePause));
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(destinations, ["", "jobs", "backups", "settings"]);
+    }
+
     #[test]
     fn only_known_control_messages_are_accepted() {
         assert!(matches!(parse("open jobs"), Some(Control::Open(_))));

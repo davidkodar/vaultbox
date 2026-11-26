@@ -114,6 +114,9 @@ Click any screenshot to view it at full size.
   requests. Missed schedules catch up once instead of queuing every missed interval.
 - Close dialog offering background operation or explicit quit, with active-job
   handling, a tray menu, optional notifications and opt-in login startup.
+  The Vaultbox icon works with StatusNotifier trays, including Omarchy’s top bar
+  and traditional desktop panels, with bundled icon fallbacks and shortcuts to
+  Activity, Backups, Settings and schedule pause controls.
 - A skippable Getting started guide for cloud files, encrypted backups, and existing
   setups, available again from the sidebar.
 - Settings, provider management, and an About page with credits and repository links.

@@ -1428,6 +1428,7 @@ impl Gui {
                 });
                 if ui.button("Configure background startup").clicked() {
                     self.page = 6;
+                    self.settings_section = 2;
                 }
             });
             self.workbench.plans(ui, &profile, &selected);
@@ -2444,7 +2445,7 @@ impl Gui {
         }
         if self.settings_section == 2 {
             Self::card(ui, |ui| {
-                ui.heading("Background");
+                ui.heading("Start at login");
                 ui.horizontal_wrapped(|ui| {
                     ui.strong(if self.startup_enabled {
                         "Login startup: enabled"
@@ -2477,15 +2478,22 @@ impl Gui {
                 if let Some(error) = &self.startup_error {
                     ui.colored_label(ui.visuals().error_fg_color, error);
                 }
-
-                ui.label(
-                    "Closing the window asks whether to quit or keep running in the background.",
-                );
+            });
+            Self::card(ui, |ui| {
+                ui.heading("Scheduled backups");
                 ui.checkbox(
                     &mut self.schedules_paused,
                     "Pause scheduled backups for this session",
                 );
-                ui.label("Reopen using the tray icon or launcher. Quit Vaultbox explicitly to stop the resident app. Existing transfers continue while schedules are paused.");
+                ui.label("Pausing prevents new scheduled backups. Existing transfers continue. This control takes effect immediately for this session.");
+            });
+            Self::card(ui, |ui| {
+                ui.heading("Window and tray");
+                ui.label(
+                    "Closing the window asks whether to quit or keep running in the background.",
+                );
+                ui.label("The Vaultbox icon appears in your desktop's tray area, including the Omarchy top bar. Click it to reopen Vaultbox; its menu offers Activity, Backups, Settings and schedule controls.");
+                ui.small("Requires a desktop with StatusNotifier tray support. If your desktop does not show a tray, reopen Vaultbox from the launcher. Background jobs require your computer to stay on and your session active.");
                 if let Some(error) = self.host.as_ref().and_then(|h| h.tray_error.as_ref()) {
                     ui.colored_label(ui.visuals().warn_fg_color, error);
                 }
@@ -3015,11 +3023,12 @@ if ui.button("Cancel").clicked(){self.cleanup=false;}});});
                         return;
                     }
                     let backup = self.workbench.running_backup();
-                    ui.heading(if backup { "A backup is running" } else if running { "Work is still running" } else { "Quit or keep running?" });
-                    if running { ui.label(self.workbench.status()); }
+                    let active = running || self.workbench.active();
+                    ui.heading(if backup { "A backup is running" } else if running { "Work is still running" } else if active { "Jobs are waiting" } else { "Quit or keep running?" });
+                    if self.workbench.active() { ui.label(self.workbench.status()); }
                     ui.label("Keep running in background to continue jobs and schedules. Reopen Vaultbox from the launcher or tray. The computer must remain on and your session active.");
                     ui.label("Quitting stops Vaultbox schedules and cancels queued jobs and password requests. Unsaved edits are discarded. Existing saved backups are kept.");
-                    if running {
+                    if backup {
                         ui.label("Cancelling the current backup may leave it without a completed snapshot. You can run a new backup later; this is not a pause/resume operation.");
                     }
                     ui.horizontal_wrapped(|ui| {
@@ -3027,7 +3036,7 @@ if ui.button("Cancel").clicked(){self.cleanup=false;}});});
                             self.quit = false;
                             self.hidden = true;
                         }
-                        let label = if backup { "Cancel backup and quit" } else if running { "Cancel jobs and quit" } else { "Quit Vaultbox" };
+                        let label = if backup { "Cancel backup and quit" } else if active { "Cancel jobs and quit" } else { "Quit Vaultbox" };
                         if ui.add_enabled(!self.setup_running(), egui::Button::new(label)).clicked() {
                             self.execution.stop();
 
