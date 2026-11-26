@@ -434,6 +434,10 @@ fn computer_recovery_requires_review_and_queues_selected_components_with_exclusi
             fs::create_dir_all(root.join(".mozilla/firefox")).unwrap();
             fs::create_dir_all(root.join(".ssh")).unwrap();
             let mut h = Harness::new(root, egui::vec2(1440., 1100.));
+            fs::create_dir_all(root.join("Dokument")).unwrap();
+            fs::create_dir_all(root.join("Hämtningar")).unwrap();
+            fs::create_dir_all(root.join("config")).unwrap();
+            fs::write(root.join("config/user-dirs.dirs"), "XDG_DOCUMENTS_DIR=\"$HOME/Dokument\"\nXDG_DOWNLOAD_DIR=\"$HOME/Hämtningar\"\nXDG_VIDEOS_DIR=\"$HOME/Disconnected\"\n").unwrap();
             h.click("Backups");
             h.click("More");
             h.click("Recover computer setup…");
@@ -447,6 +451,7 @@ fn computer_recovery_requires_review_and_queues_selected_components_with_exclusi
             h.click("More");
             h.click("Protect this computer…");
             h.wait_for("Step 1 of 2");
+            h.wait_for("Review folder locations");
             h.click("Prepare recovery kit");
             assert!(h.jobs().is_empty());
             h.wait_for("Step 1 of 2");
@@ -471,6 +476,23 @@ fn computer_recovery_requires_review_and_queues_selected_components_with_exclusi
             };
             assert!(folders.contains(&root.join(".config")));
             assert!(folders.contains(&root.join(".mozilla")));
+            assert!(folders.contains(&root.join("Dokument")));
+            assert!(!folders.contains(&root.join("Documents")));
+            assert!(
+                !folders.contains(&root.join("Hämtningar")),
+                "Downloads require opt-in"
+            );
+            assert!(!folders.contains(&root.to_path_buf()));
+            let inventory: crate::computer_recovery::Inventory = serde_json::from_slice(
+                &fs::read(folders.last().unwrap().join("inventory.json")).unwrap(),
+            )
+            .unwrap();
+            assert!(
+                inventory
+                    .notes
+                    .iter()
+                    .any(|note| note.contains("Disconnected"))
+            );
             assert!(!folders.contains(&root.join(".ssh")), "Keys require opt-in");
             assert!(!extra_excludes.is_empty());
             assert_eq!(tag.as_deref(), Some("vaultbox-computer-recovery"));

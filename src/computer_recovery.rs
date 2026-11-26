@@ -47,7 +47,7 @@ pub fn components(home: &Path) -> Vec<Component> {
         (!paths.is_empty()).then(|| Component { name: name.into(), description: description.into(), paths, selected })
     }).collect()
 }
-fn session_components(home: &Path) -> Vec<Component> {
+fn session_components(home: &Path) -> (Vec<Component>, Vec<String>) {
     let mut result = components(home);
     for (variable, name, description) in [
         (
@@ -80,7 +80,29 @@ fn session_components(home: &Path) -> Vec<Component> {
             });
         }
     }
-    result
+    let config_home = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| home.join(".config"));
+    let folders = crate::user_directories::discover(home, &config_home);
+    result.retain(|component| component.name != "Personal files");
+    if !folders.personal.is_empty() {
+        result.push(Component {
+            name: "Personal files".into(),
+            description: "Documents, pictures, music, videos and desktop folders from your Linux desktop settings. Review the included locations before continuing.".into(),
+            paths: folders.personal,
+            selected: true,
+        });
+    }
+    if !folders.downloads.is_empty() {
+        result.push(Component {
+            name: "Downloads".into(),
+            description: "Optional: downloaded files may be replaceable or large. Select this if it contains anything you want to keep.".into(),
+            paths: folders.downloads,
+            selected: false,
+        });
+    }
+    (result, folders.notes)
 }
 
 /// Target known disposable locations. Never exclude generic 'data' or 'backup' folders.
@@ -141,15 +163,25 @@ fn private_file(path: &Path, bytes: &[u8]) -> Result<()> {
     file.sync_all()?;
     Ok(())
 }
+struct Selection {
+    sources: Vec<PathBuf>,
+    excludes: Vec<String>,
+    include_shell: bool,
+    discovery_notes: Vec<String>,
+}
 fn prepare(
     home: &Path,
     state: &Path,
-    sources: Vec<PathBuf>,
-    excludes: Vec<String>,
+    selection: Selection,
     configured_excludes: &Path,
-    include_shell: bool,
     cancel: &AtomicBool,
 ) -> Result<PathBuf> {
+    let Selection {
+        sources,
+        excludes,
+        include_shell,
+        discovery_notes,
+    } = selection;
     ensure!(
         home.is_absolute() && !sources.is_empty(),
         "Select at least one component"
@@ -174,7 +206,7 @@ fn prepare(
         configured_excludes: fs::read_to_string(configured_excludes)?,
         shell_configuration: include_shell,
         packages: vec![],
-        notes: vec![],
+        notes: discovery_notes,
     };
     for (tool, args) in [
         ("pacman", vec!["-Q"]),
@@ -266,6 +298,7 @@ pub struct Wizard {
     pub profile: Profile,
     home: PathBuf,
     components: Vec<Component>,
+    discovery_notes: Vec<String>,
     extra_excludes: Vec<String>,
     omit_disposable: bool,
     include_shell: bool,
@@ -279,8 +312,10 @@ pub struct Wizard {
 }
 impl Wizard {
     pub fn new(profile: Profile, home: PathBuf, restore: bool) -> Self {
+        let (components, discovery_notes) = session_components(&home);
         Self {
-            components: session_components(&home),
+            components,
+            discovery_notes,
             extra_excludes: {
                 let mut patterns = exclusions(&home);
                 if let Some(data) = std::env::var_os("XDG_DATA_HOME")
@@ -398,6 +433,12 @@ impl Wizard {
                         }
                     });
                     ui.small(format!("{} components selected · Scroll to review all {} available components", self.components.iter().filter(|c| c.selected).count(), self.components.len()));
+                    if !self.discovery_notes.is_empty() {
+                        egui::CollapsingHeader::new(format!("Review folder locations ({})", self.discovery_notes.len()))
+                            .default_open(true).show(ui, |ui| {
+                                for note in &self.discovery_notes { ui.colored_label(ui.visuals().warn_fg_color, note); }
+                            });
+                    }
                     ui.checkbox(&mut self.include_shell, "Include shell startup and Git configuration files");
                     ui.checkbox(&mut self.omit_disposable, "Skip known caches and trash");
                     ui.collapsing("Review exclusion rules", |ui| {
@@ -416,10 +457,10 @@ impl Wizard {
                         let sources = self.components.iter().filter(|c| c.selected).flat_map(|c| c.paths.clone()).collect();
                         let excludes = if self.omit_disposable { self.extra_excludes.clone() } else { vec![] };
                         let configured = self.profile.config.excludes.clone();
-                        let include_shell = self.include_shell;
+                        let selection = Selection { sources, excludes, include_shell: self.include_shell, discovery_notes: self.discovery_notes.clone() };
                         let cancel = self.cancel.clone();
                         let (tx, rx) = mpsc::channel(); self.worker = Some(rx);
-                        std::thread::spawn(move || { let _ = tx.send(prepare(&home, &state, sources, excludes, &configured, include_shell, &cancel).map_err(|e| format!("{e:#}"))); });
+                        std::thread::spawn(move || { let _ = tx.send(prepare(&home, &state, selection, &configured, &cancel).map_err(|e| format!("{e:#}"))); });
                     }
                 } else if let Some(kit) = &self.kit {
                     ui.label("Step 2 of 2 · Review and start encrypted backup");
@@ -467,10 +508,13 @@ mod tests {
         let path = prepare(
             &home,
             &temp.path().join("kits"),
-            vec![source.clone()],
-            vec!["fixture-cache".into()],
+            Selection {
+                sources: vec![source.clone()],
+                excludes: vec!["fixture-cache".into()],
+                include_shell: true,
+                discovery_notes: vec!["Fixture missing folder notice".into()],
+            },
             &excludes,
-            true,
             &AtomicBool::new(false),
         )
         .unwrap();
@@ -479,6 +523,11 @@ mod tests {
         assert_eq!(inventory.sources, vec![source]);
         assert_eq!(inventory.extra_excludes, vec!["fixture-cache"]);
         assert_eq!(inventory.configured_excludes, "target\n");
+        assert!(
+            inventory
+                .notes
+                .contains(&"Fixture missing folder notice".into())
+        );
         assert_eq!(
             fs::metadata(&path).unwrap().permissions().mode() & 0o777,
             0o700
@@ -500,10 +549,13 @@ mod tests {
         let without_shell = prepare(
             &home,
             &temp.path().join("kits"),
-            inventory.sources.clone(),
-            vec![],
+            Selection {
+                sources: inventory.sources.clone(),
+                excludes: vec![],
+                include_shell: false,
+                discovery_notes: vec![],
+            },
             &excludes,
-            false,
             &AtomicBool::new(false),
         )
         .unwrap();
@@ -513,10 +565,13 @@ mod tests {
         let rejected = prepare(
             &home,
             &temp.path().join("linked-kit"),
-            vec![linked],
-            vec![],
+            Selection {
+                sources: vec![linked],
+                excludes: vec![],
+                include_shell: false,
+                discovery_notes: vec![],
+            },
             &excludes,
-            false,
             &AtomicBool::new(false),
         )
         .unwrap_err();
@@ -525,10 +580,13 @@ mod tests {
         let cancelled = prepare(
             &home,
             &temp.path().join("cancelled"),
-            inventory.sources,
-            vec![],
+            Selection {
+                sources: inventory.sources,
+                excludes: vec![],
+                include_shell: false,
+                discovery_notes: vec![],
+            },
             &excludes,
-            false,
             &AtomicBool::new(true),
         );
         assert!(cancelled.is_err());

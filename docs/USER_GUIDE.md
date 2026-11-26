@@ -994,3 +994,12 @@ guide opens the latter automatically. Load or refresh to fetch repository snapsh
 filtering itself does not contact storage or start a restore. Choose the source
 computer and date, then restore the kit and folders into a new staging directory.
 A setup tag is not proof that every setting or credential can be recovered.
+
+### Localized and moved personal folders
+
+Protect this computer reads your Linux desktop's Documents, Pictures, Music,
+Videos, Desktop and Downloads locations. Review **included folders** on each
+component card. Downloads is optional and starts unselected. Detection notices
+identify missing, disabled or unsupported locations and are recorded in the kit.
+Connect external drives and verify their files before continuing. Vaultbox reads
+folder configuration as data; it never sources it into a shell.

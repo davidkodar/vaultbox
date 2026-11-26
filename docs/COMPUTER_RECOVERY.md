@@ -10,8 +10,17 @@ all applications and credentials can be moved between computers.
 2. Open **Backups → More → Protect this computer**.
 3. Review the detected folders. Desktop configuration, app data, Firefox profiles,
    Flatpak app data, keys and personal files have separate choices. Only existing
-   conventional locations are detected. Current absolute XDG configuration/data roots are included when present. Custom browser profiles, external
-   drives and unusual application paths must be added through Backup settings.
+   application locations are detected. Personal folders follow the desktop's
+   `user-dirs.dirs` in `$XDG_CONFIG_HOME` (or `~/.config`), including localized
+   names and configured absolute locations. Without a setting, an existing
+   conventional folder is suggested. Downloads is a separate, unselected option.
+   Current absolute XDG configuration/data roots are included when present.
+   Custom browser profiles and unusual application paths need Backup settings.
+   Review folder detection notices: missing or unsupported configured locations
+   are skipped rather than silently replaced. Locations set to the home directory
+   are disabled, never interpreted as a request to back up the entire home.
+   For external locations, connect the drive and check its files first; directory
+   existence does not prove a filesystem is mounted. Notices are saved in the kit.
 4. Review exclusions. Known caches and trash can be skipped. Existing provider
    exclusions still apply: remove any rule that would hide data you want to keep.
    If exclusions change after review, Vaultbox refuses to start; prepare the kit again.
@@ -98,6 +107,8 @@ The restore guide does not automatically apply settings or install packages.
 A verified restore proves file recovery, not complete desktop compatibility.
 
 ## References
+
+- [Freedesktop: desktop folder locations](https://wiki.freedesktop.org/Software/xdg-user-dirs/)
 
 - [Mozilla: Firefox profile data](https://support.mozilla.org/en-US/kb/profiles-where-firefox-stores-user-data)
 - [Mozilla: important profile files](https://support.mozilla.org/en-US/kb/about-your-important-data-and-their-files)

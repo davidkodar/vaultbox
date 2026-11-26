@@ -47,6 +47,7 @@ mod terminal;
 mod theme;
 mod tool_checks;
 mod update_status;
+mod user_directories;
 mod workbench;
 use anyhow::{Context, Result, bail, ensure};
 use std::{
