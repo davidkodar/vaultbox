@@ -15,6 +15,8 @@ pub enum Appearance {
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {
+    /// Display-only provider identity, keyed by profile ID.
+    pub provider_logos: std::collections::BTreeMap<String, String>,
     pub appearance: Appearance,
     /// The starting guide was explicitly dismissed; this is not setup completion.
     pub guide_dismissed: bool,
@@ -30,6 +32,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            provider_logos: Default::default(),
             appearance: Appearance::Automatic,
             guide_dismissed: false,
             binary_units: false,
@@ -201,6 +204,25 @@ impl Catalog {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn provider_logos_default_empty_and_survive_catalog_roundtrip() {
+        let old: Settings = toml::from_str("binary_units = true").unwrap();
+        assert!(old.provider_logos.is_empty());
+        let dir = tempfile::tempdir().unwrap();
+        let mut catalog = Catalog::initial(Config::defaults(dir.path()));
+        catalog
+            .settings
+            .provider_logos
+            .insert(catalog.active.clone(), "hetzner".into());
+        let path = dir.path().join("catalog.toml");
+        catalog.save(&path, None).unwrap();
+        let (loaded, _) = Catalog::load(&path, Config::defaults(dir.path())).unwrap();
+        assert_eq!(
+            loaded.settings.provider_logos,
+            catalog.settings.provider_logos
+        );
+    }
+
     #[test]
     fn removed_provider_identity_is_never_recycled() {
         let d = tempfile::tempdir().unwrap();

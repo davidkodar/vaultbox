@@ -29,6 +29,7 @@ mod password_prompt;
 mod path_edit;
 mod plans;
 mod process;
+mod provider_logo;
 #[cfg(test)]
 mod provider_tests;
 mod provision;

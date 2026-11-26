@@ -904,7 +904,19 @@ impl Gui {
             self.send(action, String::new(), false);
         }
     }
-    fn save_catalog(&mut self, catalog: Catalog) {
+    fn save_catalog(&mut self, mut catalog: Catalog) {
+        for profile in &catalog.profiles {
+            if !catalog.settings.provider_logos.contains_key(&profile.id)
+                && let Some(previous) = self.catalog.profiles.iter().find(|p| p.id == profile.id)
+                && previous.config.name != profile.config.name
+                && let Some(brand) = self.provider_brand(previous)
+            {
+                catalog
+                    .settings
+                    .provider_logos
+                    .insert(profile.id.clone(), brand.key().into());
+            }
+        }
         if self.excludes != self.original {
             self.error = Some(
                 "Save or discard your exclude edits before changing settings or providers.".into(),
@@ -2185,6 +2197,13 @@ impl Gui {
                     ],
                 ),
                 (
+                    "Provider artwork",
+                    vec![(
+                        "Simple Icons · CC0-1.0",
+                        "https://github.com/simple-icons/simple-icons",
+                    )],
+                ),
+                (
                     "Desktop integration",
                     vec![
                         ("ashpd", "https://github.com/bilelmoussaoui/ashpd"),
@@ -2555,11 +2574,27 @@ impl Gui {
             ));
         });
     }
+    fn provider_brand(&self, profile: &Profile) -> Option<crate::provider_logo::Brand> {
+        let remote = profile.config.quota_remote.split(':').next().unwrap_or("");
+        crate::provider_logo::resolve(
+            self.catalog
+                .settings
+                .provider_logos
+                .get(&profile.id)
+                .map(String::as_str),
+            self.account_types
+                .as_ref()
+                .and_then(|types| types.get(remote))
+                .map(String::as_str),
+            &profile.config.name,
+        )
+    }
+
     fn providers(&mut self, ui: &mut egui::Ui) {
         Self::heading(
             ui,
             "Storage providers",
-            "Manage connections to existing encrypted drives and backup repositories.",
+            "Your storage accounts and the workflows configured for each one.",
         );
         ui.label("Use guided setup to connect a new account, or import an existing setup. Encryption and restic backup provisioning are separate from connecting a storage account.");
         ui.horizontal_wrapped(|ui| {
@@ -2570,31 +2605,41 @@ impl Gui {
                 self.import_provider();
             }
         });
-        ui.horizontal_wrapped(|ui| {
+        ui.collapsing("Account connection tools", |ui| {
             if ui.button("Check account capabilities").clicked() {
                 self.account_types = None;
                 self.start(Action::AccountTypes);
             }
             ui.small("Inspects local rclone provider types without exposing credentials. Recheck after changing accounts.");
         });
+        ui.small(format!(
+            "{} configured storage profiles",
+            self.catalog.profiles.len()
+        ));
         for p in self.catalog.profiles.clone() {
-            Self::card(ui, |ui| {
-                ui.heading(&p.config.name);
-                ui.label(format!(
-                    "{} · {}",
-                    if p.id == self.catalog.active {
-                        "Selected"
-                    } else {
-                        "Available profile"
-                    },
-                    if p.config.vault_enabled {
-                        &p.config.vault_remote
-                    } else {
-                        &p.config.quota_remote
+            ui.push_id(&p.id, |ui| Self::card(ui, |ui| {
+                ui.horizontal(|ui| {
+                    if let Some(brand) = self.provider_brand(&p) { brand.show(ui, 28.); }
+                    else {
+                        let (rect, _) = ui.allocate_exact_size(egui::vec2(28.,28.), egui::Sense::hover());
+                        crate::design::icon(ui, rect, crate::design::Icon::Storage, ui.visuals().text_color());
                     }
-                ));
+                    ui.heading(&p.config.name);
+                });
+                ui.weak(if p.id == self.catalog.active { "Selected storage" } else { "Configured storage · Select to view status and files" });
                 ui.horizontal_wrapped(|ui| {
-                    if ui.button("Set up encryption…").clicked() {
+                    ui.label(if p.config.vault_enabled { "Live drive configured" } else { "Provider files" });
+                    ui.separator();
+                    ui.label(if p.config.backup_enabled { "Backup repository configured" } else { "Backups not set up" });
+                });
+                ui.horizontal_wrapped(|ui| {
+                    if p.id != self.catalog.active && ui.button("Use this provider").clicked() {
+                        let mut catalog = self.catalog.clone();
+                        catalog.active = p.id.clone();
+                        self.save_catalog(catalog);
+                    }
+                    if p.id == self.catalog.active && ui.button("Open overview").clicked() { self.page = 0; }
+                    if ui.button("Add encrypted workflow…").clicked() {
                         match crate::provision::Wizard::new(p.clone()) {
                             Ok(w) => self.provision = Some(w),
                             Err(e) => self.error = Some(e.to_string()),
@@ -2603,10 +2648,27 @@ impl Gui {
                     if ui.button("Edit connection").clicked() {
                         self.edit(p.clone(), false);
                     }
-                    if p.id != self.catalog.active && ui.button("Use this provider").clicked() {
+                });
+                ui.collapsing("Account access and connection tools", |ui| {
+                    let mut logo = self.catalog.settings.provider_logos.get(&p.id).cloned().unwrap_or_default();
+                    let original_logo = logo.clone();
+                    egui::ComboBox::from_id_salt("provider-logo-choice")
+                        .selected_text(if logo.is_empty() { "Logo: automatic" } else { crate::provider_logo::Brand::from_key(&logo).map(|b| b.name()).unwrap_or("Generic storage") })
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut logo, String::new(), "Automatic");
+                            ui.selectable_value(&mut logo, "generic".into(), "Generic storage");
+                            for brand in crate::provider_logo::Brand::ALL { ui.selectable_value(&mut logo, brand.key().into(), brand.name()); }
+                        });
+                    if logo != original_logo {
                         let mut catalog = self.catalog.clone();
-                        catalog.active = p.id.clone();
+                        if logo.is_empty() { catalog.settings.provider_logos.remove(&p.id); }
+                        else { catalog.settings.provider_logos.insert(p.id.clone(), logo); }
                         self.save_catalog(catalog);
+                    }
+                    ui.small("The logo identifies the service visually; it does not verify the connection. Select a logo for custom-named or imported storage.");
+                    ui.small("Reconnect an existing account or manage its access permissions.");
+                    if self.account_types.is_none() && ui.button("Check account capabilities").clicked() {
+                        self.start(Action::AccountTypes);
                     }
                     let remote = p.config.quota_remote.split(':').next().unwrap_or("");
                     let kind = self.account_types.as_ref().and_then(|types| types.get(remote));
@@ -2633,11 +2695,25 @@ impl Gui {
                     }
                     if let Some(provider) = crate::onboarding::PROVIDERS.iter().find(|provider| Some(provider.backend)==kind.map(String::as_str))
                         && let Some(url)=provider.revoke_url() {ui.hyperlink_to("Manage / revoke provider access",url);}
-                    if p.id != self.catalog.active && ui.button("Disconnect from Vaultbox…").clicked() {
-                        self.remove = Some(p.id.clone());
+                    ui.separator();
+                    if p.id != self.catalog.active {
+                        ui.small("Disconnecting removes this profile from Vaultbox; it does not delete remote files.");
+                        if ui.button("Disconnect from Vaultbox…").clicked() { self.remove = Some(p.id.clone()); }
+                    } else {
+                        ui.small("Select another storage profile before disconnecting this one.");
                     }
                 });
-            });
+                ui.collapsing("Configured locations", |ui| {
+                    ui.label(format!("Provider remote: {}", p.config.quota_remote));
+                    if p.config.vault_enabled {
+                        ui.label(format!("Live files: {}", p.config.vault_remote));
+                        ui.label(format!("Local mount: {}", p.config.vault_mount.display()));
+                    }
+                    if p.config.backup_enabled { ui.label(format!("Backup repository: {}", p.config.repository)); }
+                    ui.small("These are configuration values. Select the provider and check Connection & security to verify access.");
+                });
+            }));
+            ui.add_space(8.);
         }
     }
     fn edit_selected(&mut self) {
@@ -3410,7 +3486,9 @@ impl Gui {
                                                 if crate::design::nav_status(
                                                     ui,
                                                     &p.config.name,
-                                                    Icon::Storage,
+                                                    self.provider_brand(&p)
+                                                        .map(Icon::Provider)
+                                                        .unwrap_or(Icon::Storage),
                                                     selected,
                                                     self.workbench.provider_status(&p),
                                                 )
@@ -3747,6 +3825,15 @@ impl Gui {
             c.backup_mount = home.join("mnt").join(&id).join("snapshots");
             let mut catalog = self.catalog.clone();
             catalog.active = id.clone();
+            let provider = crate::onboarding::PROVIDERS[wizard.provider];
+            let brand = crate::provider_logo::Brand::from_backend(provider.backend)
+                .or_else(|| crate::provider_logo::Brand::from_name(provider.name));
+            if let Some(brand) = brand {
+                catalog
+                    .settings
+                    .provider_logos
+                    .insert(id.clone(), brand.key().into());
+            }
             if !catalog.profiles.iter().any(|p| p.id == id) {
                 catalog.profiles.push(Profile { id, config: c });
             }
@@ -3775,7 +3862,7 @@ impl Gui {
                 ui.heading("Encrypted storage created");
                 ui.label(if wizard.kind==crate::provision::Kind::Live {"The encrypted remote is ready for file browsing. Mount setup is a separate step."}else{"The encrypted backup repository is ready. Add it to Vaultbox, then create a backup plan."});
                 ui.label(if wizard.kind==crate::provision::Kind::Live {profile.config.vault_remote.clone()}else{profile.config.repository.clone()});
-                if ui.add_enabled(!self.legacy_permit.is_some(),egui::Button::new("Add workflow to Vaultbox")).clicked(){let mut catalog=self.catalog.clone();catalog.profiles.push(profile.clone());catalog.active=profile.id.clone();self.save_catalog(catalog);}
+                if ui.add_enabled(!self.legacy_permit.is_some(),egui::Button::new("Add workflow to Vaultbox")).clicked(){let mut catalog=self.catalog.clone();if let Some(brand) = self.provider_brand(&wizard.source) { catalog.settings.provider_logos.insert(profile.id.clone(), brand.key().into()); }catalog.profiles.push(profile.clone());catalog.active=profile.id.clone();self.save_catalog(catalog);}
                 ui.small("If adding the workflow fails, retry or close this window and import it later using the identifier above. Closing does not delete the created storage.");
             } else {
                 ui.label(format!("Step {} of 3",wizard.step+1));

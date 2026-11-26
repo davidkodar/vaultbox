@@ -60,16 +60,16 @@ fn introduction(ui: &mut egui::Ui, wizard: &mut Wizard) {
             .spacing([8., 8.])
             .show(ui, |ui| {
                 for (index, provider) in PROVIDERS.iter().enumerate() {
+                    let text = format!("{}\n{}", provider.name, provider.authorization());
+                    let brand = crate::provider_logo::Brand::from_backend(provider.backend)
+                        .or_else(|| crate::provider_logo::Brand::from_name(provider.name));
+                    let button = if let Some(brand) = brand {
+                        egui::Button::image_and_text(brand.image(ui.ctx(), 24.), text)
+                    } else {
+                        egui::Button::new(text)
+                    };
                     if ui
-                        .add_sized(
-                            [width, 58.],
-                            egui::Button::new(format!(
-                                "{}\n{}",
-                                provider.name,
-                                provider.authorization()
-                            ))
-                            .selected(index == wizard.provider),
-                        )
+                        .add_sized([width, 58.], button.selected(index == wizard.provider))
                         .clicked()
                     {
                         wizard.provider = index;

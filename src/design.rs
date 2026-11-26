@@ -13,6 +13,7 @@ pub enum Icon {
     Quit,
     Add,
     File,
+    Provider(crate::provider_logo::Brand),
 }
 
 pub fn icon(ui: &egui::Ui, rect: egui::Rect, icon: Icon, color: Color32) {
@@ -35,6 +36,7 @@ pub fn icon(ui: &egui::Ui, rect: egui::Rect, icon: Icon, color: Color32) {
         );
     };
     match icon {
+        Icon::Provider(brand) => brand.paint(ui, rect),
         Icon::Storage => {
             box_at(0.12, 0.15, 0.76, 0.3);
             box_at(0.12, 0.55, 0.76, 0.3);
