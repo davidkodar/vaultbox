@@ -70,6 +70,8 @@ Backup health presents **Last successful backup**, **Next automatic backup** and
 
 Saved backups distinguishes waiting for a password, queued requests, active loading and unsuccessful requests. Previously loaded recovery points remain visible during refresh. Repository-list errors and backup-folder errors have separate retry actions; retrying a folder preserves your restore selection and targets the original snapshot and path. Empty-repository and empty-folder messages appear only when the latest relevant load has not failed or been cancelled.
 
+The restore review shows the new destination first, the selected scope and an example restored path. **Start restore** queues the reviewed restore; progress appears in Activity. The exact snapshot ID is available under **Snapshot identifier**. **Escape** or **Cancel** closes the review without starting work.
+
 Backup plan cards put schedule readiness and the latest result first, with **Run now** and **Edit plan** together. **More** contains retention preview and plan removal. Expand **Source folders and scheduling details** for paths, network status and source-drive protection. New plans start with automatic backups off and a 24-hour interval; review and enable the schedule in Edit plan.
 
 The connection guide shows five stages: Choose, Sign in, Check, Save and Finish. After credentials are saved, **Add storage and open overview** adds the provider to the sidebar. **Close without adding** leaves the saved connection available for later import. The selected service and account name remain visible after the initial choice.

@@ -3341,16 +3341,27 @@ impl Workbench {
         if let Some(review) = self.review.take() {
             let mut keep = true;
             crate::dialog::window(ctx, &review.title).default_width(540.).show(ctx,|ui|{
-            ui.strong(&review.profile.config.name);ui.label(if review.task.read_only(){"Read-only operation"}else{"Review the exact source and destination before queuing this change."});
+            ui.strong(&review.profile.config.name);
+            let restoring = matches!(review.task, Task::Restore { .. });
+            ui.label(if restoring { "Restore a saved copy into a new folder on this computer." } else if review.task.read_only(){"Read-only operation"}else{"Review the exact source and destination before queuing this change."});
+            if let Task::Restore { snapshot, .. } = &review.task
+                && review.profile.id == self.browser.provider
+                && self.browser.config.as_ref() == Some(&review.profile.config)
+                && let Some(saved) = self.browser.snapshots.iter().find(|saved| &saved.id == snapshot) {
+                ui.label(format!("Saved backup: {} · {}", crate::design::timestamp(&saved.time), saved.hostname));
+            }
             if review.task.needs_password() { ui.label(format!("Repository: {}", review.profile.config.repository)); }
             egui::ScrollArea::vertical().id_salt("review-operation-details").max_height((ctx.screen_rect().height()*0.4).max(100.)).show(ui, |ui| task_summary(ui,&review.task));
             let destructive=matches!(review.task,Task::RetentionApply{..});
             let valid_review = if let Task::RetentionApply { preview, .. } = &review.task {
                 match preview.validate_apply() { Ok(()) => true, Err(error) => { ui.colored_label(ui.visuals().error_fg_color,error.to_string()); false } }
             } else { true };
-            if destructive {ui.colored_label(ui.visuals().warn_fg_color,"This permanently removes the listed snapshots, unmounts backup browsing, and prunes unreferenced data from the repository.");ui.label("Type REMOVE SNAPSHOTS to confirm");ui.text_edit_singleline(&mut self.retention_confirmation);}else{ui.label("Existing different files will not be overwritten. Jobs continue when the window closes. Quit Vaultbox explicitly to stop the app.");}
-            ui.horizontal(|ui|{if ui.add_enabled(!self.runtime.blocked() && valid_review && (!destructive || self.retention_confirmation=="REMOVE SNAPSHOTS"),egui::Button::new("Queue operation")).clicked(){match operations::validate_local_task(&review.task) { Ok(()) => { keep = !self.enqueue(&review.profile,review.task.clone()); }, Err(error) => self.error=Some(error.to_string()) }}
-if ui.button("Cancel").clicked(){keep=false;}});
+            if destructive {ui.colored_label(ui.visuals().warn_fg_color,"This permanently removes the listed snapshots, unmounts backup browsing, and prunes unreferenced data from the repository.");ui.label("Type REMOVE SNAPSHOTS to confirm");ui.text_edit_singleline(&mut self.retention_confirmation);}else if restoring {
+                ui.label("The destination must be new. File contents are verified before the restore is marked successful.");
+                ui.small("Follow progress in Activity. Keep Vaultbox running in the background to continue after closing the window.");
+            }else{ui.label("Existing different files will not be overwritten. Jobs continue when the window closes. Quit Vaultbox explicitly to stop the app.");}
+            ui.horizontal_wrapped(|ui|{if ui.add_enabled(!self.runtime.blocked() && valid_review && (!destructive || self.retention_confirmation=="REMOVE SNAPSHOTS"),egui::Button::new(if restoring { "Start restore" } else { "Queue operation" })).clicked(){match operations::validate_local_task(&review.task) { Ok(()) => { keep = !self.enqueue(&review.profile,review.task.clone()); }, Err(error) => self.error=Some(error.to_string()) }}
+if ui.button("Cancel").clicked() || ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)){keep=false;}});
         });
             if keep {
                 self.review = Some(review);
@@ -3485,18 +3496,42 @@ fn task_summary(ui: &mut egui::Ui, task: &Task) {
             paths,
             destination,
         } => {
-            row(ui, "Snapshot", snapshot);
             row(
                 ui,
-                "Restore",
+                "New folder on this computer",
+                &destination.display().to_string(),
+            );
+            row(
+                ui,
+                "What will be restored",
                 &if paths.is_empty() {
-                    "Entire snapshot".into()
+                    "Entire snapshot · All files and folders in this backup".into()
                 } else {
-                    paths.join("\n")
+                    format!(
+                        "{} selected {}\n{}",
+                        paths.len(),
+                        if paths.len() == 1 { "path" } else { "paths" },
+                        paths.join("\n")
+                    )
                 },
             );
-            row(ui, "New local folder", &destination.display().to_string());
-            ui.label("Restored file contents will be verified before this job succeeds.");
+            if let Some(path) = paths.first() {
+                row(
+                    ui,
+                    "Example restored location",
+                    &destination
+                        .join(path.trim_start_matches('/'))
+                        .display()
+                        .to_string(),
+                );
+                ui.small("Original paths are preserved. Selecting a folder includes its contents.");
+            } else {
+                ui.label("The backup's original folder structure will be recreated inside the destination.");
+            }
+            ui.collapsing("Snapshot identifier", |ui| {
+                ui.label(snapshot);
+            });
+            ui.small("If cancelled or interrupted, partial restored files remain for inspection. Retry into a new destination.");
         }
     }
 }
@@ -3544,6 +3579,90 @@ fn analysis_results<'a>(ui: &mut egui::Ui, mut jobs: impl Iterator<Item = &'a cr
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn restore_review_escape_cancels_and_start_queues_exact_selection() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = Workbench::new(dir.path().join("jobs.json"));
+        let p = Profile {
+            id: "fixture".into(),
+            config: vaultbox::Config::defaults(dir.path()),
+        };
+        let destination = dir.path().join("restored");
+        let task = Task::Restore {
+            snapshot: "a".repeat(64),
+            paths: vec!["/Documents/file [1].txt".into()],
+            destination: destination.clone(),
+        };
+        w.review(&p, task.clone());
+        let ctx = egui::Context::default();
+        assert!(w.review.is_some(), "{:?}", w.error);
+        for _ in 0..2 {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1100., 900.),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| w.dialogs(ctx, &p),
+            );
+        }
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1100., 900.),
+                )),
+                ..Default::default()
+            },
+            |ctx| w.dialogs(ctx, &p),
+        );
+        let labels: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::epaint::Shape::Text(t) => Some(t.galley.text()),
+                _ => None,
+            })
+            .collect();
+        assert!(labels.contains(&"Start restore"));
+        assert!(
+            labels.contains(
+                &destination
+                    .join("Documents/file [1].txt")
+                    .display()
+                    .to_string()
+                    .as_str()
+            )
+        );
+        let _ = ctx.run(
+            egui::RawInput {
+                events: vec![egui::Event::Key {
+                    key: egui::Key::Escape,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ctx| w.dialogs(ctx, &p),
+        );
+        assert!(w.review.is_none());
+        assert!(w.runtime.jobs().is_empty());
+        assert!(!destination.exists());
+        w.review(&p, task.clone());
+        click_dialog(&mut w, &p, "Start restore");
+        assert!(w.review.is_none());
+        assert_eq!(w.runtime.jobs().len(), 1);
+        assert_eq!(w.runtime.jobs()[0].task, task);
+        assert!(
+            !destination.exists(),
+            "Queueing must not itself create restored files"
+        );
+    }
+
     #[test]
     fn backup_search_shortcuts_preserve_restore_selection_and_respect_disabled_ui() {
         let temp = tempfile::tempdir().unwrap();
