@@ -940,3 +940,12 @@ field is absent; no files are rewritten just by loading them.
 The detector uses Linux
 [`getifaddrs`](https://man7.org/linux/man-pages/man3/getifaddrs.3.html) interface
 flags and address families. There is no NetworkManager or `nmcli` dependency.
+
+### Progress while browsing other pages
+
+The bottom status area keeps running backup and transfer progress visible while
+viewing another page. It shows a percentage only when the tool reports a nonzero
+total; otherwise it identifies preparation or scanning. Backup bytes represent
+source data processed, not uploaded data. Totals can change during scanning.
+A full bar means finalization is underway, not that a snapshot has been saved.
+Use **View activity** for file details, reported errors and cancellation controls.

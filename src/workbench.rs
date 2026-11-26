@@ -38,6 +38,61 @@ impl FileOrder {
     }
 }
 
+/// A total is provisional while tools scan. Reaching it is not job completion.
+fn compact_progress(
+    progress: Option<&jobs::Progress>,
+    binary: bool,
+    backup: bool,
+) -> (Option<f32>, String) {
+    let Some(progress) = progress else {
+        return (None, "Opening repository and preparing backup…".into());
+    };
+    let processed = vaultbox::capacity::format_bytes(Some(progress.bytes), binary);
+    let (fraction, mut label) = match progress.total.filter(|total| *total > 0) {
+        Some(total) => {
+            let fraction = (progress.bytes as f64 / total as f64).clamp(0., 1.) as f32;
+            let finishing = progress.bytes >= total;
+            let total = vaultbox::capacity::format_bytes(Some(total), binary);
+            let phase = if finishing {
+                if backup {
+                    "Finalizing snapshot"
+                } else {
+                    "Finishing operation"
+                }
+            } else if backup {
+                "Processing backup"
+            } else {
+                "Processing data"
+            };
+            (
+                Some(fraction),
+                format!(
+                    "{phase} · {:.0}% · {processed} of {total}",
+                    (fraction * 100.).floor()
+                ),
+            )
+        }
+        None => (
+            None,
+            format!(
+                "{} · {processed} processed · total not yet known",
+                if backup {
+                    "Scanning source folders"
+                } else {
+                    "Processing data"
+                }
+            ),
+        ),
+    };
+    if progress.errors > 0 {
+        label.push_str(&format!(
+            " · {} reported errors — see Activity",
+            progress.errors
+        ));
+    }
+    (fraction, label)
+}
+
 fn progress_ui(ui: &mut egui::Ui, progress: &jobs::Progress, binary: bool, backup: bool) {
     if backup {
         ui.strong(match progress.total {
@@ -878,6 +933,35 @@ impl Workbench {
                 .unwrap_or_else(|| format!("{queued} storage jobs queued")),
         }
     }
+    /// Keep real tool progress visible when the user navigates away from Activity.
+    pub fn compact_progress_ui(&self, ui: &mut egui::Ui) {
+        let Some(job) = self
+            .runtime
+            .jobs()
+            .iter()
+            .find(|job| job.state == State::Running)
+        else {
+            return;
+        };
+        let backup = matches!(job.task, Task::Backup { .. });
+        if !backup && job.progress.is_none() {
+            return;
+        }
+        let (fraction, label) = compact_progress(job.progress.as_ref(), self.binary_units, backup);
+        ui.add(
+            egui::ProgressBar::new(fraction.unwrap_or(0.))
+                .animate(fraction.is_none())
+                .desired_width(ui.available_width())
+                .desired_height(5.),
+        );
+        let response = ui.add(egui::Label::new(egui::RichText::new(label).small()).wrap());
+        response.on_hover_text(if backup {
+            "Source data processed, not upload size. Totals may change during scanning. A full bar does not mean the snapshot is saved; wait for the job result."
+        } else {
+            "Progress reported by the storage tool. Wait for the job result to confirm completion."
+        });
+    }
+
     pub fn running(&self) -> bool {
         self.runtime.running() || self.credential_task.is_some()
     }
@@ -3603,6 +3687,41 @@ fn analysis_results<'a>(ui: &mut egui::Ui, mut jobs: impl Iterator<Item = &'a cr
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn compact_progress_distinguishes_unknown_totals_and_finalizing() {
+        use super::compact_progress;
+        use crate::jobs::Progress;
+        assert_eq!(compact_progress(None, false, true).0, None);
+        let mut progress = Progress {
+            bytes: 1_000_000,
+            total: Some(0),
+            ..Default::default()
+        };
+        let (fraction, label) = compact_progress(Some(&progress), false, true);
+        assert_eq!(fraction, None);
+        assert!(label.contains("Scanning") && label.contains("total not yet known"));
+        progress.total = Some(2_000_000);
+        let (fraction, label) = compact_progress(Some(&progress), false, true);
+        assert_eq!(fraction, Some(0.5));
+        assert!(label.contains("50%") && label.contains("MB"));
+        assert!(
+            compact_progress(Some(&progress), true, true)
+                .1
+                .contains("KiB")
+        );
+        progress.bytes = 3_000_000;
+        progress.errors = 2;
+        let (fraction, label) = compact_progress(Some(&progress), false, true);
+        assert_eq!(fraction, Some(1.));
+        assert!(label.contains("Finalizing snapshot") && label.contains("2 reported errors"));
+        assert!(!label.contains("Completed"));
+        assert!(
+            compact_progress(Some(&progress), false, false)
+                .1
+                .contains("Finishing operation")
+        );
+    }
+
     use super::*;
     #[test]
     fn restore_review_escape_cancels_and_start_queues_exact_selection() {

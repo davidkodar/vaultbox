@@ -3614,6 +3614,7 @@ impl Gui {
                         }
                     });
                 });
+                self.workbench.compact_progress_ui(ui);
                 if self.show_output {
                     ui.separator();
                     egui::ScrollArea::vertical()
