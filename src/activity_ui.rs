@@ -97,6 +97,18 @@ fn duration(seconds: Option<f64>) -> String {
     }
 }
 
+pub fn empty_state(ui: &mut egui::Ui, title: &str, description: &str) {
+    egui::Frame::group(ui.style())
+        .inner_margin(24.)
+        .rounding(8.)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.strong(title);
+            ui.add_space(6.);
+            ui.label(description);
+        });
+}
+
 pub fn table_header(ui: &mut egui::Ui) {
     if ui.available_width() < 850. {
         return;

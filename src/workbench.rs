@@ -2894,6 +2894,9 @@ impl Workbench {
                 self.job_filter = JobFilter::default();
             }
         });
+        if self.job_filter.selected_provider {
+            ui.small(format!("Showing jobs for {}", p.config.name));
+        }
         let visible = self
             .runtime
             .jobs()
@@ -2911,13 +2914,31 @@ impl Workbench {
             self.runtime.jobs().len()
         ));
         if visible == 0 {
-            ui.label(if self.runtime.jobs().is_empty() {
-                "No jobs recorded yet."
+            let (title, description) = if self.runtime.jobs().is_empty() {
+                (
+                    "Your storage activity starts here",
+                    "Browse files, run a backup or restore a file. Its progress and result will appear here.",
+                )
+            } else if self.job_filter.state == 1 {
+                (
+                    "Nothing running in this view",
+                    "No queued or running jobs match the selected provider and source. Completed work is available in All jobs.",
+                )
+            } else if self.job_filter.state == 2 {
+                (
+                    "No jobs need attention in this view",
+                    "No failed or interrupted jobs match these filters. This describes retained activity, not a check of your stored data.",
+                )
             } else {
-                "No jobs match these filters. Clear filters to see the full retained history."
-            });
+                (
+                    "No matching jobs",
+                    "Try a different provider, source or state, or clear filters to see all retained jobs.",
+                )
+            };
+            crate::activity_ui::empty_state(ui, title, description);
+        } else {
+            crate::activity_ui::table_header(ui);
         }
-        crate::activity_ui::table_header(ui);
         let mut acknowledged = None;
         let mut retry = None;
         let mut undo = None;

@@ -1647,7 +1647,21 @@ impl Gui {
                         ui.selectable_value(&mut self.history_source, i, *label);
                     }
                 });
+            if ui
+                .add_enabled(
+                    !self.history_all || self.history_filter != 0 || self.history_source != 0,
+                    egui::Button::new("Clear history filters"),
+                )
+                .clicked()
+            {
+                self.history_all = true;
+                self.history_filter = 0;
+                self.history_source = 0;
+            }
         });
+        if !self.history_all {
+            ui.small(format!("Showing actions for {}", self.c.name));
+        }
         ui.label("The latest 500 actions are kept locally. Filter manual and automatic work separately. Routine status refreshes are not recorded.");
         let rows: Vec<_> = self
             .entries
@@ -1663,10 +1677,27 @@ impl Gui {
             })
             .cloned()
             .collect();
+        ui.small(format!(
+            "{} of {} retained actions",
+            rows.len(),
+            self.entries.len()
+        ));
         if rows.is_empty() {
-            ui.label("No actions match these filters.");
+            let (title, description) = if self.entries.is_empty() {
+                (
+                    "Your activity will appear here",
+                    "Completed operations and configuration changes are recorded locally. Current work is shown in All jobs.",
+                )
+            } else {
+                (
+                    "No matching actions",
+                    "Try another result or source, or clear history filters to show actions across all providers.",
+                )
+            };
+            crate::activity_ui::empty_state(ui, title, description);
+        } else {
+            crate::activity_ui::table_header(ui);
         }
-        crate::activity_ui::table_header(ui);
         for (index, e) in rows.into_iter().enumerate() {
             ui.push_id(index, |ui| self.entry(ui, &e));
         }
