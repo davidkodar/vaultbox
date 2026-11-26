@@ -3291,7 +3291,7 @@ impl Workbench {
                         }
                         ui.small("The remote file or folder name is appended to the selected parent. Existing destinations are rejected.");
                     }
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         if ui
                             .add_enabled(
                                 !self.input.is_empty() && !self.file_picker.busy() && !self.destination_picker.busy(),
@@ -3359,8 +3359,18 @@ impl Workbench {
             if destructive {ui.colored_label(ui.visuals().warn_fg_color,"This permanently removes the listed snapshots, unmounts backup browsing, and prunes unreferenced data from the repository.");ui.label("Type REMOVE SNAPSHOTS to confirm");ui.text_edit_singleline(&mut self.retention_confirmation);}else if restoring {
                 ui.label("The destination must be new. File contents are verified before the restore is marked successful.");
                 ui.small("Follow progress in Activity. Keep Vaultbox running in the background to continue after closing the window.");
-            }else{ui.label("Existing different files will not be overwritten. Jobs continue when the window closes. Quit Vaultbox explicitly to stop the app.");}
-            ui.horizontal_wrapped(|ui|{if ui.add_enabled(!self.runtime.blocked() && valid_review && (!destructive || self.retention_confirmation=="REMOVE SNAPSHOTS"),egui::Button::new(if restoring { "Start restore" } else { "Queue operation" })).clicked(){match operations::validate_local_task(&review.task) { Ok(()) => { keep = !self.enqueue(&review.profile,review.task.clone()); }, Err(error) => self.error=Some(error.to_string()) }}
+            }else{
+                ui.label(match &review.task {
+                    Task::Upload { .. } => "Upload a copy to this provider. The local source stays on this computer.",
+                    Task::Download { .. } => "Download a copy to a new local destination. Existing destinations are rejected.",
+                    Task::Mkdir { .. } => "Create this folder in the selected provider.",
+                    Task::Rename { .. } => "Move or rename the provider item. A folder move may complete partially if interrupted; review the result before retrying.",
+                    Task::Trash { .. } => "Move this item into Vaultbox's trash folder on the provider. It still uses storage space.",
+                    _ => "Existing different files will not be overwritten.",
+                });
+                ui.small("Follow progress in Activity. Keep Vaultbox running in the background to continue after closing the window.");
+            }
+            ui.horizontal_wrapped(|ui|{if ui.add_enabled(!self.runtime.blocked() && valid_review && (!destructive || self.retention_confirmation=="REMOVE SNAPSHOTS"),egui::Button::new(review_action_label(&review.task))).clicked(){match operations::validate_local_task(&review.task) { Ok(()) => { keep = !self.enqueue(&review.profile,review.task.clone()); }, Err(error) => self.error=Some(error.to_string()) }}
 if ui.button("Cancel").clicked() || ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)){keep=false;}});
         });
             if keep {
@@ -3407,6 +3417,18 @@ impl Drop for Workbench {
 
 fn plan_folder_text(folders: &[PathBuf]) -> anyhow::Result<String> {
     crate::path_edit::folders_text(folders)
+}
+
+fn review_action_label(task: &Task) -> &'static str {
+    match task {
+        Task::Upload { .. } => "Upload file",
+        Task::Download { .. } => "Start download",
+        Task::Mkdir { .. } => "Create folder",
+        Task::Rename { .. } => "Move or rename",
+        Task::Trash { .. } => "Move to trash",
+        Task::Restore { .. } => "Start restore",
+        _ => "Queue operation",
+    }
 }
 
 fn task_summary(ui: &mut egui::Ui, task: &Task) {
@@ -3472,14 +3494,17 @@ fn task_summary(ui: &mut egui::Ui, task: &Task) {
             source,
             destination,
             ..
+        } => {
+            row(ui, "Current provider path", source);
+            row(ui, "New provider path", destination);
         }
-        | Task::Trash {
+        Task::Trash {
             source,
             destination,
             ..
         } => {
-            row(ui, "From", source);
-            row(ui, "To", destination);
+            row(ui, "Provider item to move", source);
+            row(ui, "Vaultbox trash location", destination);
         }
         Task::Snapshots => {
             ui.label("Read the available backup snapshots.");
@@ -4491,7 +4516,7 @@ mod tests {
         assert!(w.review.is_some());
         assert!(!destination.exists(), "Review must not create destinations");
         std::fs::write(&destination, "existing data").unwrap();
-        click_dialog(&mut w, &p, "Queue operation");
+        click_dialog(&mut w, &p, "Start download");
         assert!(w.review.is_some());
         assert!(w.runtime.fixture().jobs.is_empty());
         assert!(w.error.as_deref().unwrap().contains("already exists"));

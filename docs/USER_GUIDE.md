@@ -70,6 +70,8 @@ Backup health presents **Last successful backup**, **Next automatic backup** and
 
 Saved backups distinguishes waiting for a password, queued requests, active loading and unsuccessful requests. Previously loaded recovery points remain visible during refresh. Repository-list errors and backup-folder errors have separate retry actions; retrying a folder preserves your restore selection and targets the original snapshot and path. Empty-repository and empty-folder messages appear only when the latest relevant load has not failed or been cancelled.
 
+File-operation reviews use action-specific buttons: **Upload file**, **Start download**, **Create folder**, **Move or rename** and **Move to trash**. Reviews distinguish local destinations from provider paths. Vaultbox trash is a folder on the provider, so moving an item there does not reclaim capacity.
+
 The restore review shows the new destination first, the selected scope and an example restored path. **Start restore** queues the reviewed restore; progress appears in Activity. The exact snapshot ID is available under **Snapshot identifier**. **Escape** or **Cancel** closes the review without starting work.
 
 Backup plan cards put schedule readiness and the latest result first, with **Run now** and **Edit plan** together. **More** contains retention preview and plan removal. Expand **Source folders and scheduling details** for paths, network status and source-drive protection. New plans start with automatic backups off and a 24-hour interval; review and enable the schedule in Edit plan.
