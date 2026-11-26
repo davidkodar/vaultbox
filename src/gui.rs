@@ -1714,17 +1714,6 @@ impl Gui {
             }
         });
         ui.add_space(8.);
-        if self.c.backup_enabled {
-            let profile = self
-                .catalog
-                .profiles
-                .iter()
-                .find(|p| p.id == self.catalog.active)
-                .unwrap()
-                .clone();
-            self.workbench.backup_access(ui, &profile);
-            ui.add_space(12.);
-        }
         let checked = self.status.checked != 0;
         let failures =
             self.status.checks.iter().filter(|(ok, _)| !ok).count() + self.status.errors.len();
@@ -1739,7 +1728,9 @@ impl Gui {
                     security_icon(ui, SecuritySection::Issues, accent);
                     ui.vertical(|ui| {
                         ui.label(
-                            RichText::new(if !checked {
+                            RichText::new(if self.status_refresh.is_some() {
+                                "Checking your connection…"
+                            } else if !checked {
                                 "Ready to check your setup"
                             } else if failures > 0 {
                                 "Your setup needs attention"
@@ -1751,10 +1742,19 @@ impl Gui {
                         );
                         ui.label(
                             RichText::new(if checked {
-                                format!("{passed} checks passed · {failures} issues to review")
+                                format!(
+                                    "{}: {passed} checks passed · {failures} {} to review",
+                                    if self.status_refresh.is_some() {
+                                        "Previous results"
+                                    } else {
+                                        "Latest results"
+                                    },
+                                    if failures == 1 { "issue" } else { "issues" }
+                                )
+                            } else if self.status_refresh.is_some() {
+                                "Connection results will appear after the checks finish.".into()
                             } else {
-                                "Run a check to inspect this connection and its configuration."
-                                    .into()
+                                "Choose Check connection to inspect your setup.".into()
                             })
                             .color(ui.visuals().weak_text_color()),
                         );
@@ -1762,10 +1762,31 @@ impl Gui {
                 });
                 ui.add_space(6.);
                 ui.horizontal_wrapped(|ui| {
-                    if ui.button("Recheck connection").clicked() {
+                    if ui
+                        .add_enabled(
+                            self.status_refresh.is_none(),
+                            egui::Button::new(if checked {
+                                "Recheck connection"
+                            } else {
+                                "Check connection"
+                            }),
+                        )
+                        .clicked()
+                    {
                         self.start(Action::Refresh);
                     }
-                    if failures > 0 && ui.button(format!("Review {failures} issues")).clicked() {
+                    if self.status_refresh.is_some() {
+                        ui.spinner();
+                        ui.label("Checks run in the background; you can use other pages.");
+                    }
+                    if failures > 0
+                        && ui
+                            .button(format!(
+                                "Review {failures} {}",
+                                if failures == 1 { "issue" } else { "issues" }
+                            ))
+                            .clicked()
+                    {
                         self.security_detail = Some(SecuritySection::Issues);
                     }
                     if ui.button("Edit provider").clicked() {
@@ -1815,6 +1836,19 @@ impl Gui {
                 });
             });
         ui.add_space(8.);
+        if self.c.backup_enabled {
+            let profile = self
+                .catalog
+                .profiles
+                .iter()
+                .find(|p| p.id == self.catalog.active)
+                .unwrap()
+                .clone();
+            ui.collapsing("Backup password and access", |ui| {
+                self.workbench.backup_access(ui, &profile);
+            });
+            ui.add_space(12.);
+        }
         let sections = [
             SecuritySection::Connection,
             SecuritySection::Vault,
@@ -1962,7 +1996,14 @@ impl Gui {
                     });
                     let rows = self.security_rows(section);
                     if rows.is_empty() {
-                        ui.label("No checks to display for this section.");
+                        ui.label(match section {
+                            SecuritySection::Vault if !self.c.vault_enabled => "The encrypted live-drive workflow is optional. You can browse provider files without setting it up.",
+                            SecuritySection::Backups if !self.c.backup_enabled => "No backup repository is connected. Use Manage storage accounts to set up encrypted backups or import an existing repository.",
+                            SecuritySection::Issues if checked => "No issues were reported by the last configuration check.",
+                            _ if self.status_refresh.is_some() => "Checks are still running. Results will appear here when they finish.",
+                            _ if !checked => "Choose Check connection to inspect this part of your setup.",
+                            _ => "This check did not return details. Recheck the connection or review the provider configuration.",
+                        });
                     }
                     egui::ScrollArea::vertical()
                         .id_salt(("security-details", section))

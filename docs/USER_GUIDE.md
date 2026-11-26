@@ -70,6 +70,8 @@ Backup health presents **Last successful backup**, **Next automatic backup** and
 
 Saved backups distinguishes waiting for a password, queued requests, active loading and unsuccessful requests. Previously loaded recovery points remain visible during refresh. Repository-list errors and backup-folder errors have separate retry actions; retrying a folder preserves your restore selection and targets the original snapshot and path. Empty-repository and empty-folder messages appear only when the latest relevant load has not failed or been cancelled.
 
+Connection & security leads with the latest check summary. During a recheck it displays background progress and labels retained results as previous results. **Backup password and access** expands the credential controls. Empty detail panels explain whether a workflow is optional, not configured, still being checked or missing results.
+
 Activity distinguishes an unused history from a filtered list, a quiet Running view and a Needs attention view with no matching failures. Counts show how many retained records match, and provider-specific views name the provider. **Clear history filters** restores all providers, results and sources; this changes only the view, never stored history. An empty Needs attention view is not a repository integrity check.
 
 Keyboard navigation: **Ctrl+F** focuses and reveals search in Files or loaded Saved backups. **Escape** clears only the focused search; restore selections remain unchanged. Search shortcuts are inactive behind dialogs. Sidebar items show a visible focus outline and scroll into view when reached with the keyboard.
