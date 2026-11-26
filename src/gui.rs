@@ -1366,6 +1366,15 @@ impl Gui {
                 ui.selectable_value(&mut self.backup_section, index, label);
             }
             ui.menu_button("More", |ui| {
+                if ui.button("Run a recovery rehearsal…").clicked() {
+                    self.backup_section = 2;
+                    self.workbench.start_rehearsal(&profile);
+                    ui.close_menu();
+                }
+                if ui.button("Manage recovery copies").clicked() {
+                    self.backup_section = 4;
+                    ui.close_menu();
+                }
                 if ui.button("Protect this computer…").clicked() {
                     self.computer_recovery = Some(crate::computer_recovery::Wizard::new(
                         profile.clone(),
@@ -1396,6 +1405,18 @@ impl Gui {
             }
         });
         ui.separator();
+        if self.backup_section == 4 {
+            Self::card(ui, |ui| self.workbench.recovery_copies(ui, &profile));
+            return;
+        }
+
+        if self.backup_section == 2 && self.workbench.rehearsal_active() {
+            Self::card(ui, |ui| self.workbench.restores(ui, &profile));
+            if let Some(path) = self.workbench.take_restore_folder() {
+                self.start(Action::Open(path));
+            }
+            return;
+        }
         if std::mem::take(&mut self.backup_focus_progress) {
             ui.scroll_to_cursor(Some(egui::Align::Min));
         }

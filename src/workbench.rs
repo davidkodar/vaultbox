@@ -308,6 +308,7 @@ struct Browser {
     snapshot_loaded: bool,
     restore_entire: bool,
     restore_test: bool,
+    focus_rehearsal: bool,
     restore_checked: Option<String>,
     open_restore_folder: Option<PathBuf>,
     snapshot: String,
@@ -360,6 +361,7 @@ pub struct Workbench {
     destination: String,
     review: Option<Review>,
     recovery_apply: Option<(Profile, crate::recovery_ui::Wizard)>,
+    recovery_copies: crate::recovery_copies_ui::Manager,
     compose: Option<(Profile, Task)>,
     binary_units: bool,
     password: String,
@@ -421,6 +423,7 @@ impl Workbench {
             destination: String::new(),
             review: None,
             recovery_apply: None,
+            recovery_copies: Default::default(),
             compose: None,
             binary_units: false,
             credentials: crate::credentials::Credentials::new(
@@ -576,6 +579,45 @@ impl Workbench {
         let restored = crate::backup_health::latest_confirmed_restore(self.runtime.jobs(), p)
             .and_then(|job| job.restore_confirmed)
             .map(history::local_timestamp);
+        let rehearsal = crate::backup_health::latest_rehearsal(self.runtime.jobs(), p);
+        let test_summary = if let Some(job) = rehearsal {
+            let snapshot = job
+                .task
+                .restored_selection()
+                .map(|s| s.0)
+                .unwrap_or_default();
+            let status = if job.state == State::Succeeded {
+                if job.restore_confirmed.is_some() {
+                    "Verified and confirmed"
+                } else {
+                    "Verified · check contents"
+                }
+            } else {
+                job.state.label()
+            };
+            (
+                "Last recovery rehearsal",
+                format!(
+                    "{status} · {}",
+                    history::local_timestamp(job.finished.unwrap_or(job.created))
+                ),
+                format!(
+                    "Snapshot {} · One selected file; see the guide for results and untested items.",
+                    snapshot.chars().take(8).collect::<String>()
+                ),
+            )
+        } else {
+            (
+                "Restore test",
+                restored.clone().unwrap_or_else(|| "Not confirmed".into()),
+                if restored.is_some() {
+                    "You confirmed the restored file's contents."
+                } else {
+                    "Run a recovery rehearsal to check one small file."
+                }
+                .to_owned(),
+            )
+        };
         let summaries = [
             (
                 "Last successful backup",
@@ -588,16 +630,7 @@ impl Workbench {
                 .to_owned(),
             ),
             ("Next automatic backup", next.0, next.1),
-            (
-                "Restore test",
-                restored.clone().unwrap_or_else(|| "Not confirmed".into()),
-                if restored.is_some() {
-                    "You confirmed the restored file's contents."
-                } else {
-                    "Restore a small file and check it opens correctly."
-                }
-                .to_owned(),
-            ),
+            test_summary,
         ];
         let card = |ui: &mut egui::Ui, summary: &(&str, String, String)| {
             egui::Frame::group(ui.style())
@@ -2424,6 +2457,38 @@ expected_excludes: None,wait_for_network: plan.wait_for_network, source_mounts: 
         self.browser.open_restore_folder.take()
     }
 
+    pub fn rehearsal_active(&self) -> bool {
+        self.browser.restore_test
+    }
+    pub fn start_rehearsal(&mut self, p: &Profile) {
+        self.provider(p);
+        self.browser.restore_test = true;
+        self.browser.focus_rehearsal = true;
+        self.browser.computer_only = false;
+        self.browser.restore_entire = false;
+        self.browser.selected_paths.clear();
+        self.browser.focus_snapshots = false;
+    }
+    pub fn recovery_copies(&mut self, ui: &mut egui::Ui, p: &Profile) {
+        let revision = format!(
+            "{}:{:?}:{}",
+            self.runtime.jobs().len(),
+            self.runtime.jobs().last().map(|j| (&j.id, j.state)),
+            self.runtime
+                .jobs()
+                .iter()
+                .filter(|j| j.state.unfinished())
+                .count()
+        );
+        if let Some(task) = self.recovery_copies.show(
+            ui,
+            self.runtime.active() || self.runtime.blocked() || self.has_drafts(),
+            self.binary_units,
+            revision,
+        ) {
+            self.review(p, task);
+        }
+    }
     fn restore_test(&mut self, ui: &mut egui::Ui, p: &Profile) {
         ui.checkbox(
             &mut self.browser.restore_test,
@@ -2432,26 +2497,30 @@ expected_excludes: None,wait_for_network: plan.wait_for_network, source_mounts: 
         if !self.browser.restore_test {
             return;
         }
-        egui::Frame::group(ui.style()).inner_margin(12.).show(ui, |ui| {
-            ui.strong("Try recovering one small file");
+        let guide = egui::Frame::group(ui.style()).inner_margin(12.).show(ui, |ui| {
+            ui.strong("Recovery rehearsal · test one small file");
+            ui.label("Readiness checks run before copying: repository access with your supplied credential, exact file availability, and destination space. Choose one regular file no larger than 100 MiB. No current settings are applied or replaced.");
             ui.label("1. Load saved backups below, select a snapshot and browse to a familiar small file.");
-            ui.label("2. Select that file and choose a new destination folder. Review and run the restore; Vaultbox verifies restored data.");
+            ui.label("2. Select that file below, then choose Review recovery rehearsal. Vaultbox proposes a unique temporary test folder, checks readiness, and verifies the restored contents.");
             ui.label("3. After it succeeds, open the restored file in your usual app and check its contents. Then confirm below.");
-            let latest = self.runtime.jobs().iter().filter(|j| j.provider_id == p.id && j.config == p.config && matches!(j.task, Task::Restore { .. }))
-                .max_by_key(|j| j.finished.or(j.started).unwrap_or(j.created)).cloned();
+            let latest = crate::backup_health::latest_rehearsal(self.runtime.jobs(), p).or_else(|| self.runtime.jobs().iter().filter(|j| j.provider_id == p.id && j.config == p.config && j.task.restored_selection().is_some()).max_by_key(|j| j.finished.or(j.started).unwrap_or(j.created))).cloned();
             if let Some(job) = latest {
                 ui.separator();
                 ui.label(format!("Latest restore: {}", job.state.label()));
-                if let Task::Restore { snapshot, paths, destination } = &job.task {
+                if matches!(job.task, Task::RehearseRestore { .. }) {
+                    ui.label(&job.detail);
+                    if job.state == State::Succeeded { ui.strong("Automatic checks passed · your content check is still separate"); }
+                }
+                if let Some((snapshot, paths, destination)) = job.task.restored_selection() {
                     ui.label(format!("Snapshot: {snapshot}"));
                     ui.label(format!("Destination: {}", destination.display()));
-                    ui.small("Original snapshot paths are preserved inside this folder.");
+                    ui.small(if matches!(job.task, Task::RehearseRestore { .. }) { "Original paths are preserved under files/ inside this private test folder." } else { "Original snapshot paths are preserved inside this folder." });
                     ui.collapsing("Restored selection", |ui| {
                         if paths.is_empty() { ui.label("Entire snapshot"); }
                         for path in paths { ui.label(path); }
                     });
                     if ui.button("Open restored folder").clicked() {
-                        self.browser.open_restore_folder = Some(destination.clone());
+                        self.browser.open_restore_folder = Some(destination.to_path_buf());
                     }
                     if ui.button("Copy destination path").clicked() { ui.output_mut(|o| o.copied_text = destination.display().to_string()); }
                 }
@@ -2476,6 +2545,9 @@ expected_excludes: None,wait_for_network: plan.wait_for_network, source_mounts: 
             } else { ui.label("No restore recorded for this setup yet."); }
             ui.small("Your confirmation applies only to this restore. It is retained with the job history, does not verify every snapshot, and does not replace repository integrity checks.");
         });
+        if std::mem::take(&mut self.browser.focus_rehearsal) {
+            guide.response.scroll_to_me(Some(egui::Align::Min));
+        }
         ui.add_space(10.);
     }
 
@@ -2555,7 +2627,11 @@ expected_excludes: None,wait_for_network: plan.wait_for_network, source_mounts: 
 
     pub fn restores(&mut self, ui: &mut egui::Ui, p: &Profile) {
         self.provider(p);
-        ui.heading("Saved backups");
+        ui.heading(if self.browser.restore_test {
+            "Recovery rehearsal"
+        } else {
+            "Saved backups"
+        });
         let restored = self
             .runtime
             .jobs()
@@ -2568,7 +2644,8 @@ expected_excludes: None,wait_for_network: plan.wait_for_network, source_mounts: 
                     && matches!(job.task, Task::Restore { .. })
             })
             .cloned();
-        if let Some(job) = restored
+        if !self.browser.restore_test
+            && let Some(job) = restored
             && let Task::Restore { destination, .. } = job.task
         {
             egui::Frame::group(ui.style()).inner_margin(12.).rounding(8.).show(ui, |ui| {
@@ -3120,6 +3197,33 @@ expected_excludes: None,wait_for_network: plan.wait_for_network, source_mounts: 
                 if let Some(path) = remove { self.browser.selected_paths.retain(|selected| *selected != path); }
                 ui.small("If a selected parent folder remains, its contents are still included.");
             });
+        }
+        if self.browser.restore_test {
+            let eligible = !self.browser.restore_entire
+                && self.browser.selected_paths.len() == 1
+                && self.browser.snapshot_items.iter().any(|item| {
+                    self.browser.selected_paths.contains(&item.path)
+                        && item.kind == "file"
+                        && item.size <= crate::rehearsal::MAX_BYTES
+                });
+            ui.label("Rehearsal: select one regular file up to 100 MiB in this folder. The temporary copy is retained for inspection; you can delete its test folder afterward.");
+            if ui
+                .add_enabled(
+                    eligible && pending.is_none() && snapshot_available && !self.runtime.blocked(),
+                    egui::Button::new("Review recovery rehearsal…"),
+                )
+                .clicked()
+            {
+                self.review(
+                    p,
+                    Task::RehearseRestore {
+                        snapshot: self.browser.snapshot.clone(),
+                        paths: self.browser.selected_paths.clone(),
+                        destination: std::env::temp_dir()
+                            .join(format!("vaultbox-rehearsal-{}", jobs::id())),
+                    },
+                );
+            }
         }
         ui.add_space(8.);
         ui.strong("Restore destination on this computer");
@@ -3750,8 +3854,8 @@ expected_excludes: None,wait_for_network: plan.wait_for_network, source_mounts: 
         if let Some(review) = self.review.take() {
             let mut keep = true;
             crate::dialog::window(ctx, &review.title).default_width(540.).show(ctx,|ui|{
-            ui.strong(&review.profile.config.name);
-            let restoring = matches!(review.task, Task::Restore { .. });
+            ui.strong(if matches!(review.task, Task::UndoRecovery { .. } | Task::DeleteRecoveryCopies { .. } | Task::OpenRecoveredFirefox { .. }) { "This computer · local recovery" } else { &review.profile.config.name });
+            let restoring = review.task.restored_selection().is_some();
             ui.label(if restoring { "Restore a saved copy into a new folder on this computer." } else if review.task.read_only(){"Read-only operation"}else{"Review the exact source and destination before queuing this change."});
             if let Task::Restore { snapshot, .. } = &review.task
                 && review.profile.id == self.browser.provider
@@ -3759,13 +3863,16 @@ expected_excludes: None,wait_for_network: plan.wait_for_network, source_mounts: 
                 && let Some(saved) = self.browser.snapshots.iter().find(|saved| &saved.id == snapshot) {
                 ui.label(format!("Saved backup: {} · {}", crate::design::timestamp(&saved.time), saved.hostname));
             }
+            if matches!(review.task, Task::RehearseRestore { .. }) { ui.label("Check readiness, recover one small file and verify its contents. This tests the supplied credential, not whether you can recover without this computer's saved passwords. Keep an independent recovery password. Other files, applications and whole-system recovery are not tested."); }
             if review.task.needs_password() { ui.label(format!("Repository: {}", review.profile.config.repository)); }
             egui::ScrollArea::vertical().id_salt("review-operation-details").max_height((ctx.screen_rect().height()*0.4).max(100.)).show(ui, |ui| task_summary(ui,&review.task));
-            let destructive=matches!(review.task,Task::RetentionApply{..});
+            let deleting_copies = matches!(review.task, Task::DeleteRecoveryCopies { .. });
+            let destructive=matches!(review.task,Task::RetentionApply{..}) || deleting_copies;
+            let confirmation = if deleting_copies { "DELETE UNDO COPIES" } else { "REMOVE SNAPSHOTS" };
             let valid_review = if let Task::RetentionApply { preview, .. } = &review.task {
                 match preview.validate_apply() { Ok(()) => true, Err(error) => { ui.colored_label(ui.visuals().error_fg_color,error.to_string()); false } }
             } else { true };
-            if destructive {ui.colored_label(ui.visuals().warn_fg_color,"This permanently removes the listed snapshots, unmounts backup browsing, and prunes unreferenced data from the repository.");ui.label("Type REMOVE SNAPSHOTS to confirm");ui.text_edit_singleline(&mut self.retention_confirmation);}else if restoring {
+            if destructive {ui.colored_label(ui.visuals().warn_fg_color, if deleting_copies { "You will permanently lose the ability to undo this recovery using these copies. This cannot be reversed." } else { "This permanently removes the listed snapshots, unmounts backup browsing, and prunes unreferenced data from the repository." });ui.label(format!("Type {confirmation} to confirm"));ui.add(egui::TextEdit::singleline(&mut self.retention_confirmation).hint_text(confirmation));}else if restoring {
                 ui.label("The destination must be new. File contents are verified before the restore is marked successful.");
                 ui.small("Follow progress in Activity. Keep Vaultbox running in the background to continue after closing the window.");
             }else{
@@ -3779,7 +3886,7 @@ expected_excludes: None,wait_for_network: plan.wait_for_network, source_mounts: 
                 });
                 ui.small("Follow progress in Activity. Keep Vaultbox running in the background to continue after closing the window.");
             }
-            ui.horizontal_wrapped(|ui|{if ui.add_enabled(!self.runtime.blocked() && valid_review && (!destructive || self.retention_confirmation=="REMOVE SNAPSHOTS"),egui::Button::new(review_action_label(&review.task))).clicked(){match operations::validate_local_task(&review.task) { Ok(()) => { keep = !self.enqueue(&review.profile,review.task.clone()); }, Err(error) => self.error=Some(error.to_string()) }}
+            ui.horizontal_wrapped(|ui|{if ui.add_enabled(!self.runtime.blocked() && valid_review && (!destructive || self.retention_confirmation==confirmation),egui::Button::new(review_action_label(&review.task))).clicked(){match operations::validate_local_task(&review.task) { Ok(()) => { keep = !self.enqueue(&review.profile,review.task.clone()); }, Err(error) => self.error=Some(error.to_string()) }}
 if ui.button("Cancel").clicked() || ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)){keep=false;}});
         });
             if keep {
@@ -3839,6 +3946,8 @@ fn review_action_label(task: &Task) -> &'static str {
         Task::Rename { .. } => "Move or rename",
         Task::Trash { .. } => "Move to trash",
         Task::Restore { .. } => "Start restore",
+        Task::RehearseRestore { .. } => "Run recovery rehearsal",
+        Task::DeleteRecoveryCopies { .. } => "Delete undo copies",
         _ => "Queue operation",
     }
 }
@@ -3876,6 +3985,10 @@ fn task_summary(ui: &mut egui::Ui, task: &Task) {
                 "Undo receipt",
                 &plan.transaction().display().to_string(),
             );
+        }
+        Task::DeleteRecoveryCopies { transaction, .. } => {
+            row(ui, "Local undo copies", &transaction.display().to_string());
+            ui.label("Permanently deletes this recovery's originals, incoming copies and receipt. Current settings, staged restores and remote backups remain unchanged. Undo becomes unavailable, including for an interrupted application.");
         }
         Task::UndoRecovery { transaction } => {
             row(ui, "Undo receipt", &transaction.display().to_string());
@@ -3978,6 +4091,11 @@ fn task_summary(ui: &mut egui::Ui, task: &Task) {
             snapshot,
             paths,
             destination,
+        }
+        | Task::RehearseRestore {
+            snapshot,
+            paths,
+            destination,
         } => {
             row(
                 ui,
@@ -4002,10 +4120,14 @@ fn task_summary(ui: &mut egui::Ui, task: &Task) {
                 row(
                     ui,
                     "Example restored location",
-                    &destination
-                        .join(path.trim_start_matches('/'))
-                        .display()
-                        .to_string(),
+                    &if matches!(task, Task::RehearseRestore { .. }) {
+                        destination.join("files")
+                    } else {
+                        destination.clone()
+                    }
+                    .join(path.trim_start_matches('/'))
+                    .display()
+                    .to_string(),
                 );
                 ui.small("Original paths are preserved. Selecting a folder includes its contents.");
             } else {

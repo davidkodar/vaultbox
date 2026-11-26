@@ -80,8 +80,6 @@ Click any screenshot to view it at full size.
   filename index is created.
 - Backup health showing the last successful run, source folders, schedule blockers
   and plans due or overdue for success, based on retained jobs for the current setup.
-- A guided restore test with explicit user confirmation after opening recovered files;
-  confirmation is separate from repository integrity checks and stored with job history.
 - Repository snapshot history, including backups created outside Vaultbox with
   restic, and an in-app snapshot/file browser that does not require a FUSE mount.
 - Restores into a new destination with verification, repository integrity checks,
@@ -91,6 +89,11 @@ Click any screenshot to view it at full size.
 - Live-drive service controls, managed mount setup and cache settings, upload/cache
   monitoring, and optional read-only backup mounts. Backup mounts are unmounted
   before exclusive maintenance; other external repository users still need coordination.
+- **Recovery rehearsal:** check repository access and local space, restore and verify
+  one small file in a private test folder, then record your own content check.
+  Results identify the snapshot and clearly state what was not tested.
+- **Recovery copies:** discover local undo receipts independently of Activity history,
+  review undo, see estimated disk usage, and explicitly delete unneeded copies.
 
 ### Credentials and recovery
 

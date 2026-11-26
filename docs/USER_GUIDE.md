@@ -1041,3 +1041,55 @@ offline launch action. The Reinstall apps tab opens reviewed system installers i
 your terminal; installation success is not inferred from opening the terminal.
 See [Computer recovery](COMPUTER_RECOVERY.md#review-and-apply) for limits and recovery
 steps. This is component recovery, not a whole-OS rollback or automatic database merge.
+
+### Guided recovery rehearsal
+
+Choose **Backups → More → Run a recovery rehearsal**. Load saved backups, select a
+snapshot, and browse to a familiar regular file of at most 100 MiB. Select that one
+file and choose **Review recovery rehearsal**. Review the unique temporary folder,
+then run the exercise. The normal backup-password prompt/keyring flow is used.
+
+Before copying, Vaultbox accesses the exact snapshot, checks that the selection is
+one small regular file, and checks available destination space with 16 MiB headroom.
+This is a point-in-time check, not a disk reservation or quota guarantee. Missing
+restic, wrong credentials, inaccessible storage or failed checks produce a failed
+job; they are never recorded as a passed test.
+
+Restic restores and verifies the selected file beneath `files/` in a private test
+folder. Existing settings are not applied or overwritten. The report separates
+passed checks from untested areas: other files/snapshots, application compatibility,
+OS recovery, saved-login usability and access without this computer's saved
+credentials. Keep an independent copy of the repository password.
+
+Open the restored folder and inspect the file yourself. Only then select **I opened
+the restored file and its contents look correct → Record my restore test**.
+Automatic verification and your confirmation remain distinct. Backup health shows
+the latest rehearsal, its snapshot and status. The latest rehearsal and latest
+successful rehearsal per exact provider setup are retained beyond normal history
+trimming. Changed provider settings do not borrow evidence from the old setup.
+
+Test folders, including interrupted output, remain for inspection. Remove the
+specific test folder yourself afterward; the OS may clear temporary files on reboot.
+A saved result records what was tested at that time, not continued availability of
+the local test copy. This exercise does not certify a whole-computer recovery.
+
+### Manage local recovery copies
+
+Open **Backups → More → Manage recovery copies**. This lists local receipts across
+providers, even when their Activity jobs have been trimmed, with destination, creation
+time, status, selected file count and estimated allocated disk bytes. Directory
+metadata, filesystem compression and shared extents can affect actual reclaimed space.
+Scanning runs in the background; the list refreshes as jobs change.
+
+Choose **Review undo** to restore preserved originals. Undo still refuses later edits.
+Choose **Review deleting copies** only when you no longer need that recovery's undo;
+type **DELETE UNDO COPIES** and confirm. Cleanup removes the originals, incoming
+copies and receipt for that recovery. Current files, staging folders and remote
+backups remain untouched. Deleting copies is irreversible, even if application was
+only partial. These local copies contain plaintext data protected by permissions.
+
+Apply, undo and cleanup share a local lock. Cleanup first marks the directory for
+deletion and retains its receipt until the copy files are gone. After interruption,
+refresh and review remaining cleanup; undo is unavailable once deletion starts.
+Unexpected files, links and unreadable or missing receipts are left for manual
+inspection. A crash during final empty-directory removal can leave an empty folder.

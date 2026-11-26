@@ -248,7 +248,7 @@ impl Runtime<'_> {
         c.args(["--contimeout", "15s", "--timeout", "2m", "--retries", "1"]);
         c
     }
-    fn restic(&self) -> Command {
+    pub(crate) fn restic(&self) -> Command {
         #[allow(unused_mut)]
         let mut c = crate::repository_access::command(self.config, self.password);
         #[cfg(test)]
@@ -342,7 +342,7 @@ fn validate_snapshot(id: &str) -> Result<()> {
     );
     Ok(())
 }
-fn validate_snapshot_path(path: &str) -> Result<()> {
+pub(crate) fn validate_snapshot_path(path: &str) -> Result<()> {
     ensure!(
         path.starts_with('/')
             && !path.contains('\0')
@@ -371,7 +371,9 @@ pub fn validate_local_task(task: &Task) -> Result<()> {
                 "Select an existing local file to upload"
             );
         }
-        Task::Download { destination, .. } | Task::Restore { destination, .. } => {
+        Task::Download { destination, .. }
+        | Task::Restore { destination, .. }
+        | Task::RehearseRestore { destination, .. } => {
             ensure!(
                 destination.is_absolute(),
                 "Choose an absolute destination path"
@@ -548,6 +550,16 @@ pub fn execute(
         c
     };
     match task {
+        Task::DeleteRecoveryCopies {
+            transaction,
+            receipt_hash,
+        } => {
+            let home = std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .context("HOME is unavailable")?;
+            crate::recovery_apply::management::cleanup(&home, transaction, receipt_hash, cancel)?;
+            Ok(Output::Completed("Deleted the reviewed local undo copies. Current files and remote backups were not changed. This recovery can no longer be undone using those copies.".into()))
+        }
         Task::OpenPackageInstaller { manager, package } => {
             let args = crate::recovery_apply::catalog::install_command(manager, package)?;
             let mut child = Command::new("xdg-terminal-exec").args(&args)
@@ -971,13 +983,35 @@ pub fn execute(
             snapshot,
             paths,
             destination,
+        }
+        | Task::RehearseRestore {
+            snapshot,
+            paths,
+            destination,
         } => {
             ensure!(runtime.config.backup_enabled, "Backups are not configured");
             validate_snapshot(snapshot)?;
             for p in paths {
                 validate_snapshot_path(p)?;
             }
+            let rehearsal = matches!(task, Task::RehearseRestore { .. });
+            if rehearsal {
+                notify(Update::Progress(Progress {
+                    phase: Some("Checking recovery readiness".into()),
+                    ..Default::default()
+                }));
+                crate::rehearsal::check(runtime, snapshot, paths, destination, cancel)?;
+                notify(Update::Log("Readiness passed: restic accessed the snapshot with the supplied credential; the selected regular file and destination space were checked. Restoring and verifying next.".into()));
+            }
             fresh_directory(destination)?;
+            // Keep an outer private directory which restic never changes metadata on.
+            let target = if rehearsal {
+                let target = destination.join("files");
+                fresh_directory(&target)?;
+                target
+            } else {
+                destination.clone()
+            };
             let mut c = runtime.restic();
             c.args([
                 "--json",
@@ -988,11 +1022,18 @@ pub fn execute(
                 "never",
                 "--target",
             ])
-            .arg(destination);
+            .arg(&target);
             for p in paths {
                 c.arg("--include").arg(literal_glob(p));
             }
             run(&mut c)?;
+            if rehearsal {
+                crate::rehearsal::verify_output(&target, paths)?;
+                return Ok(Output::Completed(format!(
+                    "Recovery rehearsal passed for snapshot {snapshot}.\nPassed: repository access and credential; selected regular file (at most 100 MiB); destination space at start; restored file contents verified by restic.\nPrivate test folder (recovered paths are under files/): {}\nNot tested: every backup, application compatibility, OS recovery, saved login usability, or access without this computer's saved credentials. Open the recovered file and confirm its contents. Test files are kept until you remove them.",
+                    destination.display()
+                )));
+            }
             Ok(Output::Completed(format!(
                 "Restored and verified file contents in {}. Existing source files were not changed.",
                 destination.display()
@@ -1532,6 +1573,46 @@ mod tests {
             panic!()
         };
         assert_eq!(items.len(), 2);
+        let rehearsal_destination = d.path().join("rehearsal");
+        let rehearsal = Task::RehearseRestore {
+            snapshot: snapshot.clone(),
+            paths: vec![wanted.display().to_string()],
+            destination: rehearsal_destination.clone(),
+        };
+        let Output::Completed(report) = execute(&rehearsal, &runtime, &cancel, |_| {}).unwrap()
+        else {
+            panic!("Missing rehearsal report");
+        };
+        assert!(report.contains("Recovery rehearsal passed") && report.contains("Not tested:"));
+        assert_eq!(
+            std::os::unix::fs::PermissionsExt::mode(
+                &fs::metadata(&rehearsal_destination).unwrap().permissions()
+            ) & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::read_to_string(
+                rehearsal_destination
+                    .join("files")
+                    .join(wanted.strip_prefix("/").unwrap())
+            )
+            .unwrap(),
+            "restore me"
+        );
+        assert!(
+            !rehearsal_destination
+                .join("files")
+                .join(source.strip_prefix("/").unwrap())
+                .join("unselected.txt")
+                .exists()
+        );
+        let bad = Task::RehearseRestore {
+            snapshot: snapshot.clone(),
+            paths: vec![source.display().to_string()],
+            destination: d.path().join("rehearsal-dir"),
+        };
+        assert!(execute(&bad, &runtime, &cancel, |_| {}).is_err());
+        assert!(!d.path().join("rehearsal-dir").exists());
         let destination = d.path().join("restore");
         execute(
             &Task::Restore {

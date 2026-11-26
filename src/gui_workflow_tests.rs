@@ -27,6 +27,9 @@ case " $* " in
     if [ -f "$VAULTBOX_UI_ROOT/fail" ]; then echo 'some files were not backed up: fixture permission denied' >&2; exit 3; fi
     echo '{"message_type":"summary","snapshot_id":"fixture-snapshot","total_files_processed":2,"files_new":2,"files_changed":0,"files_unmodified":0,"total_bytes_processed":100,"data_added":100}'
     exit 0;;
+  *" ls "*)
+    [ "$RESTIC_PASSWORD" = 'fixture-only-secret' ] || exit 12
+    /bin/cat "$VAULTBOX_UI_ROOT/nodes.json"; exit 0;;
   *" snapshots "*)
     [ "$RESTIC_PASSWORD" = 'fixture-only-secret' ] || { echo 'wrong password or no key found' >&2; exit 12; }
     /bin/cat "$VAULTBOX_UI_ROOT/snapshots.json"; exit 0;;
@@ -724,9 +727,11 @@ fn recovered_settings_compare_apply_and_undo_through_real_controls() {
             );
             assert_eq!(plan.selected(), 2);
             assert!(plan.transaction().join("manifest.json").is_file());
-            h.click("Activity");
-            h.click("Apply recovered files");
-            h.click("Review undo recovery…");
+            h.click("Backups");
+            h.click("More");
+            h.click("Manage recovery copies");
+            h.wait_for("Applied · undo copies retained");
+            h.click("Review undo…");
             h.click("Undo recovered files");
             h.wait_state(crate::jobs::State::Succeeded);
             assert_eq!(
@@ -735,6 +740,80 @@ fn recovered_settings_compare_apply_and_undo_through_real_controls() {
             );
             assert!(!root.join("config/demo-app/extra.txt").exists());
             assert!(plan.transaction().join("manifest.json").is_file());
+            h.click("Refresh recovery copies");
+            h.wait_for("Undone · copies retained");
+            h.click("Review deleting copies…");
+            h.click("Delete undo copies");
+            assert!(
+                plan.transaction().exists(),
+                "Cleanup must require its explicit typed confirmation"
+            );
+            h.click("DELETE UNDO COPIES");
+            h.frame(vec![egui::Event::Text("DELETE UNDO COPIES".into())]);
+            h.click("Delete undo copies");
+            h.wait_state(crate::jobs::State::Succeeded);
+            assert!(!plan.transaction().exists());
+            assert_eq!(
+                fs::read_to_string(root.join("config/demo-app/preferences.json")).unwrap(),
+                "current preferences"
+            );
+        },
+    );
+}
+
+#[test]
+fn rehearsal_runs_from_guide_and_records_snapshot_scoped_evidence() {
+    isolated(
+        "gui::workflow_tests::rehearsal_runs_from_guide_and_records_snapshot_scoped_evidence",
+        |root| {
+            let mut h = Harness::new(root, egui::vec2(1440., 1100.));
+            fs::create_dir_all(root.join("staging-fixture")).unwrap();
+            fs::write(root.join("staging-fixture/sample.txt"), "sample content").unwrap();
+            fs::write(root.join("nodes.json"), serde_json::json!({"struct_type":"node","path":"/sample.txt","type":"file","size":14}).to_string()).unwrap();
+            h.click("Backups");
+            h.click("More");
+            h.click("Run a recovery rehearsal…");
+            h.click("Load saved backups");
+            h.unlock();
+            h.wait_state(crate::jobs::State::Succeeded);
+            h.click(&format!(
+                "{} · fixture-computer · aaaaaaaa",
+                crate::design::timestamp("2026-01-01T12:00:00Z")
+            ));
+            h.unlock();
+            h.wait_state(crate::jobs::State::Succeeded);
+            h.click("/sample.txt");
+            h.click("Review recovery rehearsal…");
+            assert!(
+                !h.jobs()
+                    .iter()
+                    .any(|j| matches!(j.task, crate::jobs::Task::RehearseRestore { .. }))
+            );
+            h.click("Run recovery rehearsal");
+            h.unlock();
+            h.wait_state(crate::jobs::State::Succeeded);
+            let job = h.jobs().last().unwrap().clone();
+            assert!(
+                job.detail.contains("Recovery rehearsal passed")
+                    && job.detail.contains("Not tested:")
+            );
+            assert!(job.restore_confirmed.is_none());
+            let (_, paths, destination) = job.task.restored_selection().unwrap();
+            assert_eq!(paths, &["/sample.txt"]);
+            assert_eq!(
+                fs::read_to_string(destination.join("files/sample.txt")).unwrap(),
+                "sample content"
+            );
+            h.click("I opened the restored file and its contents look correct");
+            h.click("Record my restore test");
+            assert!(h.jobs().last().unwrap().restore_confirmed.is_some());
+            let profile = h.app.catalog.profiles[0].clone();
+            let jobs = h.jobs();
+            assert!(crate::backup_health::latest_rehearsal(&jobs, &profile).is_some());
+            let mut changed = profile;
+            changed.config.repository = "other".into();
+            assert!(crate::backup_health::latest_rehearsal(&jobs, &changed).is_none());
+            fs::remove_dir_all(destination).unwrap();
         },
     );
 }

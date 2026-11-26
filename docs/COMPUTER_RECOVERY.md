@@ -237,3 +237,16 @@ repository intact: individual snapshots are not standalone archive files.
 Exclusions and unreadable or changing source files still affect what is recoverable.
 
 See [restic's backup documentation](https://restic.readthedocs.io/en/stable/040_backup.html).
+
+## Rehearse and manage recovery copies
+
+Use **Backups → More → Run a recovery rehearsal** to test repository access and
+restore/verify one selected small file without applying settings. The result and
+user content confirmation are separate and tied to the specific snapshot. This
+is not a full computer recovery acceptance test.
+
+**Backups → More → Manage recovery copies** reads durable local receipts, shows
+disk usage and offers reviewed undo or explicit irreversible cleanup. Current
+files and remote backups are never deleted by undo-copy cleanup. See the
+[User guide](USER_GUIDE.md#guided-recovery-rehearsal) for checks, limits and handling
+interrupted cleanup.

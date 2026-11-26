@@ -15,6 +15,7 @@ use std::{
 };
 
 pub mod catalog;
+pub mod management;
 
 const MAX_FILES: usize = 20_000;
 const MAX_MANIFEST: u64 = 16 * 1024 * 1024;
@@ -582,6 +583,7 @@ pub fn apply(
     mut progress: impl FnMut(Status),
 ) -> Result<String> {
     validate(plan, home)?;
+    let _lock = management::lock(home)?;
     let selected_count = plan.selected();
     if plan.firefox {
         firefox_closed()?;
@@ -717,6 +719,7 @@ pub fn undo(
         transaction.parent() == Some(home.join(".local/state/vaultbox/recovery-undo").as_path()),
         "Select a recovery receipt for this home folder"
     );
+    let _lock = management::lock(home)?;
     let dir = Dir::absolute(transaction)?;
     let mut data = Vec::new();
     dir.file(Path::new("manifest.json"), false).context("No durable undo receipt exists. If preparation was interrupted before creating the receipt, no live files were applied by this transaction")?

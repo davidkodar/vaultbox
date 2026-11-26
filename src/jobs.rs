@@ -11,6 +11,15 @@ use vaultbox::Config;
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Task {
+    RehearseRestore {
+        snapshot: String,
+        paths: Vec<String>,
+        destination: PathBuf,
+    },
+    DeleteRecoveryCopies {
+        transaction: PathBuf,
+        receipt_hash: String,
+    },
     OpenPackageInstaller {
         manager: String,
         package: String,
@@ -100,6 +109,8 @@ pub enum Task {
 impl Task {
     pub fn label(&self) -> &'static str {
         match self {
+            Self::RehearseRestore { .. } => "Recovery rehearsal",
+            Self::DeleteRecoveryCopies { .. } => "Delete recovery undo copies",
             Self::OpenPackageInstaller { .. } => "Open package installer",
             Self::OpenRecoveredFirefox { .. } => "Open recovered Firefox profile",
             Self::ApplyRecovered { .. } => "Apply recovered files",
@@ -124,6 +135,21 @@ impl Task {
             Self::Restore { .. } => "Restore and verify",
         }
     }
+    pub fn restored_selection(&self) -> Option<(&str, &[String], &std::path::Path)> {
+        match self {
+            Self::Restore {
+                snapshot,
+                paths,
+                destination,
+            }
+            | Self::RehearseRestore {
+                snapshot,
+                paths,
+                destination,
+            } => Some((snapshot, paths, destination)),
+            _ => None,
+        }
+    }
     pub fn needs_password(&self) -> bool {
         matches!(
             self,
@@ -137,6 +163,7 @@ impl Task {
                 | Self::FindBackup { .. }
                 | Self::SnapshotFiles { .. }
                 | Self::Restore { .. }
+                | Self::RehearseRestore { .. }
         )
     }
     pub fn read_only(&self) -> bool {
@@ -167,6 +194,9 @@ impl Task {
     }
     pub fn recovery_guidance(&self) -> &'static str {
         match self {
+            Self::DeleteRecoveryCopies { .. } => {
+                "Undo-copy cleanup may be incomplete. Refresh Recovery copies and review any remaining cleanup. Current settings and remote backups are not changed by cleanup."
+            }
             Self::ApplyRecovered { .. } | Self::UndoRecovery { .. } => {
                 "Some local changes may have completed. Close the affected apps, inspect the recovery destination and review Undo recovery in Activity. Never replay apply automatically; preserved receipts and original copies support undo after interruption. Undo refuses to overwrite later edits."
             }
@@ -179,7 +209,7 @@ impl Task {
             Self::Download { .. } => {
                 "Inspect the local destination in Operation details. Partial files are retained. Use a new destination for another download and compare the result before removing partial data."
             }
-            Self::Restore { .. } => {
+            Self::Restore { .. } | Self::RehearseRestore { .. } => {
                 "The destination may contain partial, unverified restored files. Keep it for inspection and restore again into a new folder. Only a successful verified restore confirms completion."
             }
             Self::Rename { .. } | Self::Trash { .. } => {
@@ -333,7 +363,7 @@ impl Journal {
     }
     pub fn save(&mut self, path: &Path) -> Result<()> {
         let mut remove = self.jobs.len().saturating_sub(250);
-        let keep: Vec<bool> = self
+        let mut keep: Vec<bool> = self
             .jobs
             .iter()
             .map(|job| {
@@ -345,6 +375,22 @@ impl Journal {
                 }
             })
             .collect();
+        let mut seen = std::collections::BTreeSet::new();
+        for (index, job) in self.jobs.iter().enumerate().rev() {
+            if matches!(job.task, Task::RehearseRestore { .. }) {
+                let setup = format!(
+                    "{}:{}",
+                    job.provider_id,
+                    serde_json::to_string(&job.config)?
+                );
+                if seen.insert((setup.clone(), false)) {
+                    keep[index] = true;
+                }
+                if job.state == State::Succeeded && seen.insert((setup, true)) {
+                    keep[index] = true;
+                }
+            }
+        }
         #[derive(Serialize)]
         struct SavedJournal {
             version: u32,
@@ -413,6 +459,54 @@ pub fn id() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn rehearsal_results_survive_history_trimming_without_losing_snapshot_scope() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("jobs.json");
+        let profile = vaultbox::catalog::Profile {
+            id: "fixture".into(),
+            config: Config::defaults(d.path()),
+        };
+        let mut runtime = crate::job_runtime::Runtime::new(path.clone());
+        assert!(runtime.enqueue_source(
+            &profile,
+            Task::RehearseRestore {
+                snapshot: "a".repeat(64),
+                paths: vec!["/sample".into()],
+                destination: d.path().join("test")
+            },
+            false
+        ));
+        let mut journal = Journal {
+            version: 1,
+            jobs: vec![],
+        };
+        let mut template = runtime.jobs()[0].clone();
+        template.state = State::Succeeded;
+        template.finished = Some(1);
+        template.restore_confirmed = Some(2);
+        journal.jobs.push(template.clone());
+        let mut failed = template.clone();
+        failed.id = "failed-test".into();
+        failed.state = State::Failed;
+        failed.restore_confirmed = None;
+        failed.finished = Some(3);
+        journal.jobs.push(failed);
+        for i in 0..260 {
+            let mut job = template.clone();
+            job.id = format!("browse-{i}");
+            job.task = Task::Snapshots;
+            job.restore_confirmed = None;
+            journal.jobs.push(job);
+        }
+        journal.save(&path).unwrap();
+        let loaded = Journal::load(&path).unwrap();
+        let report = crate::backup_health::latest_rehearsal(&loaded.jobs, &profile).unwrap();
+        assert_eq!(report.state, State::Failed);
+        let passed =
+            crate::backup_health::latest_confirmed_restore(&loaded.jobs, &profile).unwrap();
+        assert_eq!(passed.task.restored_selection().unwrap().0, "a".repeat(64));
+    }
     #[test]
     fn failed_journal_save_does_not_prune_memory_and_success_keeps_unfinished_jobs() {
         let d = tempfile::tempdir().unwrap();

@@ -42,10 +42,20 @@ pub fn latest_confirmed_restore<'a>(jobs: &'a [Job], p: &Profile) -> Option<&'a 
             j.provider_id == p.id
                 && j.config == p.config
                 && j.state == State::Succeeded
-                && matches!(j.task, Task::Restore { .. })
+                && j.task.restored_selection().is_some()
                 && j.restore_confirmed.is_some()
         })
         .max_by_key(|j| j.restore_confirmed)
+}
+
+pub fn latest_rehearsal<'a>(jobs: &'a [Job], p: &Profile) -> Option<&'a Job> {
+    jobs.iter()
+        .filter(|j| {
+            j.provider_id == p.id
+                && j.config == p.config
+                && matches!(j.task, Task::RehearseRestore { .. })
+        })
+        .max_by_key(|j| j.finished.or(j.started).unwrap_or(j.created))
 }
 
 #[cfg(test)]

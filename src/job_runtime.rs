@@ -74,6 +74,7 @@ pub fn uses_cloud(job: &Job) -> bool {
     !matches!(
         job.task,
         Task::ApplyRecovered { .. }
+            | Task::DeleteRecoveryCopies { .. }
             | Task::UndoRecovery { .. }
             | Task::OpenPackageInstaller { .. }
             | Task::OpenRecoveredFirefox { .. }
@@ -256,7 +257,7 @@ impl Runtime {
                 && j.config == profile.config
                 && j.state == State::Succeeded
                 && j.finished.is_some()
-                && matches!(j.task, Task::Restore { .. })
+                && j.task.restored_selection().is_some()
         }) else {
             return false;
         };
