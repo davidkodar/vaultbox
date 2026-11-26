@@ -427,8 +427,143 @@ impl Workbench {
     }
     pub fn backup_health(&self, ui: &mut egui::Ui, p: &Profile) {
         ui.heading("Backup health");
-        self.backup_overview(ui, p, self.scheduling_paused);
+        let last = crate::backup_health::latest_backup(self.runtime.jobs(), p, true)
+            .and_then(|job| job.finished)
+            .map(history::local_timestamp);
+        let plans: Vec<_> = self
+            .plans
+            .items
+            .iter()
+            .filter(|plan| plan.provider_id == p.id && plan.enabled)
+            .collect();
+        let ready = plans
+            .iter()
+            .filter(|plan| {
+                self.plan_readiness(plan, p, self.scheduling_paused)
+                    == crate::scheduling::Readiness::Ready
+            })
+            .min_by_key(|plan| plan.next_due);
+        let next = ready
+            .map(|plan| {
+                (
+                    if plan.next_due <= history::now() {
+                        "Due now".to_owned()
+                    } else {
+                        history::local_timestamp(plan.next_due)
+                    },
+                    format!("{} · Runs when Vaultbox is available", plan.name),
+                )
+            })
+            .unwrap_or_else(|| {
+                if plans.is_empty() {
+                    (
+                        "Not scheduled".into(),
+                        "Create or enable a backup plan to protect folders automatically.".into(),
+                    )
+                } else {
+                    let plan = plans.iter().min_by_key(|plan| plan.next_due).unwrap();
+                    let readiness = self.plan_readiness(plan, p, self.scheduling_paused);
+                    (
+                        if self.scheduling_paused {
+                            "Schedules paused"
+                        } else {
+                            "Waiting"
+                        }
+                        .into(),
+                        readiness.explanation().into(),
+                    )
+                }
+            });
+        let restored = crate::backup_health::latest_confirmed_restore(self.runtime.jobs(), p)
+            .and_then(|job| job.restore_confirmed)
+            .map(history::local_timestamp);
+        let summaries = [
+            (
+                "Last successful backup",
+                last.clone().unwrap_or_else(|| "Not recorded".into()),
+                if last.is_some() {
+                    "Completed by Vaultbox for this setup."
+                } else {
+                    "Existing CLI backups can be found in Saved backups."
+                }
+                .to_owned(),
+            ),
+            ("Next automatic backup", next.0, next.1),
+            (
+                "Restore test",
+                restored.clone().unwrap_or_else(|| "Not confirmed".into()),
+                if restored.is_some() {
+                    "You confirmed the restored file's contents."
+                } else {
+                    "Restore a small file and check it opens correctly."
+                }
+                .to_owned(),
+            ),
+        ];
+        let card = |ui: &mut egui::Ui, summary: &(&str, String, String)| {
+            egui::Frame::group(ui.style())
+                .inner_margin(12.)
+                .show(ui, |ui| {
+                    ui.set_width((ui.available_width() - 2.).max(0.));
+                    ui.weak(summary.0);
+                    ui.label(egui::RichText::new(&summary.1).strong().size(18.));
+                    ui.small(&summary.2);
+                });
+        };
+        if ui.available_width() >= 760. {
+            ui.columns(3, |columns| {
+                for (column, summary) in columns.iter_mut().zip(&summaries) {
+                    card(column, summary);
+                }
+            });
+        } else {
+            for summary in &summaries {
+                card(ui, summary);
+                ui.add_space(6.);
+            }
+        }
+        let overdue = plans
+            .iter()
+            .filter(|plan| {
+                plan.config == p.config
+                    && crate::backup_health::overdue(plan, self.runtime.jobs(), history::now())
+            })
+            .count();
+        if overdue > 0 {
+            ui.colored_label(
+                ui.visuals().warn_fg_color,
+                format!("{overdue} plan(s) due or overdue for a successful backup."),
+            );
+        }
+        let waiting = plans
+            .iter()
+            .filter(|plan| {
+                self.plan_readiness(plan, p, self.scheduling_paused)
+                    .warning()
+            })
+            .count();
+        if waiting > 0 {
+            ui.colored_label(
+                ui.visuals().warn_fg_color,
+                format!(
+                    "{waiting} backup plan(s) need attention. Open Manage backup plans for details."
+                ),
+            );
+        }
+        if let Some(job) = crate::backup_health::latest_backup(self.runtime.jobs(), p, false)
+            && job.state != State::Succeeded
+        {
+            ui.colored_label(
+                ui.visuals().warn_fg_color,
+                format!(
+                    "Latest backup attempt: {}. Review Activity for details.",
+                    job.state.label()
+                ),
+            );
+        }
+        ui.small("History reflects retained Vaultbox jobs. Scheduled times are targets, not completion guarantees.");
         ui.collapsing("Coverage and schedule details", |ui| {
+            self.backup_overview(ui, p, self.scheduling_paused);
             if let Some(job) = crate::backup_health::latest_backup(self.runtime.jobs(), p, true)
                 && let Task::Backup { folders, .. } = &job.task {
                 ui.strong("Source folders in the last successful run");
