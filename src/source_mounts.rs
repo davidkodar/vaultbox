@@ -65,11 +65,13 @@ fn inspect(folder: &Path, cancel: &AtomicBool) -> Result<Guard> {
     parse(folder, &text)
 }
 pub fn capture(folders: &[PathBuf]) -> Result<Vec<Guard>> {
+    capture_cancellable(folders, &AtomicBool::new(false))
+}
+pub fn capture_cancellable(folders: &[PathBuf], cancel: &AtomicBool) -> Result<Vec<Guard>> {
     ensure!(!folders.is_empty(), "Choose source folders first");
-    let cancel = AtomicBool::new(false);
     folders
         .iter()
-        .map(|folder| inspect(folder, &cancel))
+        .map(|folder| inspect(folder, cancel))
         .collect()
 }
 pub fn coverage(guards: &[Guard], folders: &[PathBuf]) -> Result<()> {

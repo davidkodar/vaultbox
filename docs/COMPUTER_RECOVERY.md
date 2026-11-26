@@ -31,8 +31,18 @@ all applications and credentials can be moved between computers.
    every incomplete result before relying on it.
 6. Keep the restic password, cloud recovery passphrase, SSH passphrases and original
    keyring/browser passwords independently of this computer and this backup.
-7. Prepare the kit, review inventory warnings, then start the encrypted backup.
-8. Verify the snapshot and perform a small restore test.
+7. Keep **Check source drives before backup** enabled. Preparation remembers the
+   UUID, mount location, filesystem type and filesystem root for every selected
+   source and the local kit. Connect drives and inspect their files before preparing:
+   Vaultbox cannot infer that an already-empty mount folder should contain a drive.
+   Missing UUIDs or failed checks stop preparation. Unsupported filesystems require
+   explicitly turning off the check; that choice is recorded in the kit.
+8. Prepare the kit, review inventory warnings, then start the encrypted backup.
+   Filesystem identities are checked again before restic starts. Changed or missing
+   drives keep the queued job waiting; reconnect the expected drive or cancel the job.
+   This does not monitor disconnections during a backup, nested mounts within sources,
+   or prove the filesystem's contents. Inspect backup results and test restoration.
+9. Verify the snapshot and perform a small restore test.
 
 The private local kit contains inventory.json, this guide, and copies of ordinary
 shell and Git configuration files when that option is selected and the files exist. It remains under Vaultbox's state directory

@@ -46,6 +46,7 @@ fn isolated(name: &str, body: impl FnOnce(&Path)) {
     fs::set_permissions(root.join("runtime"), fs::Permissions::from_mode(0o700)).unwrap();
     for tool in [
         "restic",
+        "findmnt",
         "rclone",
         "ssh",
         "systemctl",
@@ -58,6 +59,14 @@ fn isolated(name: &str, body: impl FnOnce(&Path)) {
     ] {
         let script = match tool {
             "restic" => RESTIC,
+            "findmnt" => {
+                r#"#!/bin/sh
+if [ -f "$VAULTBOX_UI_ROOT/findmnt-fail" ]; then echo 'fixture filesystem unavailable' >&2; exit 1; fi
+uuid=fixture-root
+if [ -f "$VAULTBOX_UI_ROOT/wrong-drive" ]; then uuid=fixture-other; fi
+printf '{"filesystems":[{"target":"/","uuid":"%s","fstype":"ext4","fsroot":"/"}]}\n' "$uuid"
+"#
+            }
             "rclone" => {
                 "#!/bin/sh\ncase \" $* \" in *' about '*) echo '{\"total\":1000,\"used\":100,\"free\":900}' ;; *' version '*) echo 'rclone v1.75.2' ;; *) exit 1 ;; esac\n"
             }
@@ -458,6 +467,11 @@ fn computer_recovery_requires_review_and_queues_selected_components_with_exclusi
             h.click(
                 "I have closed the apps being backed up and saved my recovery passwords separately",
             );
+            fs::write(root.join("findmnt-fail"), "fixture").unwrap();
+            h.click("Prepare recovery kit");
+            h.wait_for("Cannot remember source drives");
+            assert!(h.jobs().is_empty());
+            fs::remove_file(root.join("findmnt-fail")).unwrap();
             h.click("Prepare recovery kit");
             h.wait_for("Step 2 of 2");
             assert!(h.jobs().is_empty(), "Preparation must not start a backup");
@@ -468,6 +482,7 @@ fn computer_recovery_requires_review_and_queues_selected_components_with_exclusi
             let crate::jobs::Task::Backup {
                 folders,
                 extra_excludes,
+                source_mounts,
                 tag,
                 ..
             } = &jobs[0].task
@@ -495,9 +510,85 @@ fn computer_recovery_requires_review_and_queues_selected_components_with_exclusi
             );
             assert!(!folders.contains(&root.join(".ssh")), "Keys require opt-in");
             assert!(!extra_excludes.is_empty());
+            let guards = source_mounts
+                .as_ref()
+                .expect("Drive protection defaults on");
+            crate::source_mounts::coverage(guards, folders).unwrap();
+            assert!(guards.iter().all(|guard| guard.uuid == "fixture-root"));
             assert_eq!(tag.as_deref(), Some("vaultbox-computer-recovery"));
             assert!(folders.last().unwrap().join("inventory.json").is_file());
             assert!(folders.last().unwrap().join("RECOVERY.md").is_file());
+            assert!(!root.join("backup-args").exists());
+            assert_eq!(inventory.source_mounts.as_ref(), Some(guards));
+            fs::write(root.join("wrong-drive"), "fixture").unwrap();
+            let runtime = crate::operations::Runtime {
+                config: &jobs[0].config,
+                password: "fixture-only-secret",
+                rclone_config: None,
+            };
+            let error = crate::operations::execute(
+                &jobs[0].task,
+                &runtime,
+                &std::sync::atomic::AtomicBool::new(false),
+                |_| {},
+            )
+            .unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("Source drive unavailable or changed")
+            );
+            assert!(
+                !root.join("backup-args").exists(),
+                "Wrong drive must prevent restic from starting"
+            );
+        },
+    );
+}
+
+#[test]
+fn setup_backup_requires_explicit_opt_out_for_unsupported_source_filesystems() {
+    isolated(
+        "gui::workflow_tests::setup_backup_requires_explicit_opt_out_for_unsupported_source_filesystems",
+        |root| {
+            fs::create_dir_all(root.join(".config")).unwrap();
+            fs::write(root.join("findmnt-fail"), "fixture").unwrap();
+            let mut h = Harness::new(root, egui::vec2(1440., 1100.));
+            h.click("Backups");
+            h.click("More");
+            h.click("Protect this computer…");
+            h.click("Check source drives before backup");
+            h.wait_for("Drive checks are off");
+            h.click(
+                "I have closed the apps being backed up and saved my recovery passwords separately",
+            );
+            h.click("Prepare recovery kit");
+            h.wait_for("Step 2 of 2");
+            h.wait_for("Drive checks off");
+            assert!(h.jobs().is_empty());
+            h.click("Start encrypted computer backup");
+            h.wait_for("Enter your backup password");
+            let jobs = h.jobs();
+            let crate::jobs::Task::Backup {
+                source_mounts,
+                folders,
+                ..
+            } = &jobs[0].task
+            else {
+                panic!("Expected backup");
+            };
+            assert!(source_mounts.is_none());
+            let inventory: crate::computer_recovery::Inventory = serde_json::from_slice(
+                &fs::read(folders.last().unwrap().join("inventory.json")).unwrap(),
+            )
+            .unwrap();
+            assert!(inventory.source_mounts.is_none());
+            assert!(
+                inventory
+                    .notes
+                    .iter()
+                    .any(|n| n.contains("explicitly turned off"))
+            );
             assert!(!root.join("backup-args").exists());
         },
     );

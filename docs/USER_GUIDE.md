@@ -1003,3 +1003,15 @@ component card. Downloads is optional and starts unselected. Detection notices
 identify missing, disabled or unsupported locations and are recorded in the kit.
 Connect external drives and verify their files before continuing. Vaultbox reads
 folder configuration as data; it never sources it into a shell.
+
+### Setup backup source-drive checks
+
+**Protect this computer** enables source-drive checks by default. Preparation records
+filesystem identities for the selected folders and recovery kit in the background.
+The queued backup checks them before starting; a missing or changed drive leaves
+it waiting. Reconnect the expected drive or cancel the job in Activity.
+
+A filesystem without a UUID cannot use this protection. You can explicitly turn
+checks off in the guide; the review and recovery inventory record that choice.
+Connect and inspect the intended drives before preparation. Checks do not monitor
+mid-backup disconnections or nested mounts, so still review the result and test a restore.

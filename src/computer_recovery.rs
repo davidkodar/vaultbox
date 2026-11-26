@@ -1,5 +1,5 @@
 //! Reviewed user-environment recovery; never reinstalls packages or applies settings.
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use eframe::egui;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -136,6 +136,8 @@ pub struct Inventory {
     pub extra_excludes: Vec<String>,
     pub configured_excludes: String,
     pub shell_configuration: bool,
+    #[serde(default)]
+    pub source_mounts: Option<Vec<crate::source_mounts::Guard>>,
     pub packages: Vec<PackageList>,
     pub notes: Vec<String>,
 }
@@ -167,6 +169,7 @@ struct Selection {
     sources: Vec<PathBuf>,
     excludes: Vec<String>,
     include_shell: bool,
+    protect_drives: bool,
     discovery_notes: Vec<String>,
 }
 fn prepare(
@@ -180,6 +183,7 @@ fn prepare(
         sources,
         excludes,
         include_shell,
+        protect_drives,
         discovery_notes,
     } = selection;
     ensure!(
@@ -201,13 +205,22 @@ fn prepare(
         os_release: fs::read_to_string("/etc/os-release").unwrap_or_else(|_| "Unavailable".into()),
         desktop: std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default(),
         omarchy_detected: home.join(".config/omarchy").is_dir(),
-        sources,
+        sources: sources.clone(),
         extra_excludes: excludes,
         configured_excludes: fs::read_to_string(configured_excludes)?,
         shell_configuration: include_shell,
+        source_mounts: if protect_drives {
+            Some(crate::source_mounts::capture_cancellable(&sources, cancel)
+                .context("Cannot remember source drives. Reconnect the intended drives and retry. If this filesystem has no UUID, explicitly turn off drive checks to continue without them")?)
+        } else {
+            None
+        },
         packages: vec![],
         notes: discovery_notes,
     };
+    if !protect_drives {
+        inventory.notes.push("Source-drive checks were explicitly turned off. Directory existence does not prove the expected drive is connected.".into());
+    }
     for (tool, args) in [
         ("pacman", vec!["-Q"]),
         ("pacman", vec!["-Qqe"]),
@@ -257,6 +270,10 @@ fn prepare(
         .prefix("computer-")
         .tempdir_in(state)?;
     fs::set_permissions(kit.path(), fs::Permissions::from_mode(0o700))?;
+    if let Some(guards) = &mut inventory.source_mounts {
+        guards.extend(crate::source_mounts::capture_cancellable(&[kit.path().into()], cancel)
+            .context("Cannot identify the recovery kit's filesystem. Choose UUID-backed storage or explicitly turn off drive checks")?);
+    }
     // Shell files are copied into the kit because normal backup sources are folders.
     let shell = kit.path().join("shell-files");
     fs::DirBuilder::new().mode(0o700).create(&shell)?;
@@ -291,7 +308,12 @@ fn prepare(
 
 pub enum Outcome {
     Cancel,
-    Backup(Vec<PathBuf>, Vec<String>, String),
+    Backup(
+        Vec<PathBuf>,
+        Vec<String>,
+        String,
+        Option<Vec<crate::source_mounts::Guard>>,
+    ),
     Browse,
 }
 pub struct Wizard {
@@ -302,6 +324,7 @@ pub struct Wizard {
     extra_excludes: Vec<String>,
     omit_disposable: bool,
     include_shell: bool,
+    protect_drives: bool,
     acknowledged: bool,
     restore: bool,
     stage: usize,
@@ -348,6 +371,7 @@ impl Wizard {
             home,
             omit_disposable: true,
             include_shell: true,
+            protect_drives: true,
             acknowledged: false,
             restore,
             stage: 0,
@@ -439,6 +463,9 @@ impl Wizard {
                                 for note in &self.discovery_notes { ui.colored_label(ui.visuals().warn_fg_color, note); }
                             });
                     }
+                    ui.checkbox(&mut self.protect_drives, "Check source drives before backup");
+                    ui.small("Remember filesystem identities during preparation and recheck before backup. Connect your drives and inspect their files first. Requires local filesystems with UUIDs; does not monitor disconnections during backup.");
+                    if !self.protect_drives { ui.colored_label(ui.visuals().warn_fg_color, "Drive checks are off. An empty mount folder can be mistaken for your files."); }
                     ui.checkbox(&mut self.include_shell, "Include shell startup and Git configuration files");
                     ui.checkbox(&mut self.omit_disposable, "Skip known caches and trash");
                     ui.collapsing("Review exclusion rules", |ui| {
@@ -452,12 +479,13 @@ impl Wizard {
                     });
                     if self.busy() { ui.horizontal(|ui| { ui.spinner(); ui.label("Preparing app inventory and recovery guide…"); }); }
                     if ui.add_enabled(!self.busy() && self.acknowledged && self.components.iter().any(|c| c.selected), egui::Button::new("Prepare recovery kit")).clicked() {
+                        self.error = None;
                         let home = self.home.clone();
                         let state = std::env::var_os("XDG_STATE_HOME").map(PathBuf::from).unwrap_or_else(|| home.join(".local/state")).join("vaultbox/recovery-kits");
                         let sources = self.components.iter().filter(|c| c.selected).flat_map(|c| c.paths.clone()).collect();
                         let excludes = if self.omit_disposable { self.extra_excludes.clone() } else { vec![] };
                         let configured = self.profile.config.excludes.clone();
-                        let selection = Selection { sources, excludes, include_shell: self.include_shell, discovery_notes: self.discovery_notes.clone() };
+                        let selection = Selection { sources, excludes, include_shell: self.include_shell, protect_drives: self.protect_drives, discovery_notes: self.discovery_notes.clone() };
                         let cancel = self.cancel.clone();
                         let (tx, rx) = mpsc::channel(); self.worker = Some(rx);
                         std::thread::spawn(move || { let _ = tx.send(prepare(&home, &state, selection, &configured, &cancel).map_err(|e| format!("{e:#}"))); });
@@ -468,6 +496,7 @@ impl Wizard {
                     ui.small(format!("Private local kit: {}", kit.display()));
                     if let Ok(text) = fs::read(kit.join("inventory.json")) && let Ok(inventory) = serde_json::from_slice::<Inventory>(&text) {
                         ui.label(format!("{} source folders · {} package inventories", inventory.sources.len(), inventory.packages.len()));
+                        ui.label(if inventory.source_mounts.is_some() { "Drive checks enabled · expected filesystems will be verified before backup" } else { "Drive checks off · filesystem identities will not be verified" });
                         for note in inventory.notes { ui.colored_label(ui.visuals().warn_fg_color, note); }
                     }
                     ui.label("This queues one backup. The kit stays on this computer if the job fails or is cancelled. Verify the resulting snapshot and restore a small file afterwards.");
@@ -475,7 +504,7 @@ impl Wizard {
                         let mut paths: Vec<_> = self.components.iter().filter(|c| c.selected).flat_map(|c| c.paths.clone()).collect();
                         paths.push(kit.clone());
                         match fs::read(kit.join("inventory.json")).ok().and_then(|bytes| serde_json::from_slice::<Inventory>(&bytes).ok()) {
-                            Some(inventory) => result = Some(Outcome::Backup(paths, inventory.extra_excludes, inventory.configured_excludes)),
+                            Some(inventory) => result = Some(Outcome::Backup(paths, inventory.extra_excludes, inventory.configured_excludes, inventory.source_mounts)),
                             None => self.error = Some("Recovery inventory could not be read. Close this guide and prepare a new kit before backing up.".into()),
                         }
                     }
@@ -512,6 +541,7 @@ mod tests {
                 sources: vec![source.clone()],
                 excludes: vec!["fixture-cache".into()],
                 include_shell: true,
+                protect_drives: false,
                 discovery_notes: vec!["Fixture missing folder notice".into()],
             },
             &excludes,
@@ -553,6 +583,7 @@ mod tests {
                 sources: inventory.sources.clone(),
                 excludes: vec![],
                 include_shell: false,
+                protect_drives: false,
                 discovery_notes: vec![],
             },
             &excludes,
@@ -569,6 +600,7 @@ mod tests {
                 sources: vec![linked],
                 excludes: vec![],
                 include_shell: false,
+                protect_drives: false,
                 discovery_notes: vec![],
             },
             &excludes,
@@ -584,6 +616,7 @@ mod tests {
                 sources: inventory.sources,
                 excludes: vec![],
                 include_shell: false,
+                protect_drives: false,
                 discovery_notes: vec![],
             },
             &excludes,

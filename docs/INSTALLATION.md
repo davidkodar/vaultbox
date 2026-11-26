@@ -21,7 +21,7 @@ Install the tools needed for your workflows using your distribution's package ma
 | `restic` 0.17.1 or newer | Backup repositories, snapshots, verified restores, retention and checks |
 | `ssh` | Existing SSH/SFTP setup and Hetzner capacity checks |
 | `mountpoint` | Mount-state inspection |
-| `findmnt` (util-linux), with JSON and UUID output | Optional source-drive protection for backup plans |
+| `findmnt` (util-linux), with JSON and UUID output | Source-drive protection for backup plans and computer setup backups (enabled by default in the setup guide) |
 | `fusermount` (FUSE 2) | Restic snapshot mount cleanup |
 | `fusermount3` / FUSE support | Rclone mounts where required by the installed rclone build |
 | `systemctl --user` | User mount services; a running user systemd manager is required |

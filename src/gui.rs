@@ -2878,6 +2878,7 @@ impl Gui {
                     folders,
                     extra_excludes,
                     expected_excludes,
+                    source_mounts,
                 )) => {
                     if self.workbench.enqueue(
                         &wizard.profile,
@@ -2886,7 +2887,7 @@ impl Gui {
                             expected_excludes: Some(expected_excludes),
                             folders,
                             tag: Some(crate::computer_recovery::SNAPSHOT_TAG.into()),
-                            source_mounts: None,
+                            source_mounts,
                             wait_for_network: true,
                         },
                     ) {
