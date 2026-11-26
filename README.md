@@ -69,6 +69,13 @@ Click any screenshot to view it at full size.
 - Restic backups of selected folders with live progress, current-file information
   when reported by restic, completion summaries, and editable exclusion patterns.
 - Named backup plans with opt-in interval scheduling while Vaultbox is running.
+- Guided computer-setup backups: review desktop settings, app data, Firefox profiles,
+  optional private keys and personal files, with explicit cache exclusions, a private
+  package inventory and a staged recovery guide. This is not an OS image or automatic
+  desktop reinstallation; see [Computer recovery](docs/COMPUTER_RECOVERY.md).
+- Filename search across backup snapshots, with literal text matching, version/date
+  selection and reviewed restores. Search results remain in memory; no persistent
+  filename index is created.
 - Backup health showing the last successful run, source folders, schedule blockers
   and plans due or overdue for success, based on retained jobs for the current setup.
 - A guided restore test with explicit user confirmation after opening recovered files;

@@ -21,6 +21,11 @@ pub enum Task {
         preview: crate::retention::Preview,
     },
     Backup {
+        /// Explicit extra exclusions reviewed for this one-off backup.
+        #[serde(default)]
+        extra_excludes: Vec<String>,
+        #[serde(default)]
+        expected_excludes: Option<String>,
         #[serde(default)]
         source_mounts: Option<Vec<crate::source_mounts::Guard>>,
         #[serde(default = "crate::plans::wait_for_network_default")]
@@ -66,6 +71,9 @@ pub enum Task {
         is_dir: bool,
     },
     Snapshots,
+    FindBackup {
+        query: String,
+    },
     SnapshotFiles {
         snapshot: String,
         directory: String,
@@ -94,6 +102,7 @@ impl Task {
             Self::Rename { .. } => "Move or rename",
             Self::Trash { .. } => "Move to Vaultbox trash",
             Self::Snapshots => "Load snapshots",
+            Self::FindBackup { .. } => "Find backed-up files",
             Self::SnapshotFiles { .. } => "Browse snapshot",
             Self::Restore { .. } => "Restore and verify",
         }
@@ -108,6 +117,7 @@ impl Task {
                 | Self::Check { .. }
                 | Self::RetentionPreview { .. }
                 | Self::Snapshots
+                | Self::FindBackup { .. }
                 | Self::SnapshotFiles { .. }
                 | Self::Restore { .. }
         )
@@ -121,6 +131,7 @@ impl Task {
                 | Self::Analyze { .. }
                 | Self::List { .. }
                 | Self::Snapshots
+                | Self::FindBackup { .. }
                 | Self::SnapshotFiles { .. }
         )
     }
@@ -133,6 +144,7 @@ impl Task {
                 | Self::Analyze { .. }
                 | Self::List { .. }
                 | Self::Snapshots
+                | Self::FindBackup { .. }
                 | Self::SnapshotFiles { .. }
         )
     }
@@ -418,6 +430,8 @@ mod tests {
             provider_name: "Fixture".into(),
             config: Config::defaults(d.path()),
             task: Task::Backup {
+                extra_excludes: Vec::new(),
+                expected_excludes: None,
                 wait_for_network: true,
                 source_mounts: None,
                 folders: vec![d.path().into()],
@@ -479,6 +493,8 @@ mod tests {
                 is_dir: false,
             },
             Task::Backup {
+                extra_excludes: Vec::new(),
+                expected_excludes: None,
                 wait_for_network: true,
                 source_mounts: None,
                 folders: vec!["/tmp/source".into()],

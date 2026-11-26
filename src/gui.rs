@@ -476,6 +476,7 @@ pub(crate) struct Gui {
     guide_goal: crate::getting_started::Goal,
     backup_section: usize,
     backup_review: Option<(Profile, Vec<PathBuf>)>,
+    computer_recovery: Option<crate::computer_recovery::Wizard>,
     backup_focus_progress: bool,
     backup_focus_sources: bool,
     settings_section: usize,
@@ -781,6 +782,7 @@ impl Gui {
             guide_goal: Default::default(),
             backup_section: 2,
             backup_review: None,
+            computer_recovery: None,
             backup_focus_progress: false,
             backup_focus_sources: false,
             settings_section: 0,
@@ -1364,6 +1366,23 @@ impl Gui {
                 ui.selectable_value(&mut self.backup_section, index, label);
             }
             ui.menu_button("More", |ui| {
+                if ui.button("Protect this computer…").clicked() {
+                    self.computer_recovery = Some(crate::computer_recovery::Wizard::new(
+                        profile.clone(),
+                        PathBuf::from(std::env::var_os("HOME").unwrap_or_default()),
+                        false,
+                    ));
+                    ui.close_menu();
+                }
+                if ui.button("Recover computer setup…").clicked() {
+                    self.computer_recovery = Some(crate::computer_recovery::Wizard::new(
+                        profile.clone(),
+                        PathBuf::from(std::env::var_os("HOME").unwrap_or_default()),
+                        true,
+                    ));
+                    ui.close_menu();
+                }
+
                 if ui.button("Repository maintenance").clicked() {
                     self.backup_section = 3;
                     ui.close_menu();
@@ -2230,8 +2249,31 @@ impl Gui {
     fn getting_started(&mut self, ui: &mut egui::Ui) {
         Self::heading(ui, "Getting started", "Your storage, at your own pace.");
         use crate::getting_started::Action as GuideAction;
-        match crate::getting_started::show(ui, &mut self.guide_goal, crate::cloud_store::enabled())
-        {
+        let profile = self
+            .catalog
+            .profiles
+            .iter()
+            .find(|p| p.id == self.catalog.active)
+            .unwrap()
+            .clone();
+        let evidence = self.workbench.setup_evidence(&profile);
+        match crate::getting_started::show(
+            ui,
+            &mut self.guide_goal,
+            crate::cloud_store::enabled(),
+            &evidence,
+        ) {
+            Some(action @ (GuideAction::Computer | GuideAction::RecoverComputer)) => {
+                if profile.config.backup_enabled {
+                    self.computer_recovery = Some(crate::computer_recovery::Wizard::new(
+                        profile,
+                        PathBuf::from(std::env::var_os("HOME").unwrap_or_default()),
+                        matches!(action, GuideAction::RecoverComputer),
+                    ));
+                } else {
+                    self.page = 7;
+                }
+            }
             Some(GuideAction::Credentials) => {
                 self.page = 6;
                 self.settings_section = 5;
@@ -2828,6 +2870,37 @@ impl Gui {
     fn modals(&mut self, ctx: &egui::Context) {
         if self.quit {
             self.backup_review = None;
+            self.computer_recovery = None;
+        }
+        if let Some(mut wizard) = self.computer_recovery.take() {
+            match wizard.show(ctx) {
+                Some(crate::computer_recovery::Outcome::Backup(
+                    folders,
+                    extra_excludes,
+                    expected_excludes,
+                )) => {
+                    if self.workbench.enqueue(
+                        &wizard.profile,
+                        crate::jobs::Task::Backup {
+                            extra_excludes,
+                            expected_excludes: Some(expected_excludes),
+                            folders,
+                            tag: Some("vaultbox-computer-recovery".into()),
+                            source_mounts: None,
+                            wait_for_network: true,
+                        },
+                    ) {
+                        self.backup_focus_progress = true;
+                        self.page = 2;
+                    }
+                }
+                Some(crate::computer_recovery::Outcome::Browse) => {
+                    self.page = 2;
+                    self.backup_section = 2;
+                }
+                Some(crate::computer_recovery::Outcome::Cancel) => {}
+                None => self.computer_recovery = Some(wizard),
+            }
         }
         if let Some((profile, folders)) = self.backup_review.take() {
             match crate::backup_review::show(ctx, &profile, &folders) {
@@ -2835,6 +2908,8 @@ impl Gui {
                     if self.workbench.enqueue(
                         &profile,
                         crate::jobs::Task::Backup {
+                            extra_excludes: Vec::new(),
+                            expected_excludes: None,
                             folders,
                             tag: None,
                             wait_for_network: true,
@@ -3079,7 +3154,7 @@ fn mount_label(m: Option<bool>) -> &'static str {
 }
 impl Gui {
     fn has_open_setup(&self) -> bool {
-        self.backup_review.is_some()
+        (self.backup_review.is_some() || self.computer_recovery.is_some())
             || self.workbench.has_drafts()
             || self.editor.is_some()
             || self.wizard.is_some()
@@ -3226,7 +3301,7 @@ impl Gui {
             ctx,
             self.legacy_permit.is_some()
                 || self.pending.is_some()
-                || self.backup_review.is_some()
+                || (self.backup_review.is_some() || self.computer_recovery.is_some())
                 || self.quit
                 || self.cloud_credentials.busy(),
         );
@@ -3438,7 +3513,7 @@ impl Gui {
             ctx.request_repaint_after(Duration::from_millis(100));
             return;
         }
-        let modal = self.backup_review.is_some()
+        let modal = (self.backup_review.is_some() || self.computer_recovery.is_some())
             || self.workbench.has_drafts()
             || self.mount_setup.is_some()
             || self.provision.is_some()

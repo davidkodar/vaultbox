@@ -815,6 +815,8 @@ mod tests {
         runtime.enqueue_source(
             &profile,
             Task::Backup {
+                extra_excludes: Vec::new(),
+                expected_excludes: None,
                 folders: vec![d.path().into()],
                 tag: None,
                 source_mounts: None,
@@ -853,6 +855,8 @@ mod tests {
         runtime.enqueue_source(
             &profile,
             Task::Backup {
+                extra_excludes: Vec::new(),
+                expected_excludes: None,
                 folders: vec![d.path().into()],
                 tag: Some("fixture-plan".into()),
                 wait_for_network: true,
@@ -892,6 +896,8 @@ mod tests {
         assert!(runtime.enqueue_source(
             &profile,
             Task::Backup {
+                extra_excludes: Vec::new(),
+                expected_excludes: None,
                 wait_for_network: true,
                 source_mounts: None,
                 folders: vec![d.path().into()],

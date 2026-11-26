@@ -960,3 +960,29 @@ Activity distinguishes **Queued** work from **Waiting** work with an unmet
 prerequisite. Waiting rows use an amber status badge and show the reason directly,
 including backup-password requests. Expand a row for queued, started and finished
 times; duration measures execution, not time spent in the queue.
+
+## Computer setup recovery
+
+Use **Getting started → Protect this computer**, or **Backups → More → Protect
+this computer**. Review the detected components and exclusions, close affected
+apps and keep recovery passwords separately. Preparing a private recovery kit does
+not start a backup; the next step explicitly queues the encrypted backup.
+**Backups → More → Recover computer setup** opens the staged recovery guide.
+See [Computer recovery](COMPUTER_RECOVERY.md) for scope, credentials, package
+inventories and instructions after reinstalling Linux.
+
+## Find a file across backups
+
+In Saved backups, expand **Find a file across saved backups**. Enter 2–200
+characters from a filename. Matching ignores case and treats characters such as
+brackets and asterisks literally. It searches filenames, not file contents, using
+restic's current repository/environment filters. It can take time on large
+repositories; cancel from Activity. At most 1,000 matches are displayed. Refine the
+query if results are truncated; oversized tool responses fail instead of being
+silently accepted as a complete index.
+
+**Select for restore** chooses that exact snapshot and path, replacing the previous
+restore selection. It opens the corresponding backup folder without restoring
+anything. Choose a new destination and review the restore as usual. Deleted or
+inaccessible snapshots can still fail at restore time. Search results are kept in
+memory; the normal private job journal retains the query and operation metadata.

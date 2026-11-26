@@ -145,3 +145,36 @@ Optional desktop-keyring integration requires `secret-tool` (the libsecret tools
 package on your distribution) and an active Secret Service provider, such as
 GNOME Keyring or KDE Wallet with Secret Service enabled. Without it, temporary
 session unlock and private password files remain available.
+
+## Binary release packages
+
+Maintainers can package a built release without including source checkouts, local
+configuration or credentials:
+
+```sh
+cargo build --release --locked
+python3 bin/package-release.py --version 0.2.0 --arch x86_64
+```
+
+Use `aarch64` only with a native or cross-built AArch64 executable. Packaging checks
+the ELF architecture and uses an explicit product-file allowlist. Archives have
+fixed metadata and deterministic gzip headers; the same inputs produce the same
+archive. Each archive has an accompanying SHA256 file. Checksums detect a changed
+download; they are not a substitute for trusting the release source.
+
+After downloading a trusted package and checksum into the same directory:
+
+```sh
+sha256sum -c vaultbox-VERSION-x86_64-linux.tar.gz.sha256
+tar -xzf vaultbox-VERSION-x86_64-linux.tar.gz
+cd vaultbox-VERSION-x86_64-linux
+./install
+```
+
+Replace VERSION with the release version. Installation uses Python 3, requires no
+Rust compiler or sudo, and keeps the previous executable for `./install --rollback`.
+Runtime tools such as restic/rclone and compatible graphics/system libraries must
+still be installed. These are dynamically linked Linux binaries; package creation
+on one distribution does not validate every other distribution. A clean build and
+cross-distribution smoke testing are required before advertising broad support.
+No release is published automatically by the packaging script.

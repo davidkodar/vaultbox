@@ -183,6 +183,8 @@ pub fn dispatch_due(
         if !jobs.enqueue_source(
             profile,
             Task::Backup {
+                extra_excludes: Vec::new(),
+                expected_excludes: None,
                 wait_for_network: plan.wait_for_network,
                 source_mounts: plan.source_mounts.clone(),
                 folders: plan.folders.clone(),
@@ -693,6 +695,8 @@ mod tests {
         jobs.enqueue_source(
             &profile,
             Task::Backup {
+                extra_excludes: Vec::new(),
+                expected_excludes: None,
                 wait_for_network: true,
                 source_mounts: None,
                 folders: vec![d.path().into()],

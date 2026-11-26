@@ -424,3 +424,57 @@ fn overview_distinguishes_provider_files_and_opens_backup_setup_without_jobs() {
         },
     );
 }
+
+#[test]
+fn computer_recovery_requires_review_and_queues_selected_components_with_exclusions() {
+    isolated(
+        "gui::workflow_tests::computer_recovery_requires_review_and_queues_selected_components_with_exclusions",
+        |root| {
+            fs::create_dir_all(root.join(".config/omarchy")).unwrap();
+            fs::create_dir_all(root.join(".mozilla/firefox")).unwrap();
+            fs::create_dir_all(root.join(".ssh")).unwrap();
+            let mut h = Harness::new(root, egui::vec2(1440., 1100.));
+            h.click("Backups");
+            h.click("More");
+            h.click("Recover computer setup…");
+            h.wait_for("Bring your setup back");
+            assert!(h.jobs().is_empty());
+            h.click("Browse saved backups");
+            assert!(h.app.computer_recovery.is_none());
+            assert_eq!(h.app.backup_section, 2);
+            h.click("More");
+            h.click("Protect this computer…");
+            h.wait_for("Step 1 of 2");
+            h.click("Prepare recovery kit");
+            assert!(h.jobs().is_empty());
+            h.wait_for("Step 1 of 2");
+            h.click(
+                "I have closed the apps being backed up and saved my recovery passwords separately",
+            );
+            h.click("Prepare recovery kit");
+            h.wait_for("Step 2 of 2");
+            assert!(h.jobs().is_empty(), "Preparation must not start a backup");
+            h.click("Start encrypted computer backup");
+            h.wait_for("Enter your backup password");
+            let jobs = h.jobs();
+            assert_eq!(jobs.len(), 1);
+            let crate::jobs::Task::Backup {
+                folders,
+                extra_excludes,
+                tag,
+                ..
+            } = &jobs[0].task
+            else {
+                panic!("Expected backup")
+            };
+            assert!(folders.contains(&root.join(".config")));
+            assert!(folders.contains(&root.join(".mozilla")));
+            assert!(!folders.contains(&root.join(".ssh")), "Keys require opt-in");
+            assert!(!extra_excludes.is_empty());
+            assert_eq!(tag.as_deref(), Some("vaultbox-computer-recovery"));
+            assert!(folders.last().unwrap().join("inventory.json").is_file());
+            assert!(folders.last().unwrap().join("RECOVERY.md").is_file());
+            assert!(!root.join("backup-args").exists());
+        },
+    );
+}

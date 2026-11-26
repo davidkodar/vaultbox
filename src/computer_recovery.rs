@@ -1,0 +1,573 @@
+//! Reviewed user-environment recovery; never reinstalls packages or applies settings.
+use anyhow::{Result, ensure};
+use eframe::egui;
+use serde::{Deserialize, Serialize};
+use std::{
+    fs,
+    io::Write,
+    os::unix::fs::{DirBuilderExt, PermissionsExt},
+    path::{Path, PathBuf},
+    process::Command,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver},
+    },
+    time::Duration,
+};
+use vaultbox::catalog::Profile;
+
+const GUIDE: &str = include_str!("../docs/COMPUTER_RECOVERY.md");
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Component {
+    pub name: String,
+    pub description: String,
+    pub paths: Vec<PathBuf>,
+    pub selected: bool,
+}
+fn existing(home: &Path, paths: &[&str]) -> Vec<PathBuf> {
+    paths
+        .iter()
+        .map(|p| home.join(p))
+        .filter(|p| p.is_dir())
+        .collect()
+}
+pub fn components(home: &Path) -> Vec<Component> {
+    [
+        ("Desktop and app settings", "User configuration, including Omarchy/Hyprland, KDE or GNOME settings when present. May contain account secrets.", vec![".config"], true),
+        ("App data and desktop keyrings", "Themes, app databases, local application data and keyring files. Can be large; a keyring may still need its original password.", vec![".local/share"], true),
+        ("Firefox profiles", "Bookmarks, history, extensions and saved logins together. Close Firefox before backing up or restoring. Keep your Primary Password separately.", vec![".mozilla", ".var/app/org.mozilla.firefox/.mozilla", "snap/firefox/common/.mozilla"], true),
+        ("Other Flatpak app data", "Sandboxed apps' settings and data. Downloaded cache files are excluded. May overlap Firefox; restic deduplicates repeated data.", vec![".var/app"], false),
+        ("SSH and GPG keys", "Private identities, trust databases and agent configuration. Keep key passphrases separately; hardware-held private keys are not copied.", vec![".ssh", ".gnupg"], false),
+        ("Personal files", "Documents, Pictures, Music, Videos and Desktop folders at their conventional home locations. Add custom locations in Backup settings.", vec!["Documents", "Pictures", "Music", "Videos", "Desktop"], true),
+    ].into_iter().filter_map(|(name, description, paths, selected)| {
+        let paths = existing(home, &paths);
+        (!paths.is_empty()).then(|| Component { name: name.into(), description: description.into(), paths, selected })
+    }).collect()
+}
+fn session_components(home: &Path) -> Vec<Component> {
+    let mut result = components(home);
+    for (variable, name, description) in [
+        (
+            "XDG_CONFIG_HOME",
+            "Desktop and app settings",
+            "User configuration in the current XDG_CONFIG_HOME location; may contain account secrets.",
+        ),
+        (
+            "XDG_DATA_HOME",
+            "App data and desktop keyrings",
+            "Application data in the current XDG_DATA_HOME location; may contain secrets and large databases.",
+        ),
+    ] {
+        let Some(path) = std::env::var_os(variable)
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute() && p.is_dir())
+        else {
+            continue;
+        };
+        if let Some(component) = result.iter_mut().find(|c| c.name == name) {
+            if !component.paths.contains(&path) {
+                component.paths.push(path);
+            }
+        } else {
+            result.push(Component {
+                name: name.into(),
+                description: description.into(),
+                paths: vec![path],
+                selected: true,
+            });
+        }
+    }
+    result
+}
+
+/// Target known disposable locations. Never exclude generic 'data' or 'backup' folders.
+pub fn exclusions(home: &Path) -> Vec<String> {
+    [
+        ".cache",
+        ".local/share/Trash",
+        ".var/app/*/cache",
+        ".config/google-chrome/*/Cache",
+        ".config/google-chrome/*/Code Cache",
+        ".config/chromium/*/Cache",
+        ".config/chromium/*/Code Cache",
+        ".config/BraveSoftware/Brave-Browser/*/Cache",
+        ".config/Code/Cache",
+        ".config/Code/CachedData",
+        ".config/Code/GPUCache",
+    ]
+    .into_iter()
+    .map(|p| home.join(p).display().to_string())
+    .collect()
+}
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Inventory {
+    pub format_version: u32,
+    pub created: u64,
+    pub original_home: PathBuf,
+    pub os_release: String,
+    pub desktop: String,
+    pub omarchy_detected: bool,
+    pub sources: Vec<PathBuf>,
+    pub extra_excludes: Vec<String>,
+    pub configured_excludes: String,
+    pub shell_configuration: bool,
+    pub packages: Vec<PackageList>,
+    pub notes: Vec<String>,
+}
+#[derive(Debug, Serialize, Deserialize)]
+pub struct PackageList {
+    pub tool: String,
+    pub output: String,
+}
+fn available(name: &str) -> bool {
+    std::env::var_os("PATH").is_some_and(|v| {
+        std::env::split_paths(&v).any(|p| {
+            fs::metadata(p.join(name))
+                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        })
+    })
+}
+fn private_file(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    Ok(())
+}
+fn prepare(
+    home: &Path,
+    state: &Path,
+    sources: Vec<PathBuf>,
+    excludes: Vec<String>,
+    configured_excludes: &Path,
+    include_shell: bool,
+    cancel: &AtomicBool,
+) -> Result<PathBuf> {
+    ensure!(
+        home.is_absolute() && !sources.is_empty(),
+        "Select at least one component"
+    );
+    for source in &sources {
+        ensure!(
+            !fs::symlink_metadata(source)?.file_type().is_symlink(),
+            "{} is a symbolic link. Select its actual folder in Backup settings so its contents are protected.",
+            source.display()
+        );
+    }
+    vaultbox::backup_sources::validate(&sources, configured_excludes)?;
+    let mut inventory = Inventory {
+        format_version: 1,
+        created: crate::history::now(),
+        original_home: home.into(),
+        os_release: fs::read_to_string("/etc/os-release").unwrap_or_else(|_| "Unavailable".into()),
+        desktop: std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default(),
+        omarchy_detected: home.join(".config/omarchy").is_dir(),
+        sources,
+        extra_excludes: excludes,
+        configured_excludes: fs::read_to_string(configured_excludes)?,
+        shell_configuration: include_shell,
+        packages: vec![],
+        notes: vec![],
+    };
+    for (tool, args) in [
+        ("pacman", vec!["-Q"]),
+        ("pacman", vec!["-Qqe"]),
+        ("pacman", vec!["-Qqm"]),
+        (
+            "rpm",
+            vec!["-qa", "--qf", "%{NAME} %{VERSION}-%{RELEASE}.%{ARCH}\n"],
+        ),
+        (
+            "dpkg-query",
+            vec!["-W", "-f=${binary:Package} ${Version}\n"],
+        ),
+        ("apt-mark", vec!["showmanual"]),
+        (
+            "flatpak",
+            vec![
+                "list",
+                "--app",
+                "--columns=application,branch,origin,installation",
+            ],
+        ),
+    ] {
+        ensure!(!cancel.load(Ordering::Relaxed), "Preparation cancelled");
+        if available(tool) {
+            match crate::process::capture(Command::new(tool).args(&args), Duration::from_secs(15), cancel) {
+                Ok(output) => inventory.packages.push(PackageList { tool: format!("{tool} {}", args.join(" ")), output }),
+                Err(_) => inventory.notes.push(format!("Could not collect {}. App inventory may be incomplete; settings backup can still proceed.", tool)),
+            }
+        }
+    }
+    if inventory.packages.is_empty() {
+        inventory.notes.push(
+            "No supported package inventory was collected. Record installed apps separately."
+                .into(),
+        );
+    }
+    ensure!(!cancel.load(Ordering::Relaxed), "Preparation cancelled");
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(state)?;
+    ensure!(
+        !fs::symlink_metadata(state)?.file_type().is_symlink(),
+        "Recovery inventory folder must not be a symlink"
+    );
+    let kit = tempfile::Builder::new()
+        .prefix("computer-")
+        .tempdir_in(state)?;
+    fs::set_permissions(kit.path(), fs::Permissions::from_mode(0o700))?;
+    // Shell files are copied into the kit because normal backup sources are folders.
+    let shell = kit.path().join("shell-files");
+    fs::DirBuilder::new().mode(0o700).create(&shell)?;
+    for name in [
+        ".bashrc",
+        ".bash_profile",
+        ".profile",
+        ".zshrc",
+        ".zprofile",
+        ".gitconfig",
+    ] {
+        if !include_shell {
+            break;
+        }
+        let path = home.join(name);
+        if let Ok(meta) = fs::symlink_metadata(&path) {
+            if meta.is_file() && meta.len() <= 1024 * 1024 {
+                private_file(&shell.join(name), &fs::read(path)?)?;
+            } else {
+                inventory.notes.push(format!("{name} is a symlink, special file or larger than 1 MiB; include its real source separately."));
+            }
+        }
+    }
+    private_file(
+        &kit.path().join("inventory.json"),
+        &serde_json::to_vec_pretty(&inventory)?,
+    )?;
+    private_file(&kit.path().join("RECOVERY.md"), GUIDE.as_bytes())?;
+    ensure!(!cancel.load(Ordering::Relaxed), "Preparation cancelled");
+    Ok(kit.keep())
+}
+
+pub enum Outcome {
+    Cancel,
+    Backup(Vec<PathBuf>, Vec<String>, String),
+    Browse,
+}
+pub struct Wizard {
+    pub profile: Profile,
+    home: PathBuf,
+    components: Vec<Component>,
+    extra_excludes: Vec<String>,
+    omit_disposable: bool,
+    include_shell: bool,
+    acknowledged: bool,
+    restore: bool,
+    stage: usize,
+    worker: Option<Receiver<Result<PathBuf, String>>>,
+    cancel: Arc<AtomicBool>,
+    kit: Option<PathBuf>,
+    error: Option<String>,
+}
+impl Wizard {
+    pub fn new(profile: Profile, home: PathBuf, restore: bool) -> Self {
+        Self {
+            components: session_components(&home),
+            extra_excludes: {
+                let mut patterns = exclusions(&home);
+                if let Some(data) = std::env::var_os("XDG_DATA_HOME")
+                    .map(PathBuf::from)
+                    .filter(|p| p.is_absolute())
+                {
+                    patterns.push(data.join("Trash").display().to_string());
+                }
+                if let Some(config) = std::env::var_os("XDG_CONFIG_HOME")
+                    .map(PathBuf::from)
+                    .filter(|p| p.is_absolute())
+                {
+                    let normal = home.join(".config");
+                    let extra: Vec<_> = patterns
+                        .iter()
+                        .filter_map(|pattern| {
+                            Path::new(pattern)
+                                .strip_prefix(&normal)
+                                .ok()
+                                .map(|p| config.join(p).display().to_string())
+                        })
+                        .collect();
+                    patterns.extend(extra);
+                }
+                patterns.sort();
+                patterns.dedup();
+                patterns
+            },
+            profile,
+            home,
+            omit_disposable: true,
+            include_shell: true,
+            acknowledged: false,
+            restore,
+            stage: 0,
+            worker: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+            kit: None,
+            error: None,
+        }
+    }
+    pub fn busy(&self) -> bool {
+        self.worker.is_some()
+    }
+    pub fn show(&mut self, ctx: &egui::Context) -> Option<Outcome> {
+        if let Some(rx) = &self.worker {
+            match rx.try_recv() {
+                Ok(result) => {
+                    self.worker = None;
+                    match result {
+                        Ok(path) => {
+                            self.kit = Some(path);
+                            self.stage = 1;
+                        }
+                        Err(error) => self.error = Some(error),
+                    }
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.worker = None;
+                    self.error = Some("Inventory worker stopped. No backup was started.".into());
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(Duration::from_millis(100));
+                }
+            }
+        }
+        let mut result = None;
+        crate::dialog::window(ctx, if self.restore { "Recover this computer" } else { "Protect this computer" })
+            .default_width(680.).show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    let (rect, _) = ui.allocate_exact_size(egui::vec2(36.,36.), egui::Sense::hover());
+                    crate::design::icon(ui, rect, crate::design::Icon::Shield, ui.visuals().selection.bg_fill);
+                    ui.vertical(|ui| { ui.heading(if self.restore { "Bring your setup back" } else { "Protect your setup" }); ui.label(&self.profile.config.name); });
+                });
+                ui.add_space(10.);
+                if self.restore {
+                    ui.label("Recover into a separate folder first. Nothing here installs apps or overwrites your current desktop.");
+                    for (index, title) in ["1. Reinstall a compatible Linux desktop", "2. Restore the recovery kit and selected folders", "3. Review and reinstall apps", "4. Apply settings with apps closed", "5. Verify files, browser data and access"].iter().enumerate() {
+                        ui.selectable_value(&mut self.stage, index, *title);
+                    }
+                    ui.separator();
+                    ui.label(match self.stage {
+                        0 => "Prefer the same distribution, desktop and compatible app versions. Reinstall the OS normally, install Vaultbox and connect the existing backup repository. You need the backup password independently of this computer.",
+                        1 => "Browse saved backups, select the recovery kit plus the folders you need, and restore into a NEW staging folder. Open RECOVERY.md and inventory.json there. A verified file restore does not prove every application will work.",
+                        2 => "Use the package inventory as a checklist. Reinstall apps from trusted current distribution repositories or Flatpak remotes. Package names and available versions can change; never run inventory text as a script.",
+                        3 => "Close the relevant apps first. Compare paths with the original_home recorded in inventory.json. Keep copies of current settings and apply one component at a time. Do not replace the whole live .config directory. Firefox profile recovery needs the profile files together and may require its Primary Password. Keyrings may need their old password.",
+                        _ => "Start each restored app, check sample files and bookmarks, and test password/key access. Cloud accounts, hardware-bound secrets, passkeys and licenses may need reauthentication. Test another small restore before relying on automatic backups.",
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.add_enabled(self.stage > 0, egui::Button::new("Previous step")).clicked() { self.stage -= 1; }
+                        if ui.add_enabled(self.stage < 4, egui::Button::new("Next step")).clicked() { self.stage += 1; }
+                        if ui.button("Browse saved backups").clicked() { result = Some(Outcome::Browse); }
+                    });
+                } else if self.stage == 0 {
+                    ui.label("Step 1 of 2 · Choose what to protect");
+                    ui.small("Settings and app data, not an OS image. Packages are inventoried for reinstallation; executable packages are not copied. Custom locations can be added in Backup settings.");
+                    ui.add_enabled_ui(!self.busy(), |ui| {
+                    let columns = if ui.available_width() >= 560. { 2 } else { 1 };
+                    egui::ScrollArea::vertical().id_salt("computer-components").max_height(320.).show(ui, |ui| {
+                        for row in self.components.chunks_mut(columns) {
+                            ui.columns(columns, |cells| {
+                                for (component, cell) in row.iter_mut().zip(cells) {
+                                    cell.push_id(&component.name, |ui| {
+                                        egui::Frame::group(ui.style()).rounding(8.).inner_margin(12.).show(ui, |ui| {
+                                            ui.set_width(ui.available_width());
+                                            ui.spacing_mut().item_spacing.y = 6.;
+                                            ui.checkbox(&mut component.selected, egui::RichText::new(&component.name).strong());
+                                            ui.small(&component.description);
+                                            ui.collapsing(format!("{} included folders", component.paths.len()), |ui| { for path in &component.paths { ui.add(egui::Label::new(path.display().to_string()).wrap()); } });
+                                        });
+                                    });
+                                }
+                            });
+                            ui.add_space(8.);
+                        }
+                    });
+                    ui.small(format!("{} components selected · Scroll to review all {} available components", self.components.iter().filter(|c| c.selected).count(), self.components.len()));
+                    ui.checkbox(&mut self.include_shell, "Include shell startup and Git configuration files");
+                    ui.checkbox(&mut self.omit_disposable, "Skip known caches and trash");
+                    ui.collapsing("Review exclusion rules", |ui| {
+                        ui.small("These rules apply only to this backup. Your provider's existing exclusions also apply and can exclude important files; review them before continuing.");
+                        if self.omit_disposable { for pattern in &self.extra_excludes { ui.monospace(pattern); } }
+                        ui.label(format!("Existing exclusions: {}", self.profile.config.excludes.display()));
+                        match fs::read_to_string(&self.profile.config.excludes) { Ok(text) => { ui.monospace(text); }, Err(_) => { ui.colored_label(ui.visuals().error_fg_color, "Exclusions cannot be read. Fix them in Backup settings first."); } }
+                    });
+                    ui.checkbox(&mut self.acknowledged, "I have closed the apps being backed up and saved my recovery passwords separately");
+                    ui.small("Selected settings may contain secrets. Shell configuration files are copied into a private local recovery kit. The restic backup encrypts their remote copy. This is a one-time backup; an app left writing can make its files inconsistent.");
+                    });
+                    if self.busy() { ui.horizontal(|ui| { ui.spinner(); ui.label("Preparing app inventory and recovery guide…"); }); }
+                    if ui.add_enabled(!self.busy() && self.acknowledged && self.components.iter().any(|c| c.selected), egui::Button::new("Prepare recovery kit")).clicked() {
+                        let home = self.home.clone();
+                        let state = std::env::var_os("XDG_STATE_HOME").map(PathBuf::from).unwrap_or_else(|| home.join(".local/state")).join("vaultbox/recovery-kits");
+                        let sources = self.components.iter().filter(|c| c.selected).flat_map(|c| c.paths.clone()).collect();
+                        let excludes = if self.omit_disposable { self.extra_excludes.clone() } else { vec![] };
+                        let configured = self.profile.config.excludes.clone();
+                        let include_shell = self.include_shell;
+                        let cancel = self.cancel.clone();
+                        let (tx, rx) = mpsc::channel(); self.worker = Some(rx);
+                        std::thread::spawn(move || { let _ = tx.send(prepare(&home, &state, sources, excludes, &configured, include_shell, &cancel).map_err(|e| format!("{e:#}"))); });
+                    }
+                } else if let Some(kit) = &self.kit {
+                    ui.label("Step 2 of 2 · Review and start encrypted backup");
+                    ui.label("The kit contains the OS/app inventory, selected source paths, exclusions, shell configuration copies and a recovery guide. It does not contain the app packages themselves.");
+                    ui.small(format!("Private local kit: {}", kit.display()));
+                    if let Ok(text) = fs::read(kit.join("inventory.json")) && let Ok(inventory) = serde_json::from_slice::<Inventory>(&text) {
+                        ui.label(format!("{} source folders · {} package inventories", inventory.sources.len(), inventory.packages.len()));
+                        for note in inventory.notes { ui.colored_label(ui.visuals().warn_fg_color, note); }
+                    }
+                    ui.label("This queues one backup. The kit stays on this computer if the job fails or is cancelled. Verify the resulting snapshot and restore a small file afterwards.");
+                    if ui.button("Start encrypted computer backup").clicked() {
+                        let mut paths: Vec<_> = self.components.iter().filter(|c| c.selected).flat_map(|c| c.paths.clone()).collect();
+                        paths.push(kit.clone());
+                        match fs::read(kit.join("inventory.json")).ok().and_then(|bytes| serde_json::from_slice::<Inventory>(&bytes).ok()) {
+                            Some(inventory) => result = Some(Outcome::Backup(paths, inventory.extra_excludes, inventory.configured_excludes)),
+                            None => self.error = Some("Recovery inventory could not be read. Close this guide and prepare a new kit before backing up.".into()),
+                        }
+                    }
+                }
+                if let Some(error) = &self.error { ui.colored_label(ui.visuals().error_fg_color, error); }
+                ui.separator();
+                if ui.button("Close guide").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) { result = Some(Outcome::Cancel); }
+            });
+        result
+    }
+}
+impl Drop for Wizard {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn kit_roundtrip_records_selection_without_exporting_keyring_contents() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let source = home.join(".config");
+        fs::create_dir_all(&source).unwrap();
+        fs::write(home.join(".bashrc"), "# fixture shell settings").unwrap();
+        let excludes = temp.path().join("excludes");
+        fs::write(&excludes, "target\n").unwrap();
+        let path = prepare(
+            &home,
+            &temp.path().join("kits"),
+            vec![source.clone()],
+            vec!["fixture-cache".into()],
+            &excludes,
+            true,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        let inventory: Inventory =
+            serde_json::from_slice(&fs::read(path.join("inventory.json")).unwrap()).unwrap();
+        assert_eq!(inventory.sources, vec![source]);
+        assert_eq!(inventory.extra_excludes, vec!["fixture-cache"]);
+        assert_eq!(inventory.configured_excludes, "target\n");
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(path.join("inventory.json"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        assert!(path.join("RECOVERY.md").is_file());
+        assert_eq!(
+            fs::read_to_string(path.join("shell-files/.bashrc")).unwrap(),
+            "# fixture shell settings"
+        );
+        assert!(!path.join("keyrings").exists());
+        let without_shell = prepare(
+            &home,
+            &temp.path().join("kits"),
+            inventory.sources.clone(),
+            vec![],
+            &excludes,
+            false,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert!(!without_shell.join("shell-files/.bashrc").exists());
+        let linked = home.join("linked-settings");
+        std::os::unix::fs::symlink(&inventory.sources[0], &linked).unwrap();
+        let rejected = prepare(
+            &home,
+            &temp.path().join("linked-kit"),
+            vec![linked],
+            vec![],
+            &excludes,
+            false,
+            &AtomicBool::new(false),
+        )
+        .unwrap_err();
+        assert!(rejected.to_string().contains("symbolic link"));
+        assert!(!temp.path().join("linked-kit").exists());
+        let cancelled = prepare(
+            &home,
+            &temp.path().join("cancelled"),
+            inventory.sources,
+            vec![],
+            &excludes,
+            false,
+            &AtomicBool::new(true),
+        );
+        assert!(cancelled.is_err());
+        assert!(!temp.path().join("cancelled").exists());
+    }
+
+    #[test]
+    fn discovery_exclusions_and_recovery_artifacts_are_scoped_and_private() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        fs::create_dir_all(home.join(".config/omarchy")).unwrap();
+        fs::create_dir_all(home.join(".mozilla/firefox")).unwrap();
+        fs::create_dir_all(home.join(".ssh")).unwrap();
+        let found = components(&home);
+        assert!(
+            found
+                .iter()
+                .any(|c| c.name == "Firefox profiles" && c.selected)
+        );
+        assert!(
+            found
+                .iter()
+                .any(|c| c.name == "SSH and GPG keys" && !c.selected)
+        );
+        assert!(!found.iter().any(|c| c.name == "Other Flatpak app data"));
+        assert!(
+            exclusions(&home)
+                .iter()
+                .all(|p| p.starts_with(home.to_str().unwrap()))
+        );
+        assert!(
+            !exclusions(&home)
+                .iter()
+                .any(|p| p.contains(".mozilla") || p.contains("keyring"))
+        );
+        let file = temp.path().join("private");
+        private_file(&file, b"fixture").unwrap();
+        assert_eq!(
+            fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert!(private_file(&file, b"overwrite").is_err());
+    }
+}

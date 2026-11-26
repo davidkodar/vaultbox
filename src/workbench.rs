@@ -275,6 +275,10 @@ struct Browser {
     view_key: Option<(String, FileOrder)>,
     snapshots: Vec<Snapshot>,
     snapshot_filter: String,
+    find_query: String,
+    find_result_query: Option<String>,
+    find_matches: Vec<operations::BackupMatch>,
+    find_total: usize,
     snapshot_view_key: Option<String>,
     snapshot_visible: Vec<usize>,
     focus_snapshots: bool,
@@ -480,6 +484,22 @@ impl Workbench {
         }
         ui.small("Based on retained Vaultbox jobs for this configuration; external backups are listed in Saved backups.");
     }
+    pub fn setup_evidence(&self, p: &Profile) -> crate::getting_started::Evidence {
+        crate::getting_started::Evidence {
+            provider: p.config.name.clone(),
+            repository_configured: p.config.backup_enabled,
+            successful_backup: crate::backup_health::latest_backup(self.runtime.jobs(), p, true)
+                .and_then(|job| job.finished)
+                .map(history::local_timestamp),
+            confirmed_restore: crate::backup_health::latest_confirmed_restore(
+                self.runtime.jobs(),
+                p,
+            )
+            .and_then(|job| job.restore_confirmed)
+            .map(history::local_timestamp),
+        }
+    }
+
     pub fn backup_health(&self, ui: &mut egui::Ui, p: &Profile) {
         ui.heading("Backup health");
         let last = crate::backup_health::latest_backup(self.runtime.jobs(), p, true)
@@ -1257,6 +1277,21 @@ impl Workbench {
                                 self.browser.view_key = None;
                                 self.browser.loaded = true;
                                 self.browser.selected = None;
+                            }
+                            Output::BackupMatches {
+                                query,
+                                matches,
+                                total,
+                                snapshots,
+                            } if job.provider_id == self.browser.provider
+                                && self.browser.config.as_ref() == Some(&job.config) =>
+                            {
+                                self.browser.find_result_query = Some(query);
+                                self.browser.find_matches = matches;
+                                self.browser.find_total = total;
+                                self.browser.snapshots = snapshots;
+                                self.browser.snapshots_loaded = true;
+                                self.browser.snapshot_view_key = None;
                             }
                             Output::Snapshots(items)
                                 if job.provider_id == self.browser.provider
@@ -2205,7 +2240,9 @@ impl Workbench {
                 if !plan.enabled { ui.small("Run now performs one backup. Enable scheduled backups in Edit plan for recurring protection."); }
                 ui.add_space(8.);
                 ui.horizontal_wrapped(|ui|{
-                    if ui.add_enabled(same && !self.runtime.blocked() && !pending,egui::Button::new("Run now")).clicked(){self.enqueue(p,Task::Backup {wait_for_network: plan.wait_for_network, source_mounts: plan.source_mounts.clone(), folders:plan.folders.clone(),tag:Some(plan.tag())});}
+                    if ui.add_enabled(same && !self.runtime.blocked() && !pending,egui::Button::new("Run now")).clicked(){self.enqueue(p,Task::Backup {
+extra_excludes: Vec::new(),
+expected_excludes: None,wait_for_network: plan.wait_for_network, source_mounts: plan.source_mounts.clone(), folders:plan.folders.clone(),tag:Some(plan.tag())});}
                     if ui.add_enabled(same && !self.runtime.blocked(),egui::Button::new("Edit plan…")).clicked(){match plan_folder_text(&plan.folders) { Ok(text) => { self.plan_folders=text;self.plan_new=false;self.plan_edit=Some(plan.clone()); }, Err(error) => self.error=Some(error.to_string()) }}
                     ui.menu_button("More", |ui| {
                         if ui.add_enabled(same && !self.runtime.blocked(),egui::Button::new("Preview retention")).clicked(){self.enqueue(p,Task::RetentionPreview {tag:plan.tag(),policy:plan.retention.clone()});ui.close_menu();}
@@ -2417,9 +2454,64 @@ impl Workbench {
         ui.add_space(10.);
     }
 
+    fn find_backup_files(&mut self, ui: &mut egui::Ui, p: &Profile) {
+        ui.collapsing("Find a file across saved backups", |ui| {
+            ui.label("Search filenames in this repository, including older versions. No persistent search index is created.");
+            let job = self.runtime.jobs().iter().rev().find(|j| j.provider_id == p.id && j.config == p.config && matches!(j.task, Task::FindBackup { .. })).cloned();
+            let pending = job.as_ref().is_some_and(|j| j.state.unfinished());
+            ui.horizontal_wrapped(|ui| {
+                ui.add(egui::TextEdit::singleline(&mut self.browser.find_query).hint_text("Part of a filename, e.g. report or inventory.json").desired_width(340.));
+                let query = self.browser.find_query.trim();
+                let valid = (2..=200).contains(&query.chars().count()) && !query.chars().any(|c| c.is_control() || c == '/');
+                if ui.add_enabled(!pending && valid, egui::Button::new("Search backup files")).clicked() {
+                    let query = query.to_owned();
+                    if self.enqueue(p, Task::FindBackup { query }) {
+                        self.browser.find_matches.clear(); self.browser.find_result_query = None;
+                    }
+                }
+            });
+            ui.small("Case-insensitive filename text, not file contents. Scans may take time; existing restic environment filters still apply. Cancel from Activity.");
+            if let Some(job) = &job {
+                if pending { ui.label(if job.state == State::Running { "Searching backup history…" } else { "Search queued or waiting for access. See Activity for details." }); }
+                else if matches!(job.state, State::Failed | State::Cancelled | State::Interrupted) {
+                    ui.colored_label(ui.visuals().warn_fg_color, "Search did not complete. Review Activity or search again; this does not mean the file is absent.");
+                }
+            }
+            if let Some(query) = &self.browser.find_result_query {
+                ui.label(format!("{} matches for ‘{}’ · Showing {}", self.browser.find_total, query, self.browser.find_matches.len()));
+                if self.browser.find_total > self.browser.find_matches.len() { ui.small("Only the first 1,000 matches are shown. Refine the filename to narrow the search."); }
+            }
+            let mut selected = None;
+            egui::ScrollArea::vertical().id_salt("backup-filename-results").max_height(260.).show_rows(ui, ui.text_style_height(&egui::TextStyle::Body) + ui.spacing().interact_size.y + 2. * ui.spacing().item_spacing.y, self.browser.find_matches.len(), |ui, range| {
+                for item in &self.browser.find_matches[range] {
+                    ui.push_id((&item.snapshot, &item.item.path), |ui| {
+                        ui.add(egui::Label::new(&item.item.path).truncate()).on_hover_text(&item.item.path);
+                        ui.horizontal(|ui| {
+                            if ui.add_enabled(!pending, egui::Button::new("Select for restore")).clicked() { selected = Some(item.clone()); }
+                            let date = self.browser.snapshots.iter().find(|s| s.id == item.snapshot).map(|s| crate::design::timestamp(&s.time)).unwrap_or_else(|| "Snapshot date unavailable".into());
+                            let detail = format!("{} · {} · {}", date, &item.snapshot[..8], snapshot_item_description(&item.item, self.binary_units));
+                            ui.add(egui::Label::new(egui::RichText::new(&detail).small()).truncate()).on_hover_text(detail);
+                        });
+                    });
+                }
+            });
+            if let Some(found) = selected {
+                self.browser.snapshot = found.snapshot.clone();
+                self.browser.restore_entire = false;
+                self.browser.selected_paths = vec![found.item.path.clone()];
+                self.browser.snapshot_loaded = false;
+                self.browser.snapshot_items.clear();
+                let directory = PathBuf::from(&found.item.path).parent().and_then(|p| p.to_str()).unwrap_or("/").to_owned();
+                self.browser.snapshot_directory = directory.clone();
+                self.enqueue(p, Task::SnapshotFiles { snapshot: found.snapshot, directory });
+            }
+        });
+    }
+
     pub fn restores(&mut self, ui: &mut egui::Ui, p: &Profile) {
         self.provider(p);
         ui.heading("Saved backups");
+        self.find_backup_files(ui, p);
         self.restore_test(ui, p);
         ui.weak("Recovery points stored in this repository, including backups made with the restic CLI.");
         ui.collapsing("About browsing and restoring", |ui| {
@@ -3566,15 +3658,30 @@ fn task_summary(ui: &mut egui::Ui, task: &Task) {
             row(ui, "Backup plan tag", tag);
             row(ui, "Snapshot changes", &preview.description());
         }
-        Task::Backup { folders, .. } => row(
-            ui,
-            "Folders",
-            &folders
-                .iter()
-                .map(|p| p.display().to_string())
-                .collect::<Vec<_>>()
-                .join("\n"),
-        ),
+        Task::Backup {
+            folders,
+            extra_excludes,
+            ..
+        } => {
+            row(
+                ui,
+                "Folders",
+                &folders
+                    .iter()
+                    .map(|p| p.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            );
+            if !extra_excludes.is_empty() {
+                row(
+                    ui,
+                    "Additional exclusions for this backup",
+                    &extra_excludes.join("\n"),
+                );
+                ui.small("The provider's configured exclusions also apply.");
+            }
+        }
+        Task::FindBackup { query } => row(ui, "Backup filename search", query),
         Task::RepositoryStats => {
             ui.label("Read restore-size and raw-data statistics for the current repository snapshot selection.");
         }
@@ -3722,6 +3829,61 @@ fn analysis_results<'a>(ui: &mut egui::Ui, mut jobs: impl Iterator<Item = &'a cr
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn filename_result_selects_exact_version_without_starting_restore() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut w = Workbench::new(temp.path().join("jobs.json"));
+        let p = Profile {
+            id: "search".into(),
+            config: vaultbox::Config::defaults(temp.path()),
+        };
+        w.provider(&p);
+        let snapshot = "a".repeat(64);
+        w.browser.find_result_query = Some("[final]".into());
+        w.browser.find_total = 1;
+        w.browser.find_matches = vec![operations::BackupMatch {
+            snapshot: snapshot.clone(),
+            item: SnapshotItem {
+                path: "/Documents/report[final].txt".into(),
+                kind: "file".into(),
+                size: 12,
+            },
+        }];
+        w.browser.snapshots = vec![Snapshot {
+            id: snapshot.clone(),
+            short_id: "aaaaaaaa".into(),
+            time: "2026-01-01T00:00:00Z".into(),
+            hostname: "fixture".into(),
+            paths: vec!["/Documents".into()],
+        }];
+        w.browser.snapshots_loaded = true;
+        w.browser.selected_paths = vec!["/old/selection".into()];
+        let ctx = egui::Context::default();
+        for _ in 0..3 {
+            restore_frame(&mut w, &p, &ctx, vec![]);
+        }
+        click_restore_label(&mut w, &p, &ctx, "Find a file across saved backups");
+        for _ in 0..3 {
+            restore_frame(&mut w, &p, &ctx, vec![]);
+        }
+        click_restore_label(&mut w, &p, &ctx, "Select for restore");
+        assert_eq!(w.browser.snapshot, snapshot);
+        assert_eq!(
+            w.browser.selected_paths,
+            vec!["/Documents/report[final].txt"]
+        );
+        assert!(!w.browser.restore_entire);
+        assert!(
+            matches!(&w.runtime.jobs()[0].task, Task::SnapshotFiles { snapshot: id, directory } if *id == snapshot && directory == "/Documents")
+        );
+        assert!(
+            !w.runtime
+                .jobs()
+                .iter()
+                .any(|job| matches!(job.task, Task::Restore { .. }))
+        );
+    }
+
     #[test]
     fn activity_distinguishes_password_waits_from_queue_and_finished_jobs() {
         let temp = tempfile::tempdir().unwrap();
@@ -4886,10 +5048,7 @@ mod tests {
         w.job_filter.selected_provider = true;
         p.id = "other".into();
         let text = labels(&mut w, &p, true);
-        assert!(
-            text.iter()
-                .any(|s| s.contains("No jobs match these filters"))
-        );
+        assert!(text.iter().any(|s| s.contains("No matching jobs")));
         assert_eq!(w.runtime.fixture().jobs.len(), 1);
         assert!(w.review.is_none());
     }
@@ -5702,6 +5861,8 @@ mod tests {
         assert!(w.enqueue_source(
             &p,
             Task::Backup {
+                extra_excludes: Vec::new(),
+                expected_excludes: None,
                 wait_for_network: true,
                 source_mounts: None,
                 folders: vec![d.path().into()],
@@ -5844,6 +6005,8 @@ mod tests {
         w.enqueue(
             &p,
             Task::Backup {
+                extra_excludes: Vec::new(),
+                expected_excludes: None,
                 wait_for_network: true,
                 source_mounts: None,
                 folders: vec![d.path().into()],
@@ -6092,6 +6255,8 @@ mod tests {
         w.enqueue(
             &profile,
             Task::Backup {
+                extra_excludes: Vec::new(),
+                expected_excludes: None,
                 wait_for_network: true,
                 source_mounts: None,
                 folders: plan.folders.clone(),

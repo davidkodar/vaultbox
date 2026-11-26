@@ -45,6 +45,39 @@ pub struct SnapshotItem {
     #[serde(default)]
     pub size: u64,
 }
+#[derive(Clone, Debug)]
+pub struct BackupMatch {
+    pub snapshot: String,
+    pub item: SnapshotItem,
+}
+
+fn backup_matches(text: &str) -> Result<(Vec<BackupMatch>, usize)> {
+    #[derive(Deserialize)]
+    struct Group {
+        snapshot: String,
+        #[serde(default)]
+        matches: Vec<SnapshotItem>,
+    }
+    let groups: Vec<Group> =
+        serde_json::from_str(text).context("Invalid backup filename search response")?;
+    let mut found = Vec::new();
+    let mut total = 0usize;
+    for group in groups {
+        validate_snapshot(&group.snapshot)?;
+        for item in group.matches {
+            validate_snapshot_path(&item.path)?;
+            total = total.saturating_add(1);
+            if found.len() < 1000 {
+                found.push(BackupMatch {
+                    snapshot: group.snapshot.clone(),
+                    item,
+                });
+            }
+        }
+    }
+    Ok((found, total))
+}
+
 #[derive(Debug, Deserialize)]
 struct StorageSize {
     count: u64,
@@ -167,6 +200,12 @@ fn size_report(text: &str) -> Result<String> {
 }
 #[derive(Clone, Debug)]
 pub enum Output {
+    BackupMatches {
+        query: String,
+        matches: Vec<BackupMatch>,
+        total: usize,
+        snapshots: Vec<Snapshot>,
+    },
     Retention(crate::retention::Preview),
     Files {
         directory: String,
@@ -549,6 +588,8 @@ pub fn execute(
             folders,
             tag,
             source_mounts,
+            extra_excludes,
+            expected_excludes,
             ..
         } => {
             if let Some(guards) = source_mounts {
@@ -556,11 +597,24 @@ pub fn execute(
                 crate::source_mounts::verify(guards, cancel)?;
             }
             runtime.config.backup(folders)?;
+            if let Some(expected) = expected_excludes {
+                ensure!(
+                    fs::read_to_string(&runtime.config.excludes)? == *expected,
+                    "Exclusions changed after computer-backup review. No backup was started; prepare and review the recovery kit again."
+                );
+            }
             let mut cmd = runtime.restic();
             cmd.args(["--json", "backup", "--exclude-file"])
                 .arg(&runtime.config.excludes);
             if let Some(tag) = tag {
                 cmd.arg("--tag").arg(tag);
+            }
+            for pattern in extra_excludes {
+                ensure!(
+                    !pattern.is_empty() && !pattern.chars().any(char::is_control),
+                    "Invalid backup exclusion pattern"
+                );
+                cmd.arg("--exclude").arg(pattern);
             }
             cmd.arg("--").args(folders);
             cmd.env("RESTIC_PROGRESS_FPS", "1");
@@ -772,6 +826,35 @@ pub fn execute(
                 "Moved {source} to {destination}. Review the job if interrupted; folder moves can complete partially."
             )))
         }
+        Task::FindBackup { query } => {
+            ensure!(runtime.config.backup_enabled, "Backups are not configured");
+            let query = query.trim();
+            ensure!(
+                (2..=200).contains(&query.chars().count())
+                    && !query.chars().any(|c| c.is_control() || c == '/'),
+                "Enter 2–200 characters from a filename, without folder separators"
+            );
+            let pattern = format!("*{}*", literal_glob(query));
+            let text = process::capture(
+                runtime
+                    .restic()
+                    .args(["find", "--json", "--ignore-case", "--", &pattern]),
+                Duration::from_secs(86400),
+                cancel,
+            )?;
+            let (matches, total) = backup_matches(&text)?;
+            let snapshots: Vec<Snapshot> = serde_json::from_str(&process::capture(
+                runtime.restic().args(["snapshots", "--json"]),
+                Duration::from_secs(180),
+                cancel,
+            )?)?;
+            Ok(Output::BackupMatches {
+                query: query.into(),
+                matches,
+                total,
+                snapshots,
+            })
+        }
         Task::Snapshots => {
             ensure!(runtime.config.backup_enabled, "Backups are not configured");
             let text = process::capture(
@@ -920,6 +1003,17 @@ mod tests {
         assert_eq!(literal_glob("/a[1]*?"), "/a\\[1\\]\\*\\?");
     }
     #[test]
+    fn backup_filename_results_reject_untrusted_paths_and_bound_results() {
+        let snapshot = "a".repeat(64);
+        let invalid = serde_json::json!([{ "snapshot": snapshot, "matches": [{ "path": "/../outside", "type":"file" }] }]);
+        assert!(backup_matches(&invalid.to_string()).is_err());
+        let text = serde_json::json!([{ "snapshot": snapshot, "matches": (0..1005).map(|i| serde_json::json!({"path": format!("/data/{i}.txt"),"type":"file","size":1})).collect::<Vec<_>>() }]);
+        let (items, total) = backup_matches(&text.to_string()).unwrap();
+        assert_eq!(total, 1005);
+        assert_eq!(items.len(), 1000);
+    }
+
+    #[test]
     fn size_reports_preserve_unknown_sizes_and_exact_bytes() {
         assert!(
             size_report(r#"{"count":3,"bytes":199000000000,"sizeless":1}"#)
@@ -939,6 +1033,38 @@ mod tests {
                 .contains("199000000000 bytes")
         );
     }
+    #[test]
+    fn computer_backup_refuses_changed_exclusions_before_contacting_repository() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut config = Config::defaults(temp.path());
+        config.excludes = temp.path().join("excludes");
+        fs::write(&config.excludes, "changed-rule\n").unwrap();
+        let runtime = Runtime {
+            config: &config,
+            password: "",
+            rclone_config: None,
+        };
+        let error = execute(
+            &Task::Backup {
+                folders: vec![temp.path().into()],
+                extra_excludes: vec![],
+                expected_excludes: Some("reviewed-rule\n".into()),
+                source_mounts: None,
+                wait_for_network: true,
+                tag: None,
+            },
+            &runtime,
+            &AtomicBool::new(false),
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("Exclusions changed after computer-backup review")
+        );
+    }
+
     #[test]
     fn fresh_restore_never_reuses_existing_directory() {
         let d = tempfile::tempdir().unwrap();
@@ -1068,6 +1194,171 @@ mod tests {
         );
     }
     #[test]
+    fn recovery_from_fresh_profile_needs_only_repository_and_password() {
+        let d = tempfile::tempdir().unwrap();
+        let original = d.path().join("lost-computer");
+        let replacement = d.path().join("replacement-computer");
+        let repo = d.path().join("independent-storage");
+        fs::create_dir_all(&original).unwrap();
+        fs::create_dir_all(&replacement).unwrap();
+        let mut config = Config::defaults(&original);
+        config.repository = repo.display().to_string();
+        config.password_file = None;
+        config.excludes = original.join("excludes");
+        fs::write(&config.excludes, "").unwrap();
+        let password = "disposable-recovery-test-passphrase";
+        let runtime = Runtime {
+            config: &config,
+            password,
+            rclone_config: None,
+        };
+        let cancel = AtomicBool::new(false);
+        process::capture(
+            runtime.restic().arg("init"),
+            Duration::from_secs(30),
+            &cancel,
+        )
+        .unwrap();
+        let source = original.join("Documents");
+        fs::create_dir(&source).unwrap();
+        fs::create_dir(source.join(".cache")).unwrap();
+        fs::write(
+            source.join(".cache/disposable"),
+            "cache should not be restored",
+        )
+        .unwrap();
+        fs::write(source.join("key4.db"), "fixture key database").unwrap();
+        fs::write(source.join("logins.json"), "fixture encrypted logins").unwrap();
+        let file = source.join("Årsrapport [final].txt");
+        for content in ["first version", "second version, longer"] {
+            fs::write(&file, content).unwrap();
+            execute(
+                &Task::Backup {
+                    extra_excludes: vec![source.join(".cache").display().to_string()],
+                    expected_excludes: None,
+                    folders: vec![source.clone()],
+                    tag: None,
+                    source_mounts: None,
+                    wait_for_network: true,
+                },
+                &runtime,
+                &cancel,
+                |_| {},
+            )
+            .unwrap();
+        }
+        // Lose the original sources and all of that installation's local configuration.
+        fs::remove_dir_all(&original).unwrap();
+        let mut fresh = Config::defaults(&replacement);
+        fresh.repository = repo.display().to_string();
+        fresh.password_file = None;
+        let wrong = Runtime {
+            config: &fresh,
+            password: "wrong-recovery-passphrase",
+            rclone_config: None,
+        };
+        assert!(execute(&Task::Snapshots, &wrong, &cancel, |_| {}).is_err());
+        let recovered = Runtime {
+            config: &fresh,
+            password,
+            rclone_config: None,
+        };
+        let Output::Snapshots(mut snapshots) =
+            execute(&Task::Snapshots, &recovered, &cancel, |_| {}).unwrap()
+        else {
+            panic!("Expected snapshots")
+        };
+        assert_eq!(snapshots.len(), 2);
+        let Output::BackupMatches { matches, total, .. } = execute(
+            &Task::FindBackup {
+                query: "[final]".into(),
+            },
+            &recovered,
+            &cancel,
+            |_| {},
+        )
+        .unwrap() else {
+            panic!("Expected filename matches")
+        };
+        assert_eq!(total, 2);
+        assert_eq!(matches.len(), 2);
+        assert!(
+            matches
+                .iter()
+                .all(|m| m.item.path == file.display().to_string())
+        );
+        assert_ne!(matches[0].snapshot, matches[1].snapshot);
+        snapshots.sort_by(|a, b| a.time.cmp(&b.time));
+        for (index, expected) in ["first version", "second version, longer"]
+            .into_iter()
+            .enumerate()
+        {
+            let destination = replacement.join(format!("restored-{index}"));
+            let task = Task::Restore {
+                snapshot: snapshots[index].id.clone(),
+                paths: vec![file.display().to_string()],
+                destination: destination.clone(),
+            };
+            execute(&task, &recovered, &cancel, |_| {}).unwrap();
+            assert_eq!(
+                fs::read_to_string(destination.join(file.strip_prefix("/").unwrap())).unwrap(),
+                expected
+            );
+            assert!(
+                execute(&task, &recovered, &cancel, |_| {}).is_err(),
+                "Existing destinations must not be overwritten"
+            );
+        }
+        let full = replacement.join("full-profile");
+        execute(
+            &Task::Restore {
+                snapshot: snapshots[1].id.clone(),
+                paths: vec![],
+                destination: full.clone(),
+            },
+            &recovered,
+            &cancel,
+            |_| {},
+        )
+        .unwrap();
+        let recovered_source = full.join(source.strip_prefix("/").unwrap());
+        assert!(!recovered_source.join(".cache/disposable").exists());
+        assert_eq!(
+            fs::read_to_string(recovered_source.join("key4.db")).unwrap(),
+            "fixture key database"
+        );
+        assert_eq!(
+            fs::read_to_string(recovered_source.join("logins.json")).unwrap(),
+            "fixture encrypted logins"
+        );
+        execute(
+            &Task::Check { read_data: true },
+            &recovered,
+            &cancel,
+            |_| {},
+        )
+        .unwrap();
+        // A missing pack must never be reported as a successful integrity check.
+        let pack = fs::read_dir(repo.join("data"))
+            .unwrap()
+            .flat_map(|entry| fs::read_dir(entry.unwrap().path()).unwrap())
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        fs::remove_file(pack).unwrap();
+        assert!(
+            execute(
+                &Task::Check { read_data: true },
+                &recovered,
+                &cancel,
+                |_| {}
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
     fn local_restic_restore_selects_literal_names_and_verifies() {
         let d = tempfile::tempdir().unwrap();
         let mut config = Config::defaults(d.path());
@@ -1101,6 +1392,8 @@ mod tests {
         .unwrap();
         let result = execute(
             &Task::Backup {
+                extra_excludes: Vec::new(),
+                expected_excludes: None,
                 wait_for_network: true,
                 source_mounts: None,
                 folders: vec![source.clone()],
@@ -1204,6 +1497,8 @@ mod tests {
 
         fs::create_dir_all(&config.backup_mount).unwrap();
         let backup = Task::Backup {
+            extra_excludes: Vec::new(),
+            expected_excludes: None,
             wait_for_network: true,
             source_mounts: None,
             folders: vec![source],

@@ -7,6 +7,7 @@ pub enum Goal {
     Files,
     Backups,
     Existing,
+    Computer,
 }
 
 #[derive(Clone, Copy)]
@@ -19,9 +20,24 @@ pub enum Action {
     Encryption,
     Restore,
     Dismiss,
+    Computer,
+    RecoverComputer,
 }
 
-pub fn show(ui: &mut egui::Ui, goal: &mut Goal, protected: bool) -> Option<Action> {
+#[derive(Default)]
+pub struct Evidence {
+    pub provider: String,
+    pub repository_configured: bool,
+    pub successful_backup: Option<String>,
+    pub confirmed_restore: Option<String>,
+}
+
+pub fn show(
+    ui: &mut egui::Ui,
+    goal: &mut Goal,
+    protected: bool,
+    evidence: &Evidence,
+) -> Option<Action> {
     let mut action = None;
     ui.label("Choose what you want to do. You can return here at any time; opening this guide changes no files or accounts.");
     ui.add_space(10.);
@@ -33,9 +49,47 @@ pub fn show(ui: &mut egui::Ui, goal: &mut Goal, protected: bool) -> Option<Actio
         ui.selectable_value(goal, Goal::Files, "Browse cloud files");
         ui.selectable_value(goal, Goal::Backups, "Protect my folders");
         ui.selectable_value(goal, Goal::Existing, "Use an existing setup");
+        ui.selectable_value(goal, Goal::Computer, "Protect this computer");
     });
     ui.add_space(16.);
+    if matches!(goal, Goal::Backups | Goal::Computer | Goal::Existing) {
+        egui::Frame::group(ui.style()).inner_margin(14.).show(ui, |ui| {
+            ui.strong(format!("Your progress · {}", evidence.provider));
+            ui.horizontal_wrapped(|ui| {
+                for (title, value) in [
+                    ("Backup destination", if evidence.repository_configured { "Configured · access still needs checking".to_owned() } else { "Not configured".to_owned() }),
+                    ("Successful backup", evidence.successful_backup.clone().unwrap_or_else(|| "Not recorded in Vaultbox".into())),
+                    ("Restore test", evidence.confirmed_restore.clone().unwrap_or_else(|| "Not yet confirmed".into())),
+                ] {
+                    ui.vertical(|ui| { ui.strong(title); ui.label(value); });
+                    ui.add_space(12.);
+                }
+            });
+            ui.small("Evidence is for this provider's current settings and retained Vaultbox history. Imported snapshots can still be browsed; they do not automatically count as a tested restore.");
+        });
+        ui.add_space(12.);
+    }
     let steps: Vec<(&str, &str, &str, Action)> = match goal {
+        Goal::Computer => vec![
+            (
+                "1. Choose an encrypted destination",
+                "Connect storage and configure a restic backup repository. Keep its password somewhere you can reach after losing this computer.",
+                "Manage destinations",
+                Action::Encryption,
+            ),
+            (
+                "2. Review your computer's components",
+                "Choose settings, app data, browser profiles and optional private keys. Review cache exclusions and prepare an app inventory and recovery guide.",
+                "Protect this computer",
+                Action::Computer,
+            ),
+            (
+                "3. Test recovery before you need it",
+                "Restore a small selection into a new folder and check it. For a reinstall, follow the staged computer recovery guide; settings are never automatically applied over your live desktop.",
+                "Computer recovery guide",
+                Action::RecoverComputer,
+            ),
+        ],
         Goal::Files => vec![
             (
                 "1. Protect your connection secrets",

@@ -75,6 +75,8 @@ mod tests {
         assert!(runtime.enqueue_source(
             &profile,
             Task::Backup {
+                extra_excludes: Vec::new(),
+                expected_excludes: None,
                 wait_for_network: true,
                 source_mounts: None,
                 folders: plan.folders.clone(),
@@ -116,6 +118,8 @@ mod tests {
         assert!(overdue(&plan, &[], 200_000));
         // A manual backup without this plan's tag cannot silently satisfy its coverage.
         runtime.fixture().jobs[0].task = Task::Backup {
+            extra_excludes: Vec::new(),
+            expected_excludes: None,
             wait_for_network: true,
             source_mounts: None,
             folders: vec![],

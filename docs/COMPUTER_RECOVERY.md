@@ -1,0 +1,102 @@
+# Computer setup recovery
+
+Vaultbox's computer recovery guide protects selected user settings and data in an
+encrypted restic backup. It is not a disk image, OS installer, or guarantee that
+all applications and credentials can be moved between computers.
+
+## Before backing up
+
+1. Connect an existing restic repository or create an encrypted backup destination.
+2. Open **Backups → More → Protect this computer**.
+3. Review the detected folders. Desktop configuration, app data, Firefox profiles,
+   Flatpak app data, keys and personal files have separate choices. Only existing
+   conventional locations are detected. Current absolute XDG configuration/data roots are included when present. Custom browser profiles, external
+   drives and unusual application paths must be added through Backup settings.
+4. Review exclusions. Known caches and trash can be skipped. Existing provider
+   exclusions still apply: remove any rule that would hide data you want to keep.
+   If exclusions change after review, Vaultbox refuses to start; prepare the kit again.
+   Games, downloaded media and unknown app data are NOT silently discarded.
+5. Close the selected applications, including browsers. Do not keep editing the
+   selected settings while the backup runs. This is a file backup, not a filesystem
+   snapshot of active databases. Restic may report changed/unreadable files; inspect
+   every incomplete result before relying on it.
+6. Keep the restic password, cloud recovery passphrase, SSH passphrases and original
+   keyring/browser passwords independently of this computer and this backup.
+7. Prepare the kit, review inventory warnings, then start the encrypted backup.
+8. Verify the snapshot and perform a small restore test.
+
+The private local kit contains inventory.json, this guide, and copies of ordinary
+shell and Git configuration files when that option is selected and the files exist. It remains under Vaultbox's state directory
+in recovery-kits, even if the backup is cancelled. These local files can contain
+secrets; files are mode 0600 and kit directories mode 0700. Remote protection comes
+from restic encryption, not filesystem permissions. Delete unwanted local kits
+only after verifying the remote copy and ensuring no queued job uses them.
+
+Symbolic-link source folders require selecting their actual folder in Backup settings.
+Links inside selected folders are preserved as links; their external targets need
+separate source selection.
+
+## What is covered
+
+Distribution detection and desktop/app data discovery are separate. An Arch or
+Omarchy install can use Firefox, Flatpak and several desktop applications; no
+single distribution profile can infer every app's storage or restore requirements.
+
+- Omarchy/Hyprland, KDE and GNOME user configuration is normally under .config.
+  GNOME's dconf database is included when it is there; do not overwrite a live
+  database. Prefer restoring on the same desktop with compatible versions.
+- .local/share can contain themes, app databases, keyrings and locally installed
+  launchers. Selecting it can include large app data. Packages in /usr are not
+  copied. AppImage files or custom apps elsewhere need their own source selection.
+- Firefox uses its whole detected profile root, keeping bookmarks, settings,
+  extensions and password-related files together. Standard, Flatpak and Snap
+  Firefox locations are detected. Modified profile paths require manual selection.
+- Chromium-family data under .config may depend on a desktop keyring. Copying the
+  browser directory alone does not guarantee saved-password recovery.
+- SSH/GPG directories are optional because they contain private identities. A
+  hardware security key's private material cannot be recovered from these files.
+- Root-owned settings in /etc, boot configuration, partitions, system services,
+  system-wide customizations and OS binaries are not part of this preset.
+
+Package inventories are collected with available pacman, rpm, dpkg-query,
+apt-mark and flatpak tools. They record names/versions or explicit package lists,
+not binary packages. Missing or failed inventory tools produce warnings.
+Inventory commands are read-only. Vaultbox never runs inventory text as a script.
+
+## Recover after reinstalling
+
+1. Install a compatible distribution/desktop, preferably the same family and
+   compatible app versions. Reinstall Vaultbox and its required tools.
+2. Reconnect to the existing repository using recovery secrets stored elsewhere.
+   Do not initialize a new repository over the old one.
+3. Open **Backups → More → Recover computer setup**, then browse saved backups.
+4. Restore the kit and selected folders into a NEW staging directory. Vaultbox
+   verifies restored files and rejects existing destination directories.
+5. Read inventory.json. Compare the recorded OS, desktop and original_home with
+   the new installation. Restic preserves original paths below the staging root.
+6. Reinstall apps from trusted current package repositories or Flatpak remotes.
+   Review package names individually: versions, dependencies, AUR packages and
+   repositories may have changed. Do not paste the inventory into a shell.
+7. Close each relevant application. Preserve its newly created settings before
+   applying the recovered settings for that component. Do not replace the entire
+   live .config directory. Different usernames/home paths and hardware-dependent
+   display settings need review. Keep a working terminal/session available.
+8. Restore Firefox profiles with Firefox closed. Password recovery requires its
+   password database and associated key database together; the Primary Password,
+   if configured, is still required. Use Firefox's profile tools for registration.
+9. Desktop keyrings may require the original keyring password. Hardware-bound
+   credentials, passkeys, cloud sessions and software licenses can need a fresh
+   sign-in. Vaultbox does not decrypt or export their contents as plaintext.
+10. Start apps one at a time. Check bookmarks, sample files and credential access.
+    Confirm a restore test in Vaultbox and review backup plans for the NEW machine.
+
+The restore guide does not automatically apply settings or install packages.
+A verified restore proves file recovery, not complete desktop compatibility.
+
+## References
+
+- [Mozilla: Firefox profile data](https://support.mozilla.org/en-US/kb/profiles-where-firefox-stores-user-data)
+- [Mozilla: important profile files](https://support.mozilla.org/en-US/kb/about-your-important-data-and-their-files)
+- [GNOME Keyring security FAQ](https://wiki.gnome.org/Projects/GnomeKeyring/SecurityFAQ)
+
+Actual cross-distribution desktop restoration still requires acceptance testing.
