@@ -442,6 +442,8 @@ fn computer_recovery_requires_review_and_queues_selected_components_with_exclusi
             h.click("Browse saved backups");
             assert!(h.app.computer_recovery.is_none());
             assert_eq!(h.app.backup_section, 2);
+            h.wait_for("Setup backups created through Protect this computer");
+            assert!(h.jobs().is_empty());
             h.click("More");
             h.click("Protect this computer…");
             h.wait_for("Step 1 of 2");

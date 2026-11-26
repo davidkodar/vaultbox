@@ -236,12 +236,15 @@ fn snapshot_item_description(item: &SnapshotItem, binary: bool) -> String {
     }
 }
 
-fn visible_snapshots(snapshots: &[Snapshot], filter: &str) -> Vec<usize> {
+fn visible_snapshots(snapshots: &[Snapshot], filter: &str, computer_only: bool) -> Vec<usize> {
     let query = filter.trim().to_lowercase();
     snapshots
         .iter()
         .enumerate()
         .filter_map(|(index, snapshot)| {
+            if computer_only && !snapshot.computer_setup() {
+                return None;
+            }
             let matches = [
                 &snapshot.hostname,
                 &snapshot.time,
@@ -279,7 +282,8 @@ struct Browser {
     find_result_query: Option<String>,
     find_matches: Vec<operations::BackupMatch>,
     find_total: usize,
-    snapshot_view_key: Option<String>,
+    computer_only: bool,
+    snapshot_view_key: Option<(String, bool)>,
     snapshot_visible: Vec<usize>,
     focus_snapshots: bool,
     snapshots_loaded: bool,
@@ -2508,10 +2512,27 @@ expected_excludes: None,wait_for_network: plan.wait_for_network, source_mounts: 
         });
     }
 
+    pub fn browse_computer_backups(&mut self, p: &Profile) {
+        self.provider(p);
+        self.browser.computer_only = true;
+        self.browser.snapshot_filter.clear();
+        self.browser.snapshot_view_key = None;
+        self.browser.focus_snapshots = true;
+    }
+
     pub fn restores(&mut self, ui: &mut egui::Ui, p: &Profile) {
         self.provider(p);
         ui.heading("Saved backups");
-        self.find_backup_files(ui, p);
+        ui.horizontal_wrapped(|ui| {
+            ui.selectable_value(&mut self.browser.computer_only, false, "All backups");
+            ui.selectable_value(&mut self.browser.computer_only, true, "Computer setup");
+        });
+        if self.browser.computer_only {
+            ui.label("Setup backups created through Protect this computer. Choose the original computer and date, then restore the recovery kit and needed folders into a new staging folder.");
+            ui.weak("The setup tag identifies the backup's purpose; it does not certify completeness or a successful restore test. Untagged and CLI backups remain under All backups.");
+        } else {
+            self.find_backup_files(ui, p);
+        }
         self.restore_test(ui, p);
         ui.weak("Recovery points stored in this repository, including backups made with the restic CLI.");
         ui.collapsing("About browsing and restoring", |ui| {
@@ -2687,10 +2708,21 @@ expected_excludes: None,wait_for_network: plan.wait_for_network, source_mounts: 
                 }
             });
         }
-        if self.browser.snapshot_view_key.as_ref() != Some(&self.browser.snapshot_filter) {
-            self.browser.snapshot_visible =
-                visible_snapshots(&self.browser.snapshots, &self.browser.snapshot_filter);
-            self.browser.snapshot_view_key = Some(self.browser.snapshot_filter.clone());
+        if self.browser.snapshot_view_key.as_ref()
+            != Some(&(
+                self.browser.snapshot_filter.clone(),
+                self.browser.computer_only,
+            ))
+        {
+            self.browser.snapshot_visible = visible_snapshots(
+                &self.browser.snapshots,
+                &self.browser.snapshot_filter,
+                self.browser.computer_only,
+            );
+            self.browser.snapshot_view_key = Some((
+                self.browser.snapshot_filter.clone(),
+                self.browser.computer_only,
+            ));
         }
         if self.browser.snapshots_loaded {
             ui.small(format!(
@@ -2699,7 +2731,11 @@ expected_excludes: None,wait_for_network: plan.wait_for_network, source_mounts: 
                 self.browser.snapshots.len()
             ));
             if self.browser.snapshot_visible.is_empty() && !self.browser.snapshots.is_empty() {
-                ui.label("No backups match this search. Try a different computer, date or source folder.");
+                ui.label(if self.browser.computer_only {
+                    "No computer setup backups match this view. Clear the search or choose All backups to find ordinary and CLI backups. Refresh after completing a setup backup."
+                } else {
+                    "No backups match this search. Try a different computer, date or source folder."
+                });
             }
         }
         let mut browse = None;
@@ -2798,7 +2834,7 @@ expected_excludes: None,wait_for_network: plan.wait_for_network, source_mounts: 
                 .iter()
                 .any(|&index| self.browser.snapshots[index].id == snapshot.id)
             {
-                ui.colored_label(ui.visuals().warn_fg_color, "Your selected backup is hidden by the search. The restore selection has not changed.");
+                ui.colored_label(ui.visuals().warn_fg_color, "Your selected backup is hidden by the current view or search. The restore selection has not changed.");
             }
         } else {
             ui.add(egui::Label::new(&self.browser.snapshot).truncate())
@@ -2807,7 +2843,21 @@ expected_excludes: None,wait_for_network: plan.wait_for_network, source_mounts: 
         if !snapshot_available {
             ui.colored_label(ui.visuals().warn_fg_color, "The selected backup is no longer in the refreshed list. Select an available backup before restoring.");
         }
-        if ui.button("Create plan from this backup…").clicked()
+        let setup_snapshot = self
+            .browser
+            .snapshots
+            .iter()
+            .any(|s| s.id == self.browser.snapshot && s.computer_setup());
+        if setup_snapshot {
+            ui.label("Computer setup backup · Restore RECOVERY.md and inventory.json with the selected settings. The inventory records apps at the time the kit was prepared.");
+            ui.weak("Run Protect this computer again for a fresh inventory. A generic recurring plan would reuse the old kit and would not preserve this backup's extra exclusions.");
+        }
+        if ui
+            .add_enabled(
+                !setup_snapshot,
+                egui::Button::new("Create plan from this backup…"),
+            )
+            .clicked()
             && let Some(snapshot) = self
                 .browser
                 .snapshots
@@ -2836,7 +2886,9 @@ expected_excludes: None,wait_for_network: plan.wait_for_network, source_mounts: 
                 Err(e) => self.error = Some(e.to_string()),
             }
         }
-        ui.small("A plan uses the same repository. Review source folders on this computer before enabling it.");
+        if !setup_snapshot {
+            ui.small("A plan uses the same repository. Review source folders on this computer before enabling it.");
+        }
         ui.add_space(8.);
         ui.strong("Files to restore");
         let mut browse_directory = None;
@@ -3830,6 +3882,58 @@ fn analysis_results<'a>(ui: &mut egui::Ui, mut jobs: impl Iterator<Item = &'a cr
 #[cfg(test)]
 mod tests {
     #[test]
+    fn computer_recovery_view_filters_exact_tags_and_cannot_reuse_stale_kit_as_plan() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut w = Workbench::new(temp.path().join("jobs.json"));
+        let p = Profile {
+            id: "setup".into(),
+            config: vaultbox::Config::defaults(temp.path()),
+        };
+        w.provider(&p);
+        let ordinary: Snapshot = serde_json::from_value(serde_json::json!({
+            "id": "a".repeat(64), "short_id": "aaaaaaaa", "time": "2026-01-02T12:00:00Z",
+            "hostname": "Laptop", "paths": ["/home/test/.config"]
+        }))
+        .unwrap();
+        assert!(
+            !ordinary.computer_setup(),
+            "Older CLI snapshots need no tags field"
+        );
+        let mut setup = ordinary.clone();
+        setup.id = "b".repeat(64);
+        setup.tags = vec![crate::computer_recovery::SNAPSHOT_TAG.into()];
+        let mut misleading = ordinary.clone();
+        misleading.tags = vec![format!("{}-other", crate::computer_recovery::SNAPSHOT_TAG)];
+        w.browser.snapshots = vec![ordinary, setup.clone(), misleading];
+        w.browser.snapshots_loaded = true;
+        w.browser.snapshot = setup.id.clone();
+        w.browser.selected_paths = vec!["/home/test/.config".into()];
+        w.browser.snapshot_filter = "unrelated search".into();
+        w.browse_computer_backups(&p);
+        let ctx = egui::Context::default();
+        for _ in 0..3 {
+            restore_frame(&mut w, &p, &ctx, vec![]);
+        }
+        assert_eq!(w.browser.snapshot_visible, vec![1]);
+        assert!(w.browser.snapshot_filter.is_empty());
+        click_restore_label(&mut w, &p, &ctx, "Create plan from this backup…");
+        assert!(
+            w.plan_edit.is_none(),
+            "A recurring plan must not reuse the stale kit"
+        );
+        assert!(w.runtime.jobs().is_empty());
+        click_restore_label(&mut w, &p, &ctx, "All backups");
+        assert_eq!(w.browser.snapshot_visible, vec![0, 1, 2]);
+        assert_eq!(w.browser.snapshot, setup.id);
+        assert_eq!(w.browser.selected_paths, vec!["/home/test/.config"]);
+        assert!(w.runtime.jobs().is_empty());
+        let mut changed = p.clone();
+        changed.config.repository.push_str("-different");
+        w.provider(&changed);
+        assert!(!w.browser.computer_only);
+        assert!(w.browser.snapshots.is_empty());
+    }
+    #[test]
     fn filename_result_selects_exact_version_without_starting_restore() {
         let temp = tempfile::tempdir().unwrap();
         let mut w = Workbench::new(temp.path().join("jobs.json"));
@@ -3850,6 +3954,7 @@ mod tests {
             },
         }];
         w.browser.snapshots = vec![Snapshot {
+            tags: vec![],
             id: snapshot.clone(),
             short_id: "aaaaaaaa".into(),
             time: "2026-01-01T00:00:00Z".into(),
@@ -5267,6 +5372,7 @@ mod tests {
     fn backup_search_matches_metadata_without_changing_restore_scope() {
         let snapshots = vec![
             Snapshot {
+                tags: vec![],
                 id: "a".repeat(64),
                 short_id: "aaaaaaaa".into(),
                 time: "2026-01-02T12:00:00Z".into(),
@@ -5274,6 +5380,7 @@ mod tests {
                 paths: vec!["/home/test/Årsbilder".into()],
             },
             Snapshot {
+                tags: vec![],
                 id: "b".repeat(64),
                 short_id: "bbbbbbbb".into(),
                 time: "2026-02-03T13:00:00Z".into(),
@@ -5288,11 +5395,15 @@ mod tests {
             "ÅRSBILDER",
             "aaaaaaaa",
         ] {
-            assert_eq!(visible_snapshots(&snapshots, query), vec![0], "{query}");
+            assert_eq!(
+                visible_snapshots(&snapshots, query, false),
+                vec![0],
+                "{query}"
+            );
         }
-        assert_eq!(visible_snapshots(&snapshots, "documents"), vec![1]);
-        assert_eq!(visible_snapshots(&snapshots, ""), vec![0, 1]);
-        assert!(visible_snapshots(&snapshots, "missing").is_empty());
+        assert_eq!(visible_snapshots(&snapshots, "documents", false), vec![1]);
+        assert_eq!(visible_snapshots(&snapshots, "", false), vec![0, 1]);
+        assert!(visible_snapshots(&snapshots, "missing", false).is_empty());
         let temp = tempfile::tempdir().unwrap();
         let mut w = Workbench::new(temp.path().join("jobs.json"));
         let p = Profile {

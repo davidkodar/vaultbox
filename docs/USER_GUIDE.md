@@ -986,3 +986,11 @@ restore selection. It opens the corresponding backup folder without restoring
 anything. Choose a new destination and review the restore as usual. Deleted or
 inaccessible snapshots can still fail at restore time. Search results are kept in
 memory; the normal private job journal retains the query and operation metadata.
+
+### Finding computer setup recovery points
+
+In Saved backups, switch between **All backups** and **Computer setup**. The recovery
+guide opens the latter automatically. Load or refresh to fetch repository snapshots;
+filtering itself does not contact storage or start a restore. Choose the source
+computer and date, then restore the kit and folders into a new staging directory.
+A setup tag is not proof that every setting or credential can be recovered.

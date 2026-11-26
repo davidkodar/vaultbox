@@ -2885,7 +2885,7 @@ impl Gui {
                             extra_excludes,
                             expected_excludes: Some(expected_excludes),
                             folders,
-                            tag: Some("vaultbox-computer-recovery".into()),
+                            tag: Some(crate::computer_recovery::SNAPSHOT_TAG.into()),
                             source_mounts: None,
                             wait_for_network: true,
                         },
@@ -2895,6 +2895,7 @@ impl Gui {
                     }
                 }
                 Some(crate::computer_recovery::Outcome::Browse) => {
+                    self.workbench.browse_computer_backups(&wizard.profile);
                     self.page = 2;
                     self.backup_section = 2;
                 }

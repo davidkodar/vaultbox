@@ -17,6 +17,8 @@ use std::{
 };
 use vaultbox::catalog::Profile;
 
+pub const SNAPSHOT_TAG: &str = "vaultbox-computer-recovery";
+
 const GUIDE: &str = include_str!("../docs/COMPUTER_RECOVERY.md");
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Component {

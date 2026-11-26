@@ -70,6 +70,10 @@ Inventory commands are read-only. Vaultbox never runs inventory text as a script
 2. Reconnect to the existing repository using recovery secrets stored elsewhere.
    Do not initialize a new repository over the old one.
 3. Open **Backups → More → Recover computer setup**, then browse saved backups.
+   This opens the **Computer setup** view, showing snapshots with the exact
+   `vaultbox-computer-recovery` tag. Load or refresh the list, then choose the original
+   computer and date. **All backups** includes ordinary and CLI-created snapshots.
+   The tag describes purpose, not verified completeness or restore success.
 4. Restore the kit and selected folders into a NEW staging directory. Vaultbox
    verifies restored files and rejects existing destination directories.
 5. Read inventory.json. Compare the recorded OS, desktop and original_home with
@@ -100,3 +104,11 @@ A verified restore proves file recovery, not complete desktop compatibility.
 - [GNOME Keyring security FAQ](https://wiki.gnome.org/Projects/GnomeKeyring/SecurityFAQ)
 
 Actual cross-distribution desktop restoration still requires acceptance testing.
+
+## Keeping the recovery inventory current
+
+Run **Protect this computer** again when you want a fresh setup backup. Creating a
+regular recurring plan from a tagged setup snapshot is disabled: it would reuse
+an old package inventory and omit the one-time backup's additional exclusions.
+Ordinary folder backup plans remain available separately. Automated refresh of
+the recovery inventory is not implemented yet.

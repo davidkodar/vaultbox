@@ -28,6 +28,8 @@ pub struct FileItem {
 }
 #[derive(Clone, Debug, Deserialize)]
 pub struct Snapshot {
+    #[serde(default)]
+    pub tags: Vec<String>,
     pub id: String,
     #[serde(default)]
     pub short_id: String,
@@ -36,6 +38,13 @@ pub struct Snapshot {
     pub hostname: String,
     #[serde(default)]
     pub paths: Vec<String>,
+}
+impl Snapshot {
+    pub fn computer_setup(&self) -> bool {
+        self.tags
+            .iter()
+            .any(|tag| tag == crate::computer_recovery::SNAPSHOT_TAG)
+    }
 }
 #[derive(Clone, Debug, Deserialize)]
 pub struct SnapshotItem {
