@@ -2012,7 +2012,9 @@ impl Workbench {
             return;
         }
         ui.collapsing("Create a backup plan", |ui| {
-            ui.horizontal(|ui| {
+            ui.label("New plans start with automatic backups off and a 24-hour interval. Edit the plan to review its schedule and enable it.");
+            if folders.is_empty() { ui.label("Choose source folders above before creating a plan."); }
+            ui.horizontal_wrapped(|ui| {
                 ui.add(
                     egui::TextEdit::singleline(&mut self.plan_name)
                         .hint_text("Plan name, for example Documents"),
@@ -2058,50 +2060,61 @@ impl Workbench {
                 continue;
             }
             let plan = self.plans.items[index].clone();
-            egui::Frame::group(ui.style()).inner_margin(14.).show(ui,|ui|{
-                ui.set_min_width(ui.available_width());ui.strong(&plan.name);
-                ui.label(plan.folders.iter().map(|p|p.display().to_string()).collect::<Vec<_>>().join(" · "));
+            ui.push_id(&plan.id, |ui| egui::Frame::group(ui.style()).inner_margin(14.).show(ui,|ui|{
+                ui.set_min_width(ui.available_width());
+                ui.heading(&plan.name);
                 let same = plan.config == p.config;
                 let latest = self.runtime.jobs().iter().rev().find(|job|
                     job.provider_id == p.id && matches!(&job.task, Task::Backup { tag: Some(tag), .. } if tag == &plan.tag()));
                 let pending = self.runtime.jobs().iter().any(|job| job.provider_id == p.id && job.state.unfinished()
                     && matches!(&job.task, Task::Backup { tag: Some(tag), .. } if tag == &plan.tag()));
                 let readiness = self.plan_readiness(&plan, p, self.scheduling_paused);
-                if readiness.warning() { ui.colored_label(ui.visuals().warn_fg_color, readiness.explanation()); } else { ui.label(readiness.explanation()); }
+                ui.strong(readiness.schedule_label(&plan));
+                if readiness.warning() {
+                    ui.colored_label(ui.visuals().warn_fg_color, readiness.explanation());
+                } else if readiness != crate::scheduling::Readiness::Ready {
+                    ui.label(readiness.explanation());
+                }
+                ui.small(format!("{} source {}", plan.folders.len(), if plan.folders.len() == 1 { "folder" } else { "folders" }));
                 if let Some(job) = latest {
-                    ui.label(format!("Latest recorded backup: {} · {} · {}", job.state.label(),
-                        history::timestamp(job.finished.or(job.started).unwrap_or(job.created)),
-                        if job.automatic { "Automatic" } else { "Manual" }));
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Latest backup");
+                        crate::activity_ui::badge(ui, job.state.label());
+                        ui.label(history::local_timestamp(job.finished.or(job.started).unwrap_or(job.created)));
+                        ui.weak(if job.automatic { "Automatic" } else { "Manual" });
+                    });
                     if !job.detail.is_empty() {
-                        egui::CollapsingHeader::new("Backup result details").id_salt(("plan-result", &plan.id)).show(ui, |ui| { ui.label(&job.detail); });
+                        ui.collapsing("Backup result details", |ui| { ui.label(&job.detail); });
                     }
                 } else { ui.small("No backup for this plan in the retained job history."); }
-                if pending { ui.label("A backup for this plan is already queued or running."); }
                 if !same {ui.colored_label(ui.visuals().warn_fg_color,"Provider configuration changed. Review and create a new plan before running this one.");}
+                if !plan.enabled { ui.small("Run now performs one backup. Enable scheduled backups in Edit plan for recurring protection."); }
+                ui.add_space(8.);
                 ui.horizontal_wrapped(|ui|{
                     if ui.add_enabled(same && !self.runtime.blocked() && !pending,egui::Button::new("Run now")).clicked(){self.enqueue(p,Task::Backup {wait_for_network: plan.wait_for_network, source_mounts: plan.source_mounts.clone(), folders:plan.folders.clone(),tag:Some(plan.tag())});}
-                    if ui.add_enabled(same && !self.runtime.blocked(),egui::Button::new("Preview retention")).clicked(){self.enqueue(p,Task::RetentionPreview {tag:plan.tag(),policy:plan.retention.clone()});}
-                });
-                ui.label(readiness.schedule_label(&plan));
-                if plan.wait_for_network && crate::network_status::remote_repository(&plan.config.repository) {
-                    ui.small(match self.runtime.network_state() {
-                        crate::network_status::State::Available => "Network interface available; provider reachability is checked when the backup runs.",
-                        crate::network_status::State::Offline => "No active network interface detected. Reconnecting releases waiting automatic backups.",
-                        crate::network_status::State::Unknown => "Network status is unknown. Repository access will be checked when the backup runs.",
-                    });
-                }
-
-                if let Some(guards) = &plan.source_mounts {
-                    ui.small("Source-drive protection enabled");
-                    if let Some(problem) = self.runtime.source_problem(guards) { ui.label(problem); }
-                } else { ui.small("Source-drive protection is not configured. Use Edit plan to remember connected drives."); }
-
-                if !plan.enabled { ui.small("Run now starts one backup only. Open Edit plan and select Enable scheduled backups to turn on the recurring schedule."); }
-                ui.horizontal_wrapped(|ui|{
                     if ui.add_enabled(same && !self.runtime.blocked(),egui::Button::new("Edit plan…")).clicked(){match plan_folder_text(&plan.folders) { Ok(text) => { self.plan_folders=text;self.plan_new=false;self.plan_edit=Some(plan.clone()); }, Err(error) => self.error=Some(error.to_string()) }}
-                    if ui.add_enabled(!self.runtime.blocked(),egui::Button::new("Remove plan…")).clicked(){self.plan_remove=Some(plan.clone());}
+                    ui.menu_button("More", |ui| {
+                        if ui.add_enabled(same && !self.runtime.blocked(),egui::Button::new("Preview retention")).clicked(){self.enqueue(p,Task::RetentionPreview {tag:plan.tag(),policy:plan.retention.clone()});ui.close_menu();}
+                        if ui.add_enabled(!self.runtime.blocked(),egui::Button::new("Remove plan…")).clicked(){self.plan_remove=Some(plan.clone());ui.close_menu();}
+                    });
                 });
-            });
+                ui.collapsing("Source folders and scheduling details", |ui| {
+                    for folder in &plan.folders { ui.label(folder.display().to_string()); }
+                    if readiness == crate::scheduling::Readiness::Ready { ui.label(readiness.explanation()); }
+                    if plan.wait_for_network && crate::network_status::remote_repository(&plan.config.repository) {
+                        ui.small(match self.runtime.network_state() {
+                            crate::network_status::State::Available => "Network interface available; provider reachability is checked when the backup runs.",
+                            crate::network_status::State::Offline => "No active network interface detected. Reconnecting releases waiting automatic backups.",
+                            crate::network_status::State::Unknown => "Network status is unknown. Repository access will be checked when the backup runs.",
+                        });
+                    }
+                    if let Some(guards) = &plan.source_mounts {
+                        ui.small("Source-drive protection enabled");
+                        if let Some(problem) = self.runtime.source_problem(guards) { ui.label(problem); }
+                    } else { ui.small("Source-drive protection is not configured. Use Edit plan to remember connected drives."); }
+                });
+            }));
+            ui.add_space(8.);
         }
     }
     fn storage_analysis(&mut self, ui: &mut egui::Ui, p: &Profile) {
