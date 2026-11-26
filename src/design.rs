@@ -138,8 +138,14 @@ pub fn nav_status(
         ui.painter().rect_filled(rect, 7., fill);
     }
     if response.has_focus() {
-        ui.painter()
-            .rect_stroke(rect, 7., ui.visuals().selection.stroke);
+        ui.painter().rect_stroke(
+            rect.shrink(1.),
+            7.,
+            Stroke::new(2_f32, ui.visuals().text_color()),
+        );
+        if response.gained_focus() {
+            response.scroll_to_me(Some(egui::Align::Center));
+        }
     }
     let color = if ui.is_enabled() {
         ui.visuals().text_color()
@@ -174,6 +180,22 @@ pub fn nav_status(
     response
         .on_disabled_hover_text(&accessible)
         .on_hover_text(accessible)
+}
+
+/// Search shortcuts stay local to an enabled page and never clear a hidden field.
+/// egui clears focus on Escape at frame start, so include the previous focus owner.
+pub fn search_shortcuts(ui: &mut egui::Ui, id: egui::Id, text: &mut String) -> bool {
+    if !ui.is_enabled() {
+        return false;
+    }
+    let focus = ui.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::F));
+    if ui.memory(|m| m.has_focus(id) || m.had_focus_last_frame(id))
+        && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+    {
+        text.clear();
+        return true;
+    }
+    focus
 }
 
 pub fn primary(ui: &mut egui::Ui, label: &str) -> Response {

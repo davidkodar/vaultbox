@@ -1518,10 +1518,13 @@ impl Workbench {
                 .fill(ui.visuals().extreme_bg_color)
                 .inner_margin(8.)
                 .show(ui, |ui| {
+                    let search_id = ui.make_persistent_id(("file-search", &p.id));
+                    let focus_search =
+                        crate::design::search_shortcuts(ui, search_id, &mut self.browser.filter);
                     let search = ui
                         .add(
                             egui::TextEdit::singleline(&mut self.browser.filter)
-                                .id_salt(("file-search", &p.id))
+                                .id(search_id)
                                 .hint_text("Search in this folder")
                                 .desired_width(if compact_toolbar {
                                     ui.available_width().clamp(80., 180.)
@@ -1530,11 +1533,12 @@ impl Workbench {
                                 })
                                 .frame(false),
                         )
-                        .on_hover_text("Filter filenames in this folder (Ctrl+F)");
-                    if ui.is_enabled()
-                        && ui.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::F))
-                    {
+                        .on_hover_text(
+                            "Ctrl+F: search this folder. Escape: clear the focused search.",
+                        );
+                    if focus_search {
                         search.request_focus();
+                        search.scroll_to_me(Some(egui::Align::Center));
                     }
                 });
             if !self.browser.filter.is_empty() && ui.button("Clear search").clicked() {
@@ -2437,12 +2441,26 @@ impl Workbench {
         }
         if self.browser.snapshots_loaded {
             ui.horizontal_wrapped(|ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.browser.snapshot_filter)
-                        .hint_text("Find backup: computer, date, folder or ID")
-                        .desired_width(ui.available_width().clamp(160., 380.)),
-                )
-                .on_hover_text("Search loaded backup metadata; no remote request is made.");
+                let search_id = ui.make_persistent_id(("backup-search", &p.id));
+                let focus_search = crate::design::search_shortcuts(
+                    ui,
+                    search_id,
+                    &mut self.browser.snapshot_filter,
+                );
+                let search = ui
+                    .add(
+                        egui::TextEdit::singleline(&mut self.browser.snapshot_filter)
+                            .id(search_id)
+                            .hint_text("Find backup: computer, date, folder or ID")
+                            .desired_width(ui.available_width().clamp(160., 380.)),
+                    )
+                    .on_hover_text(
+                        "Ctrl+F: search loaded backups locally. Escape: clear the focused search.",
+                    );
+                if focus_search {
+                    search.request_focus();
+                    search.scroll_to_me(Some(egui::Align::Center));
+                }
                 if !self.browser.snapshot_filter.is_empty()
                     && ui.button("Clear backup search").clicked()
                 {
@@ -3492,6 +3510,68 @@ fn analysis_results<'a>(ui: &mut egui::Ui, mut jobs: impl Iterator<Item = &'a cr
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn backup_search_shortcuts_preserve_restore_selection_and_respect_disabled_ui() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut w = Workbench::new(temp.path().join("jobs.json"));
+        let p = Profile {
+            id: "fixture".into(),
+            config: vaultbox::Config::defaults(temp.path()),
+        };
+        w.provider(&p);
+        w.browser.snapshots_loaded = true;
+        w.browser.snapshot_filter = "old search".into();
+        w.browser.selected_paths = vec!["/Documents/keep.txt".into()];
+        let ctx = egui::Context::default();
+        let key = |key, modifiers| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+        restore_frame(&mut w, &p, &ctx, vec![]);
+        restore_frame(
+            &mut w,
+            &p,
+            &ctx,
+            vec![key(egui::Key::Escape, egui::Modifiers::NONE)],
+        );
+        assert_eq!(
+            w.browser.snapshot_filter, "old search",
+            "Unfocused search is untouched"
+        );
+        restore_frame(
+            &mut w,
+            &p,
+            &ctx,
+            vec![key(egui::Key::F, egui::Modifiers::CTRL)],
+        );
+        restore_frame(
+            &mut w,
+            &p,
+            &ctx,
+            vec![key(egui::Key::Escape, egui::Modifiers::NONE)],
+        );
+        assert!(w.browser.snapshot_filter.is_empty());
+        assert_eq!(w.browser.selected_paths, vec!["/Documents/keep.txt"]);
+        assert!(w.runtime.jobs().is_empty());
+        w.browser.snapshot_filter = "keep disabled".into();
+        let _ = ctx.run(
+            egui::RawInput {
+                events: vec![key(egui::Key::Escape, egui::Modifiers::NONE)],
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.disable();
+                    w.restores(ui, &p);
+                });
+            },
+        );
+        assert_eq!(w.browser.snapshot_filter, "keep disabled");
+    }
+
     #[test]
     fn backup_load_failures_preserve_selection_and_retry_exact_folder() {
         let temp = tempfile::tempdir().unwrap();
