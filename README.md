@@ -68,13 +68,13 @@ Click any screenshot to view it at full size.
 
 - Restic backups of selected folders with live progress, current-file information
   when reported by restic, completion summaries, and editable exclusion patterns.
-- Named backup plans with opt-in interval scheduling while Vaultbox is running.
-- Guided computer-setup backups: review desktop settings, app data, Firefox profiles,
-  optional private keys and personal files, with explicit cache exclusions, a private
-  package inventory, verified staging, per-component file comparison and reviewed
-  application with durable undo copies. Firefox recovers into a separate profile;
-  compatible system packages can be reviewed and reinstalled through your terminal. This is not an OS image or automatic
-  desktop reinstallation; see [Computer recovery](docs/COMPUTER_RECOVERY.md).
+- Full recovery points with incremental, deduplicated storage: each successful
+  restic snapshot can be selected for restore without assembling a backup chain.
+- Named backup plans with opt-in interval scheduling while Vaultbox is running,
+  network-aware waiting, and optional source-drive identity checks.
+- Create a reviewed plan from an ordinary existing snapshot, including CLI-created
+  backups. Source folders and scheduling are reviewed rather than silently importing
+  external cron jobs or systemd timers.
 - Filename search across backup snapshots, with literal text matching, version/date
   selection and reviewed restores. Search results remain in memory; no persistent
   filename index is created.
@@ -89,11 +89,37 @@ Click any screenshot to view it at full size.
 - Live-drive service controls, managed mount setup and cache settings, upload/cache
   monitoring, and optional read-only backup mounts. Backup mounts are unmounted
   before exclusive maintenance; other external repository users still need coordination.
-- **Recovery rehearsal:** check repository access and local space, restore and verify
-  one small file in a private test folder, then record your own content check.
-  Results identify the snapshot and clearly state what was not tested.
+
+### Computer setup and recovery
+
+- **Protect this computer:** guided selection of desktop/app settings, application
+  data, Firefox profiles and personal files, with optional SSH/GPG keys and Downloads.
+  Detects configured XDG locations and localized personal-folder names, and explains
+  skipped or unavailable locations.
+- A private recovery kit records the OS, desktop, package inventory, selected paths,
+  exclusions and recovery instructions. Computer-setup backups check remembered
+  source filesystems by default, with an explicit opt-out for unsupported locations.
+- **Recover after reinstall:** reconnect an existing repository and find tagged
+  computer-setup backups without needing the old Vaultbox history. Select the
+  original computer and saved date; ordinary and CLI backups remain in All backups.
+- Verified restore into a new staging folder, followed by per-component comparison
+  and explicit application of selected files. Existing files are kept by default;
+  private undo copies are saved before changes, and undo refuses to discard later edits.
+- Firefox recovery into a separate profile with a reviewed offline launch. Compatible
+  system packages can be reviewed individually and reinstalled through the system
+  package manager in a terminal; opening the installer does not prove installation.
+- **Recovery rehearsal:** check repository access, credentials and local space,
+  then restore and verify one regular file up to 100 MiB in a private test folder.
+  Your content confirmation is separate. Snapshot-specific results show what passed
+  and what was not tested; the latest and latest successful rehearsals are retained.
 - **Recovery copies:** discover local undo receipts independently of Activity history,
-  review undo, see estimated disk usage, and explicitly delete unneeded copies.
+  inspect status and estimated disk usage, review undo, and explicitly confirm
+  irreversible copy cleanup. Interrupted cleanup can be reviewed and continued.
+
+This is file and settings recovery, not an OS image, automatic configuration/database
+migration, or whole-system rollback. Setup inventories currently need a fresh
+**Protect this computer** run to update them. A rehearsal verifies its selected file,
+not the entire backup. See [Computer recovery](docs/COMPUTER_RECOVERY.md).
 
 ### Credentials and recovery
 
@@ -115,8 +141,11 @@ Click any screenshot to view it at full size.
 ### Desktop experience and activity
 
 - Native Wayland/X11 GUI with Omarchy colors or system light/dark preference,
-  adjustable UI scale, and window opacity where supported by the display/compositor.
+  adjustable UI scale from 0.5× to 4×, and window opacity where supported by the
+  display/compositor.
 - Your default or selected file manager, including Strata; no Nautilus requirement.
+- Keyboard search shortcuts, visible keyboard focus, folder-navigation history,
+  and centered, scrollable dialogs that fit smaller windows.
 - Activity views for running jobs, items needing attention and action history,
   with provider/source/state filters and a distinction between manual and automatic work.
 - Background workers for storage operations, job cancellation and error details.
@@ -129,8 +158,9 @@ Click any screenshot to view it at full size.
   The Vaultbox icon works with StatusNotifier trays, including Omarchy’s top bar
   and traditional desktop panels, with bundled icon fallbacks and shortcuts to
   Activity, Backups, Settings and schedule pause controls.
-- A skippable Getting started guide for cloud files, encrypted backups, and existing
-  setups, available again from the sidebar.
+- A skippable Getting started guide for cloud files, encrypted backups, existing
+  setups, computer protection and recovery after reinstalling, available again from
+  the sidebar.
 - Settings, provider management, and an About page with credits and repository links.
 - Atomic local installation with a previous-executable rollback and a restart-needed
   notice when the installed executable changes; active jobs are not stopped.
@@ -172,7 +202,8 @@ cargo build --release --locked --offline
 ## First use
 
 The Getting started guide opens on a normal launch until you dismiss it. Choose
-cloud files, backups, or an existing setup; each path links to the relevant tools.
+cloud files, backups, an existing setup, computer protection, or recovery after
+reinstalling; each path links to the relevant tools.
 You can skip it and reopen it from the sidebar whenever you need it. The guide
 does not mark a connection or backup as verified just because you opened a page.
 
@@ -188,13 +219,26 @@ does not mark a connection or backup as verified just because you opened a page.
 5. Select backup folders and create a plan. Scheduling starts disabled. Unattended
    backups need access to the restic password and, for rclone-backed repositories,
    unlocked cloud credentials. Save encryption/recovery secrets separately.
-6. Perform a test restore before relying on a backup.
+6. Choose **Backups → More → Run a recovery rehearsal** to verify a small restored
+   file, then open it and record your content check before relying on the backup.
 
 Closing the window asks whether to quit or keep running in the background.
 Background jobs require the computer to remain on and your user session active.
 Fully quit and reopen Vaultbox after installing an update. Existing independent
 mount services are separate: locking cloud credentials or quitting Vaultbox does
 not automatically stop those mounts.
+
+## Common workflows
+
+| I want to… | Where to start |
+| --- | --- |
+| Connect another storage account | **Add storage** → guided provider setup |
+| Continue an ordinary existing backup | **Backups → Saved backups → Create plan from this backup** |
+| Save this computer's settings and app inventory | **Backups → More → Protect this computer** |
+| Recover after reinstalling Linux | **Getting started → Recover after reinstall** |
+| Apply staged settings with reviewed replacements | **Backups → Review and apply recovered setup**, after a verified restore |
+| Test a small restore | **Backups → More → Run a recovery rehearsal** |
+| Undo applied settings or remove preserved copies | **Backups → More → Manage recovery copies** |
 
 ## Documentation
 
@@ -207,6 +251,7 @@ not automatically stop those mounts.
 | [Architecture](docs/ARCHITECTURE.md) | Modules, storage formats, workers and safety boundaries |
 | [Contributing](CONTRIBUTING.md) | Development commands and test requirements |
 | [Privacy](docs/PRIVACY.md) | Data flows, local records, credentials and disconnecting accounts |
+| [Computer recovery](docs/COMPUTER_RECOVERY.md) | Setup backups, reinstall guidance, reviewed application, undo and limitations |
 | [Recovery](docs/RECOVERY.md) | What to preserve and how to test recovery on a replacement computer |
 | [Security](SECURITY.md) | Credentials, reporting vulnerabilities and known limitations |
 
@@ -219,7 +264,9 @@ the storage tool, and partially completed operations are not replayed automatica
 Backup source preflight reports unavailable folders and unreadable exclusions before
 starting restic, with path-specific errors. Saved plans offer opt-in source-drive
 protection: remember connected filesystem UUIDs and wait when a drive is missing
-or replaced. One-off backups still require you to verify that source drives are mounted.
+or replaced. Ordinary **Back up now** jobs are unprotected one-off backups;
+computer-setup backups have their own default-enabled drive checks. In all cases,
+connect the expected drives and inspect their contents before recording identities.
 
 Credentials and personal configurations belong outside this repository. Do not
 commit rclone configuration, SSH keys, restic passwords, job/history files, backup
