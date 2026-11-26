@@ -97,7 +97,7 @@ fn introduction(ui: &mut egui::Ui, wizard: &mut Wizard) {
     if !crate::cloud_store::enabled() {
         ui.colored_label(
             ui.visuals().warn_fg_color,
-            "First enable encrypted storage in Settings → Credentials. New connections require it.",
+            "First enable encrypted storage in Settings / Credentials. New connections require it.",
         );
     }
     card(ui, |ui| {
@@ -263,12 +263,28 @@ pub fn show(ctx: &egui::Context, wizard: &mut Wizard, can_add: bool) -> Outcome 
             ui.set_max_width(740.);
             ui.style_mut().wrap_mode=Some(egui::TextWrapMode::Wrap);
             let phase=wizard.phase();
-            let current=match phase {Phase::Choose=>0,Phase::Configure=>1,Phase::Verify=>2,Phase::Connect|Phase::Saved=>3};
-            ui.horizontal_wrapped(|ui| {for (index,label) in ["Choose storage","Authorize","Check connection","Review & save"].iter().enumerate() {
+            let current=match phase {Phase::Choose=>0,Phase::Configure=>1,Phase::Verify=>2,Phase::Connect=>3,Phase::Saved=>4};
+            ui.strong(format!("Step {} of 5 · {}", current + 1, match phase {
+                Phase::Choose => "Choose your storage",
+                Phase::Configure => "Sign in or configure access",
+                Phase::Verify => "Check storage access",
+                Phase::Connect => "Review and save credentials",
+                Phase::Saved => if wizard.renewal { "Reconnection complete" } else { "Add storage to Vaultbox" },
+            }));
+            ui.horizontal_wrapped(|ui| {for (index,label) in ["Choose","Sign in","Check","Save","Finish"].iter().enumerate() {
                 let text=format!("{}  {}",index+1,label);
                 ui.label(if index==current {RichText::new(text).strong().color(ui.visuals().hyperlink_color)} else {RichText::new(text).weak()}); ui.add_space(12.);
             }});
             ui.separator();
+            if phase != Phase::Choose {
+                let provider = PROVIDERS[wizard.provider];
+                ui.horizontal_wrapped(|ui| {
+                    if let Some(brand) = crate::provider_logo::Brand::from_backend(provider.backend).or_else(|| crate::provider_logo::Brand::from_name(provider.name)) { brand.show(ui, 24.); }
+                    ui.strong(provider.name);
+                    ui.label(&wizard.name);
+                });
+                ui.add_space(8.);
+            }
             egui::ScrollArea::vertical().id_salt("connection-content").max_height((ctx.screen_rect().height()-200.).clamp(180.,700.)).show(ui,|ui| {
                 match phase {
                     Phase::Choose=>introduction(ui,wizard),
@@ -289,8 +305,9 @@ pub fn show(ctx: &egui::Context, wizard: &mut Wizard, can_add: bool) -> Outcome 
                         if let Some(path)=wizard.config_path.clone() && ui.add_enabled(wizard.can_save(),egui::Button::new(if wizard.renewal {"Save renewed authorization"}else{"Save connection"})).clicked(){wizard.save(path);}
                     },
                     Phase::Saved=>{
-                        card(ui,|ui|{ui.heading(if wizard.renewal {"Account reconnected"} else {"Your storage is connected"});ui.label(&wizard.name);ui.label("Authorization is saved locally. You remain in control of access through the provider's account settings.");});
-                        if !wizard.renewal && ui.add_enabled(can_add,egui::Button::new("Add storage to sidebar")).clicked(){result.add=true;}
+                        card(ui,|ui|{ui.heading(if wizard.renewal {"Account reconnected"} else {"Connection saved · Ready to add"});ui.label(&wizard.name);ui.label("Authorization is saved locally. You remain in control of access through the provider's account settings.");});
+                        if !wizard.renewal && ui.add_enabled_ui(can_add, |ui| crate::design::primary(ui, "Add storage and open overview")).inner.clicked(){result.add=true;}
+                        if !wizard.renewal { ui.label("This adds the provider to your sidebar. You can then browse files or set up encrypted backups."); }
                         if !wizard.renewal {ui.small("If you close now, the saved connection remains available to import later.");}
                     }
                 }
@@ -305,7 +322,7 @@ pub fn show(ctx: &egui::Context, wizard: &mut Wizard, can_add: bool) -> Outcome 
                     if ui.add_enabled(crate::cloud_store::enabled() && (provider.backend!="iclouddrive" || wizard.icloud_consent),egui::Button::new(RichText::new(label).strong()).min_size(egui::vec2(180.,36.))).clicked() && let Err(error)=wizard.begin(){wizard.error=Some(format!("{error:#}"));}
                     if !wizard.renewal && ui.button("Import existing").clicked(){result.import=true;}
                 }
-                if ui.add_enabled(!wizard.saving(),egui::Button::new(if phase==Phase::Saved {"Done"}else{"Cancel setup"})).clicked(){result.close=true;}
+                if ui.add_enabled(!wizard.saving(),egui::Button::new(if phase==Phase::Saved { if wizard.renewal { "Done" } else { "Close without adding" } }else{"Cancel setup"})).clicked(){result.close=true;}
                 if let Some(url)=PROVIDERS[wizard.provider].revoke_url(){ui.hyperlink_to("Manage provider access",url);}
             });
             if wizard.saving(){ui.label("Saving connection. Please wait for the result.");}
