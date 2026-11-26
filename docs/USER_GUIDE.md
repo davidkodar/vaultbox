@@ -54,7 +54,12 @@ refresh no longer lists the selected backup, choose an available backup before
 restoring.
 The restore browser separates **Files to restore** from **Restore destination on
 this computer**. Restored paths are recreated inside a new local destination;
-review is still required before queuing the restore.
+review is still required before queuing the restore. Use **Snapshot root** and
+folder breadcrumbs to move through a snapshot. Folder rows show **Folder** rather
+than a misleading zero-byte size; file sizes follow your selected display units.
+**Review selected paths** lets you remove individual paths, including selections
+from other folders. This changes only the planned restore. A selected parent
+folder still includes its contents even if a separately selected child is removed.
 
 Active backup progress appears above backup health, with preparation, scanning,
 processing and finalization states. The health card links directly to restoration

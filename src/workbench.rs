@@ -159,6 +159,28 @@ fn visible_files(items: &[FileItem], filter: &str, order: FileOrder) -> Vec<usiz
     indices
 }
 
+fn snapshot_breadcrumbs(directory: &str) -> Vec<(String, String)> {
+    let mut path = String::new();
+    directory
+        .split('/')
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            path.push('/');
+            path.push_str(part);
+            (part.to_owned(), path.clone())
+        })
+        .collect()
+}
+
+fn snapshot_item_description(item: &SnapshotItem, binary: bool) -> String {
+    match item.kind.as_str() {
+        "dir" => "Folder".into(),
+        "file" => vaultbox::capacity::format_bytes(Some(item.size), binary),
+        "symlink" => "Symbolic link".into(),
+        other => other.to_owned(),
+    }
+}
+
 fn visible_snapshots(snapshots: &[Snapshot], filter: &str) -> Vec<usize> {
     let query = filter.trim().to_lowercase();
     snapshots
@@ -2311,11 +2333,31 @@ impl Workbench {
         ui.small("A plan uses the same repository. Review source folders on this computer before enabling it.");
         ui.add_space(8.);
         ui.strong("Files to restore");
+        let mut browse_directory = None;
         ui.horizontal_wrapped(|ui| {
-            ui.label(&self.browser.snapshot_directory);
+            ui.add_enabled_ui(pending.is_none() && snapshot_available, |ui| {
+                if ui
+                    .selectable_label(self.browser.snapshot_directory == "/", "Snapshot root")
+                    .clicked()
+                {
+                    browse_directory = Some("/".to_owned());
+                }
+                for (label, path) in snapshot_breadcrumbs(&self.browser.snapshot_directory) {
+                    ui.weak("/");
+                    if ui
+                        .selectable_label(path == self.browser.snapshot_directory, label)
+                        .on_hover_text(&path)
+                        .clicked()
+                    {
+                        browse_directory = Some(path);
+                    }
+                }
+            });
             if ui
                 .add_enabled(
-                    pending.is_none() && self.browser.snapshot_directory != "/",
+                    pending.is_none()
+                        && snapshot_available
+                        && self.browser.snapshot_directory != "/",
                     egui::Button::new("Parent"),
                 )
                 .clicked()
@@ -2326,15 +2368,18 @@ impl Workbench {
                     .filter(|p| !p.is_empty())
                     .unwrap_or("/")
                     .to_owned();
-                self.enqueue(
-                    p,
-                    Task::SnapshotFiles {
-                        snapshot: self.browser.snapshot.clone(),
-                        directory,
-                    },
-                );
+                browse_directory = Some(directory);
             }
         });
+        if let Some(directory) = browse_directory {
+            self.enqueue(
+                p,
+                Task::SnapshotFiles {
+                    snapshot: self.browser.snapshot.clone(),
+                    directory,
+                },
+            );
+        }
         ui.checkbox(
             &mut self.browser.restore_entire,
             "Restore the entire snapshot",
@@ -2355,14 +2400,23 @@ impl Workbench {
                         ui.horizontal(|ui| {
                             ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
                             let mut selected = self.browser.selected_paths.contains(&item.path);
-                            if ui.checkbox(&mut selected, &item.path).changed() {
+                            let path_width = (ui.available_width() - 180.).max(80.);
+                            let row_height = ui.spacing().interact_size.y;
+                            if file_cell(
+                                ui,
+                                [path_width, row_height],
+                                egui::Checkbox::new(&mut selected, &item.path),
+                            )
+                            .on_hover_text(&item.path)
+                            .changed()
+                            {
                                 if selected {
                                     self.browser.selected_paths.push(item.path.clone());
                                 } else {
                                     self.browser.selected_paths.retain(|p| p != &item.path);
                                 }
                             }
-                            ui.small(format!("{} · {} bytes", item.kind, item.size));
+                            ui.small(snapshot_item_description(item, self.binary_units));
                             if item.kind == "dir" && ui.small_button("Browse").clicked() {
                                 open = Some(item.path.clone());
                             }
@@ -2385,7 +2439,7 @@ impl Workbench {
         {
             ui.label("This snapshot folder is empty.");
         }
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(if self.browser.restore_entire {
                 "The entire snapshot will be restored.".into()
             } else {
@@ -2406,9 +2460,20 @@ impl Workbench {
         });
         if !self.browser.selected_paths.is_empty() && !self.browser.restore_entire {
             ui.collapsing("Review selected paths", |ui| {
-                for path in &self.browser.selected_paths {
-                    ui.label(path);
-                }
+                ui.small("Selections are kept when you browse other folders. Removing a path here changes only the planned restore, not your backup.");
+                let mut remove = None;
+                egui::ScrollArea::vertical().id_salt("restore-selection-review").max_height(160.).show(ui, |ui| {
+                    for path in &self.browser.selected_paths {
+                        ui.push_id(path, |ui| {
+                            ui.horizontal(|ui| {
+                                if ui.small_button("Remove").on_hover_text(format!("Remove {path} from the restore selection")).clicked() { remove = Some(path.clone()); }
+                                ui.add(egui::Label::new(path).truncate()).on_hover_text(path);
+                            });
+                        });
+                    }
+                });
+                if let Some(path) = remove { self.browser.selected_paths.retain(|selected| *selected != path); }
+                ui.small("If a selected parent folder remains, its contents are still included.");
             });
         }
         ui.add_space(8.);
@@ -4205,6 +4270,87 @@ mod tests {
             w.browser.snapshot,
             "a".repeat(64),
             "Refresh must not silently choose another backup"
+        );
+    }
+
+    #[test]
+    fn snapshot_breadcrumbs_and_selection_review_preserve_literal_restore_paths() {
+        assert_eq!(
+            snapshot_breadcrumbs("/Documents/Årsbilder [1]"),
+            vec![
+                ("Documents".into(), "/Documents".into()),
+                ("Årsbilder [1]".into(), "/Documents/Årsbilder [1]".into()),
+            ]
+        );
+        assert!(snapshot_breadcrumbs("/").is_empty());
+        let mut item = SnapshotItem {
+            path: "/example".into(),
+            kind: "dir".into(),
+            size: 0,
+        };
+        assert_eq!(snapshot_item_description(&item, false), "Folder");
+        item.kind = "file".into();
+        item.size = 1_048_576;
+        assert_eq!(snapshot_item_description(&item, true), "1.00 MiB");
+        assert_eq!(snapshot_item_description(&item, false), "1.05 MB");
+        item.kind = "symlink".into();
+        assert_eq!(snapshot_item_description(&item, false), "Symbolic link");
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = Workbench::new(dir.path().join("jobs.json"));
+        let p = Profile {
+            id: "fixture".into(),
+            config: vaultbox::Config::defaults(dir.path()),
+        };
+        w.provider(&p);
+        w.browser.snapshot = "a".repeat(64);
+        w.browser.snapshot_directory = "/Documents/Årsbilder [1]".into();
+        w.browser.snapshot_loaded = true;
+        w.browser.selected_paths =
+            vec!["/Pictures/old [1].jpg".into(), "/Documents/keep.txt".into()];
+        w.browser.snapshot_items = vec![SnapshotItem {
+            path: "/Documents/Årsbilder [1]".into(),
+            kind: "dir".into(),
+            size: 0,
+        }];
+        let ctx = egui::Context::default();
+        restore_frame(&mut w, &p, &ctx, vec![]);
+        let layout = restore_frame(&mut w, &p, &ctx, vec![]);
+        let path_x = layout
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::epaint::Shape::Text(t) if t.galley.text() == "/Documents/Årsbilder [1]" => {
+                    Some(t.pos.x)
+                }
+                _ => None,
+            })
+            .expect("Snapshot path is rendered");
+        assert!(
+            path_x < 100.,
+            "Snapshot checkbox must stay left-aligned: {path_x}"
+        );
+        click_restore_label(&mut w, &p, &ctx, "Review selected paths");
+        click_restore_label(&mut w, &p, &ctx, "Remove");
+        assert_eq!(w.browser.selected_paths, vec!["/Documents/keep.txt"]);
+        assert!(!w.browser.restore_entire);
+        assert!(
+            w.runtime.jobs().is_empty(),
+            "Editing selection must not change storage"
+        );
+        click_restore_label(&mut w, &p, &ctx, "Documents");
+        assert!(
+            matches!(&w.runtime.jobs()[0].task, Task::SnapshotFiles { snapshot, directory } if snapshot == &"a".repeat(64) && directory == "/Documents")
+        );
+        assert_eq!(
+            w.browser.snapshot_directory, "/Documents/Årsbilder [1]",
+            "Wait for successful navigation"
+        );
+        assert_eq!(w.browser.selected_paths, vec!["/Documents/keep.txt"]);
+        click_restore_label(&mut w, &p, &ctx, "Snapshot root");
+        assert_eq!(
+            w.runtime.jobs().len(),
+            1,
+            "Pending loads block another breadcrumb request"
         );
     }
 
