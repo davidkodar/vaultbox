@@ -131,7 +131,8 @@ The backup password cannot be retrieved from a kit that it is needed to decrypt.
 10. Start apps one at a time. Check bookmarks, sample files and credential access.
     Confirm a restore test in Vaultbox and review backup plans for the NEW machine.
 
-The restore guide does not automatically apply settings or install packages.
+Staging does not apply settings or install packages. After a successful verified
+restore, **Backups → Review and apply recovered setup** opens a separate review.
 A verified restore proves file recovery, not complete desktop compatibility.
 
 ## References
@@ -156,9 +157,9 @@ the recovery inventory is not implemented yet.
 
 Restoring a snapshot and applying settings are different steps. Vaultbox restores
 into a new directory, refuses an existing destination and verifies restored data.
-It does not overwrite the current desktop as part of recovery.
+Applying to your current home is a separate, explicit action.
 
-Before manually applying a component, check:
+Before applying a component, check:
 
 - **Current changes:** preserve the current app configuration first. Replacing it
   with an older version can discard newer preferences, bookmarks or account changes.
@@ -172,8 +173,60 @@ Before manually applying a component, check:
   cloud sync can overwrite local changes or propagate them elsewhere. Review the
   application's own recovery/sync process before reconnecting it.
 
-An automated compare/merge/apply flow with undo copies is not implemented. The
-current guide does not claim to resolve these conflicts or roll back the OS.
+### Review and apply
+
+After a successful verified restore, open **Review and apply recovered setup** in
+Backups. Restore the kit and source folders together. Vaultbox finds the kit's
+inventory and proposes individual components. It maps conventional configuration
+and data roots to current XDG locations inside your home, and uses available
+user-directory mappings for personal folders. Review every destination: custom old
+XDG roots, renamed paths and external disks may need manual recovery.
+
+1. Choose a component and compare it with your current files. Comparison runs in
+   the background. Missing files are selected; existing files are kept unless you
+   explicitly select replacements. Identical contents need no replacement.
+2. Review compatibility, close affected apps and pause synchronization. Confirm
+   both acknowledgments, then **Apply selected files**. Progress identifies the
+   checking, copy preparation and application phases.
+3. Before any live file changes, Vaultbox saves durable private copies of both
+   selected recovered files and files being replaced, plus an undo receipt under
+   `~/.local/state/vaultbox/recovery-undo/`. Recovered files get owner-only permissions.
+4. In **Activity**, expand the apply operation and choose **Review undo recovery**.
+   Undo restores previous contents or removes newly added files, but refuses if
+   those files have changed since recovery. Preserve later edits separately first.
+
+Writes are atomic per file, not across an entire component. Cancellation or power
+loss can leave a partial application; jobs become interrupted and are never
+replayed automatically. Durable receipts support reviewed undo after restart.
+An interruption during copy preparation, before a receipt exists, has not applied
+live files. Undo copies and empty directories are retained; package installation
+and subsequent application changes are not undone. Keep sufficient disk space
+for staging, incoming copies and originals. Private undo files are plaintext
+protected by filesystem permissions, not protection against a compromised account.
+
+The assistant handles regular files inside the current home, skips symbolic links
+and special files, and refuses destination symlinks and Vaultbox's own state.
+Components are limited to 20,000 entries; split larger restores. It does not merge
+configuration databases, migrate schemas, restore ownership/ACLs/xattrs, or roll
+back the operating system. A file comparison cannot prove desktop compatibility.
+
+### Firefox and app reinstallation
+
+Firefox profiles are proposed as new `~/.mozilla/firefox/vaultbox-recovered-*`
+folders. The current default profile remains unchanged. Close Firefox before
+applying. From the completed Activity operation, review **Open recovered Firefox
+offline** to launch native Firefox with the separate profile and offline option.
+No downgrade bypass is used. Firefox may reject incompatible profiles; saved
+passwords can still need the original Primary Password. Opening a profile changes
+files and can prevent a later undo. Check the contents before enabling sync.
+
+The **Reinstall apps** tab offers individual compatible system packages through
+`xdg-terminal-exec` and the system package manager (`pacman`, `apt-get` or `dnf`).
+The package manager handles administrator authentication and confirmation;
+Vaultbox never executes inventory text as shell code. Current repositories and
+versions are used. Opening the installer is recorded as a launch request, not
+proof that installation succeeded. AUR/foreign packages, Flatpak and different
+Linux distributions remain manual checklists. Package changes have no file undo.
 
 ## Full and incremental backups
 

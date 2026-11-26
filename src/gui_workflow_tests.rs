@@ -5,6 +5,14 @@ use std::{os::unix::fs::PermissionsExt, path::Path, process::Command};
 
 const RESTIC: &str = r#"#!/bin/sh
 case " $* " in
+  *" restore "*)
+    [ "$RESTIC_PASSWORD" = 'fixture-only-secret' ] || exit 12
+    while [ "$#" -gt 0 ]; do
+      if [ "$1" = '--target' ]; then shift; destination=$1; break; fi
+      shift
+    done
+    [ -n "$destination" ] || exit 1
+    /bin/cp -a "$VAULTBOX_UI_ROOT/staging-fixture/." "$destination/"; exit $?;;
   *" version "*) echo 'restic 0.18.1 compiled with go1.24.0 on linux/amd64'; exit 0;;
   *" backup "*)
     [ "$RESTIC_PASSWORD" = 'fixture-only-secret' ] || { echo 'wrong password or no key found' >&2; exit 12; }
@@ -630,6 +638,103 @@ fn fresh_install_recovery_finds_repository_snapshots_without_old_history_or_writ
                     .all(|job| matches!(job.task, crate::jobs::Task::Snapshots))
             );
             assert!(!root.join("backup-args").exists());
+        },
+    );
+}
+
+#[test]
+fn recovered_settings_compare_apply_and_undo_through_real_controls() {
+    isolated(
+        "gui::workflow_tests::recovered_settings_compare_apply_and_undo_through_real_controls",
+        |root| {
+            let mut h = Harness::new(root, egui::vec2(1440., 1100.));
+            let staged = root.join("staging-fixture/home/old");
+            let kit = staged.join(".local/state/vaultbox/recovery-kits/computer-fixture");
+            fs::create_dir_all(&kit).unwrap();
+            fs::create_dir_all(staged.join(".config/demo-app")).unwrap();
+            fs::write(
+                staged.join(".config/demo-app/preferences.json"),
+                "backed-up preferences",
+            )
+            .unwrap();
+            fs::write(staged.join(".config/demo-app/extra.txt"), "recovered extra").unwrap();
+            fs::create_dir_all(root.join("config/demo-app")).unwrap();
+            fs::write(
+                root.join("config/demo-app/preferences.json"),
+                "current preferences",
+            )
+            .unwrap();
+            fs::write(
+                kit.join("inventory.json"),
+                serde_json::json!({
+                    "format_version":1, "created":0, "original_home":"/home/old",
+                    "os_release":"ID=fixture", "desktop":"Fixture", "omarchy_detected":false,
+                    "sources":["/home/old/.config"], "extra_excludes":[], "configured_excludes":"",
+                    "shell_configuration":false, "packages":[], "notes":[]
+                })
+                .to_string(),
+            )
+            .unwrap();
+            let profile = h.app.catalog.profiles[0].clone();
+            let destination = root.join("Restored-setup");
+            assert!(h.app.workbench.enqueue(
+                &profile,
+                crate::jobs::Task::Restore {
+                    snapshot: "a".repeat(64),
+                    paths: vec![],
+                    destination: destination.clone(),
+                }
+            ));
+            h.unlock();
+            h.wait_state(crate::jobs::State::Succeeded);
+            h.click("Backups");
+            h.click("Review and apply recovered setup…");
+            h.wait_for("1. Choose what to recover");
+            h.click("demo-app");
+            h.click("Compare with this computer");
+            h.wait_for("2. Review exactly what will change");
+            assert_eq!(
+                fs::read_to_string(root.join("config/demo-app/preferences.json")).unwrap(),
+                "current preferences"
+            );
+            h.click("Apply selected files");
+            assert_eq!(
+                h.jobs().len(),
+                1,
+                "Apply requires explicit review and closed-app acknowledgement"
+            );
+            h.click("Conflict · replace only if selected");
+            h.click("I have closed the affected apps and paused their synchronization");
+            h.click("I reviewed the destination, compatibility and selected replacements");
+            h.click("Apply selected files");
+            h.wait_state(crate::jobs::State::Succeeded);
+            assert_eq!(
+                fs::read_to_string(root.join("config/demo-app/preferences.json")).unwrap(),
+                "backed-up preferences"
+            );
+            assert!(root.join("config/demo-app/extra.txt").is_file());
+            let apply = h.jobs().last().unwrap().clone();
+            assert!(!crate::job_runtime::uses_cloud(&apply));
+            let crate::jobs::Task::ApplyRecovered { plan } = &apply.task else {
+                panic!("Expected apply");
+            };
+            assert!(
+                plan.entries.is_empty(),
+                "Finished job history keeps the receipt reference, not a large duplicate file manifest"
+            );
+            assert_eq!(plan.selected(), 2);
+            assert!(plan.transaction().join("manifest.json").is_file());
+            h.click("Activity");
+            h.click("Apply recovered files");
+            h.click("Review undo recovery…");
+            h.click("Undo recovered files");
+            h.wait_state(crate::jobs::State::Succeeded);
+            assert_eq!(
+                fs::read_to_string(root.join("config/demo-app/preferences.json")).unwrap(),
+                "current preferences"
+            );
+            assert!(!root.join("config/demo-app/extra.txt").exists());
+            assert!(plan.transaction().join("manifest.json").is_file());
         },
     );
 }

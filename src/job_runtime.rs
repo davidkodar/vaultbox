@@ -71,7 +71,13 @@ pub fn waits_for_network(job: &Job) -> bool {
         && crate::network_status::remote_repository(&job.config.repository)
 }
 pub fn uses_cloud(job: &Job) -> bool {
-    !job.task.needs_password() || job.config.repository.starts_with("rclone:")
+    !matches!(
+        job.task,
+        Task::ApplyRecovered { .. }
+            | Task::UndoRecovery { .. }
+            | Task::OpenPackageInstaller { .. }
+            | Task::OpenRecoveredFirefox { .. }
+    ) && (!job.task.needs_password() || job.config.repository.starts_with("rclone:"))
 }
 impl Runtime {
     pub fn new(path: PathBuf) -> Self {

@@ -47,6 +47,14 @@ fn compact_progress(
     let Some(progress) = progress else {
         return (None, "Opening repository and preparing backup…".into());
     };
+    if let Some(phase) = &progress.phase {
+        let done = progress.files.unwrap_or(0);
+        let total = progress.total_files.unwrap_or(0);
+        return (
+            (total > 0).then(|| (done as f32 / total as f32).clamp(0., 1.)),
+            format!("{phase} · {done} of {total} files"),
+        );
+    }
     let processed = vaultbox::capacity::format_bytes(Some(progress.bytes), binary);
     let (fraction, mut label) = match progress.total.filter(|total| *total > 0) {
         Some(total) => {
@@ -94,6 +102,16 @@ fn compact_progress(
 }
 
 fn progress_ui(ui: &mut egui::Ui, progress: &jobs::Progress, binary: bool, backup: bool) {
+    if let Some(phase) = &progress.phase {
+        let (fraction, label) = compact_progress(Some(progress), binary, false);
+        ui.strong(phase);
+        ui.add(egui::ProgressBar::new(fraction.unwrap_or(0.)).text(label));
+        for path in &progress.current_files {
+            ui.add(egui::Label::new(path).truncate())
+                .on_hover_text(path);
+        }
+        return;
+    }
     if backup {
         ui.strong(match progress.total {
             Some(total) if total > 0 && progress.bytes >= total => "Finalizing snapshot",
@@ -341,6 +359,7 @@ pub struct Workbench {
     destination_target: Option<(Profile, Task)>,
     destination: String,
     review: Option<Review>,
+    recovery_apply: Option<(Profile, crate::recovery_ui::Wizard)>,
     compose: Option<(Profile, Task)>,
     binary_units: bool,
     password: String,
@@ -401,6 +420,7 @@ impl Workbench {
             destination_target: None,
             destination: String::new(),
             review: None,
+            recovery_apply: None,
             compose: None,
             binary_units: false,
             credentials: crate::credentials::Credentials::new(
@@ -2045,6 +2065,7 @@ impl Workbench {
             || self.plan_edit.is_some()
             || self.plan_remove.is_some()
             || self.review.is_some()
+            || self.recovery_apply.is_some()
             || self.compose.is_some()
     }
     fn commit_plans(
@@ -2535,6 +2556,30 @@ expected_excludes: None,wait_for_network: plan.wait_for_network, source_mounts: 
     pub fn restores(&mut self, ui: &mut egui::Ui, p: &Profile) {
         self.provider(p);
         ui.heading("Saved backups");
+        let restored = self
+            .runtime
+            .jobs()
+            .iter()
+            .rev()
+            .find(|job| {
+                job.provider_id == p.id
+                    && job.config == p.config
+                    && job.state == State::Succeeded
+                    && matches!(job.task, Task::Restore { .. })
+            })
+            .cloned();
+        if let Some(job) = restored
+            && let Task::Restore { destination, .. } = job.task
+        {
+            egui::Frame::group(ui.style()).inner_margin(12.).rounding(8.).show(ui, |ui| {
+                ui.strong("Your verified restore is ready to review");
+                ui.small(destination.display().to_string());
+                ui.label("For a computer setup backup, review its kit, reinstall apps and compare settings before applying selected files to this computer.");
+                if ui.add_enabled(!self.active() && !self.has_drafts(), egui::Button::new("Review and apply recovered setup…")).clicked() {
+                    self.recovery_apply = Some((p.clone(), crate::recovery_ui::Wizard::new(destination.clone(), std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default())));
+                }
+            });
+        }
         ui.horizontal_wrapped(|ui| {
             ui.selectable_value(&mut self.browser.computer_only, false, "All backups");
             ui.selectable_value(&mut self.browser.computer_only, true, "Computer setup");
@@ -3245,6 +3290,7 @@ expected_excludes: None,wait_for_network: plan.wait_for_network, source_mounts: 
         let mut acknowledged = None;
         let mut retry = None;
         let mut undo = None;
+        let mut recovered_setup = None;
         let mut cancel = None;
         let mut error_destination = None;
         for job in self
@@ -3385,6 +3431,48 @@ expected_excludes: None,wait_for_network: plan.wait_for_network, source_mounts: 
                     {
                         retry = Some(job.task.clone());
                     }
+                    if job.state == State::Succeeded
+                        && let Task::Restore { destination, .. } = &job.task
+                        && ui
+                            .add_enabled(
+                                !self.active() && !self.has_drafts(),
+                                egui::Button::new("Review this recovered setup…"),
+                            )
+                            .clicked()
+                    {
+                        recovered_setup = Some((
+                            Profile {
+                                id: job.provider_id.clone(),
+                                config: job.config.clone(),
+                            },
+                            destination.clone(),
+                        ));
+                    }
+                    if !job.state.unfinished() {
+                        if let Task::ApplyRecovered { plan } = &job.task {
+                            if ui.button("Review undo recovery…").clicked() {
+                                undo = Some(Task::UndoRecovery {
+                                    transaction: plan.transaction(),
+                                });
+                            }
+                            if plan.firefox
+                                && job.state == State::Succeeded
+                                && ui.button("Open recovered Firefox offline…").clicked()
+                            {
+                                undo = Some(Task::OpenRecoveredFirefox {
+                                    profile: plan.home.join(&plan.destination),
+                                });
+                            }
+                        }
+                        if let Task::UndoRecovery { transaction } = &job.task
+                            && job.state != State::Succeeded
+                            && ui.button("Review continuing undo…").clicked()
+                        {
+                            undo = Some(Task::UndoRecovery {
+                                transaction: transaction.clone(),
+                            });
+                        }
+                    }
                     if same
                         && job.state == State::Succeeded
                         && let (Task::RetentionPreview { tag, policy }, Some(preview)) =
@@ -3425,6 +3513,17 @@ expected_excludes: None,wait_for_network: plan.wait_for_network, source_mounts: 
         if let Some(id) = cancel {
             self.cancel_job(&id);
         }
+        if let Some((profile, destination)) = recovered_setup {
+            self.recovery_apply = Some((
+                profile,
+                crate::recovery_ui::Wizard::new(
+                    destination,
+                    std::env::var_os("HOME")
+                        .map(PathBuf::from)
+                        .unwrap_or_default(),
+                ),
+            ));
+        }
         if let Some(task) = retry.or(undo) {
             self.review(p, task);
         }
@@ -3446,6 +3545,21 @@ expected_excludes: None,wait_for_network: plan.wait_for_network, source_mounts: 
         self.runtime_error();
     }
     pub fn dialogs(&mut self, ctx: &egui::Context, _p: &Profile) {
+        if let Some((profile, mut wizard)) = self.recovery_apply.take() {
+            match wizard.show(ctx) {
+                Some(crate::recovery_ui::Choice::Close) => {}
+                Some(crate::recovery_ui::Choice::Apply(plan)) => {
+                    if !self.enqueue(&profile, Task::ApplyRecovered { plan }) {
+                        self.recovery_apply = Some((profile, wizard));
+                    }
+                }
+                Some(crate::recovery_ui::Choice::Install { manager, package }) => {
+                    self.enqueue(&profile, Task::OpenPackageInstaller { manager, package });
+                    self.recovery_apply = Some((profile, wizard));
+                }
+                None => self.recovery_apply = Some((profile, wizard)),
+            }
+        }
         if let Some(mut plan) = self.plan_edit.take() {
             let mut keep = true;
             if let Some(rx) = &self.source_capture {
@@ -3716,6 +3830,9 @@ fn plan_folder_text(folders: &[PathBuf]) -> anyhow::Result<String> {
 
 fn review_action_label(task: &Task) -> &'static str {
     match task {
+        Task::UndoRecovery { .. } => "Undo recovered files",
+        Task::OpenRecoveredFirefox { .. } => "Open Firefox offline",
+        Task::OpenPackageInstaller { .. } => "Open installer terminal",
         Task::Upload { .. } => "Upload file",
         Task::Download { .. } => "Start download",
         Task::Mkdir { .. } => "Create folder",
@@ -3733,6 +3850,37 @@ fn task_summary(ui: &mut egui::Ui, task: &Task) {
         ui.add_space(6.);
     };
     match task {
+        Task::OpenPackageInstaller { manager, package } => {
+            row(ui, "Package manager", manager);
+            row(ui, "Package", package);
+            ui.label("The system installer opens in a terminal for its own review and administrator authentication. Launching it does not verify installation; file undo does not undo packages.");
+        }
+        Task::OpenRecoveredFirefox { profile } => {
+            row(
+                ui,
+                "Separate Firefox profile",
+                &profile.display().to_string(),
+            );
+            ui.label("Close Firefox first. Opens offline without changing the default profile. Review bookmarks, passwords and Sync before going online.");
+        }
+        Task::ApplyRecovered { plan } => {
+            row(ui, "Staged source", &plan.source.display().to_string());
+            row(
+                ui,
+                "Apply to",
+                &plan.home.join(&plan.destination).display().to_string(),
+            );
+            row(ui, "Selected files", &plan.selected().to_string());
+            row(
+                ui,
+                "Undo receipt",
+                &plan.transaction().display().to_string(),
+            );
+        }
+        Task::UndoRecovery { transaction } => {
+            row(ui, "Undo receipt", &transaction.display().to_string());
+            ui.label("Close affected apps. Undo checks every file first and refuses to overwrite later edits. It does not undo package installations or application activity.");
+        }
         Task::RewritePrune { .. } => row(
             ui,
             "Maintenance",

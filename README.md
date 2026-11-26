@@ -71,7 +71,9 @@ Click any screenshot to view it at full size.
 - Named backup plans with opt-in interval scheduling while Vaultbox is running.
 - Guided computer-setup backups: review desktop settings, app data, Firefox profiles,
   optional private keys and personal files, with explicit cache exclusions, a private
-  package inventory and a staged recovery guide. This is not an OS image or automatic
+  package inventory, verified staging, per-component file comparison and reviewed
+  application with durable undo copies. Firefox recovers into a separate profile;
+  compatible system packages can be reviewed and reinstalled through your terminal. This is not an OS image or automatic
   desktop reinstallation; see [Computer recovery](docs/COMPUTER_RECOVERY.md).
 - Filename search across backup snapshots, with literal text matching, version/date
   selection and reviewed restores. Search results remain in memory; no persistent

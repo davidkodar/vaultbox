@@ -1025,3 +1025,19 @@ Choose the source computer and date; restore selected files into a new folder be
 applying settings. This does not roll back Linux or automatically reinstall apps.
 The guide's **What can I recover** section explains coverage and exceptions. Older
 and CLI-created backups remain available under **All backups**.
+
+### Applying a recovered computer setup
+
+After a successful verified restore of the kit and its source folders, choose
+**Backups → Review and apply recovered setup**. Select one component, check its
+proposed destination and compare files. Missing files are selected by default;
+replacements require your selection. Close affected apps, pause sync and acknowledge
+the review before applying. Activity shows the operation's phase and file progress.
+
+Expand the apply operation in Activity to review undo. Originals are preserved
+before changes; undo refuses to discard subsequent edits. Interrupted operations
+are not automatically replayed. Firefox uses a new separate profile, with a reviewed
+offline launch action. The Reinstall apps tab opens reviewed system installers in
+your terminal; installation success is not inferred from opening the terminal.
+See [Computer recovery](COMPUTER_RECOVERY.md#review-and-apply) for limits and recovery
+steps. This is component recovery, not a whole-OS rollback or automatic database merge.

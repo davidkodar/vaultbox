@@ -151,6 +151,48 @@ pub fn discover(home: &Path, config_home: &Path) -> Discovery {
     result
 }
 
+/// Resolve named locations without requiring the old machine's folders to exist.
+/// Recovery uses this only to propose mappings; missing/unsupported values are omitted.
+pub fn configured_locations(
+    home: &Path,
+    config_home: &Path,
+) -> std::collections::BTreeMap<String, PathBuf> {
+    let text = read_config(&config_home.join("user-dirs.dirs")).unwrap_or_default();
+    configured_locations_text(home, &text)
+}
+
+pub fn configured_locations_text(
+    home: &Path,
+    text: &str,
+) -> std::collections::BTreeMap<String, PathBuf> {
+    let values: HashMap<_, _> = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.starts_with('#'))
+        .filter_map(|line| {
+            line.split_once('=')
+                .map(|(key, value)| (key.trim(), value.trim()))
+        })
+        .collect();
+    [
+        ("XDG_DOCUMENTS_DIR", "Documents"),
+        ("XDG_PICTURES_DIR", "Pictures"),
+        ("XDG_MUSIC_DIR", "Music"),
+        ("XDG_VIDEOS_DIR", "Videos"),
+        ("XDG_DESKTOP_DIR", "Desktop"),
+        ("XDG_DOWNLOAD_DIR", "Downloads"),
+    ]
+    .into_iter()
+    .filter_map(|(key, fallback)| {
+        let path = match values.get(key) {
+            Some(value) => literal_path(value, home)?,
+            None => home.join(fallback),
+        };
+        (!home.starts_with(&path)).then(|| (key.into(), path))
+    })
+    .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -188,6 +230,19 @@ XDG_VIDEOS_DIR="$HOME/Disconnected"
             discover(&home, &config).personal,
             vec![home.join("Documents")]
         );
+    }
+    #[test]
+    fn recovery_mapping_does_not_require_old_folders_and_respects_disabled_locations() {
+        let paths = configured_locations_text(
+            Path::new("/home/previous"),
+            "XDG_DOCUMENTS_DIR=\"$HOME/Dokument\"\nXDG_DESKTOP_DIR=\"$HOME\"\nXDG_MUSIC_DIR=\"$(bad)\"",
+        );
+        assert_eq!(
+            paths["XDG_DOCUMENTS_DIR"],
+            Path::new("/home/previous/Dokument")
+        );
+        assert!(!paths.contains_key("XDG_DESKTOP_DIR"));
+        assert!(!paths.contains_key("XDG_MUSIC_DIR"));
     }
     #[test]
     fn parser_treats_values_as_literals_without_executing_or_expanding_commands() {

@@ -35,6 +35,8 @@ mod provider_logo;
 mod provider_tests;
 mod provision;
 mod rclone_document;
+mod recovery_apply;
+mod recovery_ui;
 mod repository_access;
 mod retention;
 mod scheduling;

@@ -178,3 +178,11 @@ still be installed. These are dynamically linked Linux binaries; package creatio
 on one distribution does not validate every other distribution. A clean build and
 cross-distribution smoke testing are required before advertising broad support.
 No release is published automatically by the packaging script.
+
+## Optional computer recovery helpers
+
+Reviewed package reinstallation uses `xdg-terminal-exec`, `sudo`, and the matching
+system package manager (`pacman`, `apt-get`, or `dnf`). The terminal handles its
+normal confirmation and administrator password prompt. Native `firefox` is needed
+to open a recovered separate profile through Vaultbox. Staged file recovery and
+reviewed file application do not require these optional launch helpers.

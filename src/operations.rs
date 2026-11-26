@@ -7,7 +7,7 @@ use serde::Deserialize;
 use std::{
     fs,
     os::unix::fs::DirBuilderExt,
-    path::Path,
+    path::{Path, PathBuf},
     process::Command,
     sync::{
         Arc,
@@ -423,6 +423,7 @@ fn progress(line: &str) -> Option<Progress> {
         None => return None,
     };
     Some(Progress {
+        phase: None,
         files: stats
             .get("files_done")
             .or_else(|| stats.get("files_restored"))
@@ -547,6 +548,69 @@ pub fn execute(
         c
     };
     match task {
+        Task::OpenPackageInstaller { manager, package } => {
+            let args = crate::recovery_apply::catalog::install_command(manager, package)?;
+            let mut child = Command::new("xdg-terminal-exec").args(&args)
+                .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null())
+                .spawn().context("Cannot open the package manager terminal. Install/configure xdg-terminal-exec or use your system app manager")?;
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+            Ok(Output::Completed(format!(
+                "Requested the system package installer for {package}. Review and confirm changes in its terminal. Installation completion is not verified by Vaultbox and package changes are not covered by file undo."
+            )))
+        }
+        Task::OpenRecoveredFirefox { profile } => {
+            let home = std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .context("HOME is unavailable")?;
+            crate::recovery_apply::validate_firefox_profile(profile, &home)?;
+            let mut child = Command::new("firefox").args(["--no-remote", "--offline", "--profile"]).arg(profile)
+                .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn()
+                .context("Cannot launch native Firefox. Install a compatible Firefox version; do not force a profile downgrade")?;
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+            Ok(Output::Completed("Requested Firefox with the recovered profile in offline mode. Your default profile was not changed. Verify bookmarks and settings before enabling Sync. Opening the profile may change files; undo protects those later edits.".into()))
+        }
+        Task::ApplyRecovered { plan } => {
+            let home = std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .context("HOME is unavailable")?;
+            Ok(Output::Completed(crate::recovery_apply::apply(
+                plan,
+                &home,
+                cancel,
+                |status| {
+                    notify(Update::Progress(Progress {
+                        phase: Some(status.phase.into()),
+                        files: Some(status.done as u64),
+                        total_files: Some(status.total as u64),
+                        current_files: vec![status.path],
+                        ..Default::default()
+                    }))
+                },
+            )?))
+        }
+        Task::UndoRecovery { transaction } => {
+            let home = std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .context("HOME is unavailable")?;
+            Ok(Output::Completed(crate::recovery_apply::undo(
+                transaction,
+                &home,
+                cancel,
+                |status| {
+                    notify(Update::Progress(Progress {
+                        phase: Some(status.phase.into()),
+                        files: Some(status.done as u64),
+                        total_files: Some(status.total as u64),
+                        current_files: vec![status.path],
+                        ..Default::default()
+                    }))
+                },
+            )?))
+        }
         Task::RewritePrune { exclusions } => {
             ensure!(runtime.config.backup_enabled, "Backups are not configured");
             ensure!(runtime.config.excludes.is_file(), "Exclude file is missing");

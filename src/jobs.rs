@@ -11,6 +11,19 @@ use vaultbox::Config;
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Task {
+    OpenPackageInstaller {
+        manager: String,
+        package: String,
+    },
+    OpenRecoveredFirefox {
+        profile: PathBuf,
+    },
+    ApplyRecovered {
+        plan: crate::recovery_apply::Plan,
+    },
+    UndoRecovery {
+        transaction: PathBuf,
+    },
     RewritePrune {
         exclusions: String,
     },
@@ -87,6 +100,10 @@ pub enum Task {
 impl Task {
     pub fn label(&self) -> &'static str {
         match self {
+            Self::OpenPackageInstaller { .. } => "Open package installer",
+            Self::OpenRecoveredFirefox { .. } => "Open recovered Firefox profile",
+            Self::ApplyRecovered { .. } => "Apply recovered files",
+            Self::UndoRecovery { .. } => "Undo recovered files",
             Self::RewritePrune { .. } => "Rewrite and prune history",
             Self::RepositoryStats => "Analyze backup repository",
             Self::RetentionApply { .. } => "Apply retention and reclaim space",
@@ -150,6 +167,12 @@ impl Task {
     }
     pub fn recovery_guidance(&self) -> &'static str {
         match self {
+            Self::ApplyRecovered { .. } | Self::UndoRecovery { .. } => {
+                "Some local changes may have completed. Close the affected apps, inspect the recovery destination and review Undo recovery in Activity. Never replay apply automatically; preserved receipts and original copies support undo after interruption. Undo refuses to overwrite later edits."
+            }
+            Self::OpenPackageInstaller { .. } | Self::OpenRecoveredFirefox { .. } => {
+                "The external application may have opened before Vaultbox stopped. Check the terminal or Firefox first; launch completion does not verify installation or profile recovery. Do not repeat automatically."
+            }
             Self::Upload { .. } => {
                 "Inspect the remote destination before starting another upload. Some files may already exist; existing files are skipped, so repeating the upload does not verify or repair partial results."
             }
@@ -261,6 +284,7 @@ impl Job {
 }
 #[derive(Clone, Debug, Default)]
 pub struct Progress {
+    pub phase: Option<String>,
     pub bytes: u64,
     pub total: Option<u64>,
     pub speed: Option<f64>,
@@ -322,9 +346,9 @@ impl Journal {
             })
             .collect();
         #[derive(Serialize)]
-        struct SavedJournal<'a> {
+        struct SavedJournal {
             version: u32,
-            jobs: Vec<&'a Job>,
+            jobs: Vec<Job>,
         }
         let saved = SavedJournal {
             version: self.version,
@@ -332,7 +356,18 @@ impl Journal {
                 .jobs
                 .iter()
                 .zip(&keep)
-                .filter_map(|(job, keep)| keep.then_some(job))
+                .filter(|(_, keep)| **keep)
+                .map(|(job, _)| {
+                    let mut job = job.clone();
+                    if !job.state.unfinished()
+                        && let Task::ApplyRecovered { plan } = &mut job.task
+                    {
+                        plan.summary_files = plan.selected();
+                        plan.entries.clear();
+                        plan.warnings.clear();
+                    }
+                    job
+                })
                 .collect(),
         };
         let parent = path
@@ -350,6 +385,10 @@ impl Journal {
             .set_permissions(fs::Permissions::from_mode(0o600))?;
         serde_json::to_writer_pretty(&mut temp, &saved)?;
         temp.write_all(b"\n")?;
+        ensure!(
+            temp.as_file().metadata()?.len() < 16 * 1024 * 1024,
+            "Job journal would exceed its size limit. Existing history was preserved; use a smaller recovery component"
+        );
         temp.as_file().sync_all()?;
         temp.persist(path)?;
         fs::File::open(parent)?.sync_all()?;
