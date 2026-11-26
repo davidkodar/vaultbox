@@ -3583,16 +3583,21 @@ impl Gui {
                     .inner_margin(egui::Margin::symmetric(24., 8.)),
             )
             .show(ctx, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    if self.legacy_permit.is_some() || self.workbench.running() {
-                        ui.spinner();
-                    }
-                    ui.label(if self.workbench.active() {
-                        self.workbench.status()
-                    } else {
-                        self.notice.clone()
-                    });
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let status = if self.workbench.active() {
+                    self.workbench.status()
+                } else if self.schedules_paused
+                    && self.legacy_permit.is_none()
+                    && self.notice == "Ready"
+                {
+                    "Scheduled backups paused".into()
+                } else {
+                    self.notice.clone()
+                };
+                crate::design::status_header(
+                    ui,
+                    &status,
+                    self.legacy_permit.is_some() || self.workbench.running(),
+                    |ui| {
                         if ui
                             .small_button(if self.show_output {
                                 "Hide details"
@@ -3612,8 +3617,8 @@ impl Gui {
                             self.cancel.store(true, Ordering::Relaxed);
                             self.notice = "Cancelling safely...".into();
                         }
-                    });
-                });
+                    },
+                );
                 self.workbench.compact_progress_ui(ui);
                 if self.show_output {
                     ui.separator();

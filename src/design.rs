@@ -1,6 +1,46 @@
 //! Shared visual language for navigation and everyday actions.
 use eframe::egui::{self, Color32, Pos2, Response, Sense, Stroke, Vec2};
 
+/// Keep footer actions clear of long job/provider names at every window width.
+pub fn status_header(
+    ui: &mut egui::Ui,
+    text: &str,
+    busy: bool,
+    actions: impl FnOnce(&mut egui::Ui),
+) -> Response {
+    let label = |ui: &mut egui::Ui, wrap: bool| {
+        ui.horizontal(|ui| {
+            if busy {
+                ui.spinner();
+            }
+            let label = egui::Label::new(text);
+            ui.add(if wrap { label.wrap() } else { label.truncate() })
+                .on_hover_text(text)
+        })
+        .inner
+    };
+    if ui.available_width() < 680. {
+        let response = label(ui, true);
+        ui.horizontal_wrapped(actions);
+        response
+    } else {
+        ui.horizontal(|ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                actions(ui);
+                let width = ui.available_width();
+                ui.allocate_ui_with_layout(
+                    egui::vec2(width, ui.spacing().interact_size.y),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| label(ui, false),
+                )
+                .inner
+            })
+            .inner
+        })
+        .inner
+    }
+}
+
 #[derive(Clone, Copy)]
 pub enum Icon {
     Storage,
@@ -226,6 +266,37 @@ pub fn timestamp(value: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn status_header_keeps_long_names_clear_of_actions() {
+        use eframe::egui;
+        for width in [320., 550., 900.] {
+            let ctx = egui::Context::default();
+            for _ in 0..3 {
+                let _ = ctx.run(egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 600.))),
+                    ..Default::default()
+                }, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let bounds = ui.available_rect_before_wrap();
+                        let mut buttons = Vec::new();
+                        let text = super::status_header(ui,
+                            "Back up folders · A storage provider with a long descriptive account name · 12 queued",
+                            true,
+                            |ui| {
+                                buttons.push(ui.small_button("Hide details").rect);
+                                buttons.push(ui.small_button("View activity").rect);
+                                buttons.push(ui.small_button("Cancel operation").rect);
+                            });
+                        for rect in buttons {
+                            assert!(!text.rect.intersects(rect), "Text overlaps an action at width {width}");
+                            assert!(rect.left() >= bounds.left() && rect.right() <= bounds.right() + 1., "Action is clipped at width {width}");
+                        }
+                    });
+                });
+            }
+        }
+    }
+
     #[test]
     fn table_dates_keep_timezone_and_unknown_formats() {
         assert_eq!(
