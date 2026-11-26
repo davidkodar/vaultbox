@@ -405,3 +405,22 @@ fn settings_changes_remain_reviewable_across_tabs_and_discard_restores_preview()
         },
     );
 }
+
+#[test]
+fn overview_distinguishes_provider_files_and_opens_backup_setup_without_jobs() {
+    isolated(
+        "gui::workflow_tests::overview_distinguishes_provider_files_and_opens_backup_setup_without_jobs",
+        |root| {
+            let mut h = Harness::new(root, egui::vec2(1100., 900.));
+            h.app.page = 0;
+            h.app.c.backup_enabled = false;
+            h.wait_for("Provider files · Optional encrypted vault not enabled");
+            h.wait_for("Backups are not set up for this storage.");
+            h.click("Set up backups");
+            let wizard = h.app.provision.as_ref().expect("Backup setup opened");
+            assert!(wizard.kind == crate::provision::Kind::Backups);
+            assert_eq!(wizard.step, 0);
+            assert!(h.jobs().is_empty());
+        },
+    );
+}

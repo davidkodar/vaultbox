@@ -958,6 +958,66 @@ impl Gui {
                 body(ui);
             });
     }
+    fn overview_workflow(&mut self, ui: &mut egui::Ui, backups: bool) {
+        Self::card(ui, |ui| {
+            ui.set_min_height(154.);
+            if backups {
+                ui.heading("Saved backups");
+                if self.c.backup_enabled {
+                    ui.label("Encrypted recovery points · Restore earlier versions of your files");
+                    let profile = self
+                        .catalog
+                        .profiles
+                        .iter()
+                        .find(|p| p.id == self.catalog.active)
+                        .unwrap();
+                    self.workbench
+                        .backup_overview(ui, profile, self.schedules_paused);
+                    if ui.button("Browse saved backups").clicked() {
+                        self.page = 2;
+                        self.backup_section = 2;
+                    }
+                } else {
+                    ui.label("Backups are not set up for this storage.");
+                    ui.small("Connecting an account does not create a backup plan or repository.");
+                    if ui.button("Set up backups").clicked() {
+                        let profile = self
+                            .catalog
+                            .profiles
+                            .iter()
+                            .find(|p| p.id == self.catalog.active)
+                            .unwrap()
+                            .clone();
+                        match crate::provision::Wizard::new(profile) {
+                            Ok(mut wizard) => {
+                                wizard.kind = crate::provision::Kind::Backups;
+                                self.provision = Some(wizard);
+                            }
+                            Err(error) => self.error = Some(error.to_string()),
+                        }
+                    }
+                }
+            } else {
+                ui.heading("Live files");
+                ui.label("Browse and manage the files currently stored with this provider.");
+                if self.c.vault_enabled {
+                    ui.label(format!("Local drive: {}", mount_label(self.status.vault)));
+                    ui.small(format!(
+                        "Mount service: {}",
+                        self.status.service.as_deref().unwrap_or("Not checked")
+                    ));
+                    ui.small("Uses your configured rclone remote. Encryption details are in Connection & security.");
+                } else {
+                    ui.label("Provider files · Optional encrypted vault not enabled");
+                    ui.small("Browse your account directly; a local drive mount is not required.");
+                }
+                if crate::design::primary(ui, "Browse files").clicked() {
+                    self.page = 1;
+                }
+            }
+        });
+    }
+
     fn overview(&mut self, ui: &mut egui::Ui) {
         Self::heading(ui, &self.c.name, "Storage overview");
         ui.horizontal_wrapped(|ui| {
@@ -1038,6 +1098,17 @@ impl Gui {
                     SpacePressure::Normal => {}
                 }
             }
+            ui.small(match self.c.capacity_source {
+                CapacitySource::Ssh => "Reported by the storage server · Shared space for files, backups and other data",
+                CapacitySource::Rclone => "Reported by the provider · Account quota may include data outside Vaultbox",
+            });
+            if values.is_none() {
+                ui.label(if self.status_refresh.is_some() {
+                    "Checking available capacity…"
+                } else {
+                    "Capacity is unavailable. Refresh to check again; missing values are not zero."
+                });
+            }
             ui.collapsing("How capacity is measured", |ui| { ui.label(
                 RichText::new(if self.catalog.settings.binary_units {
                     "Binary units: 1 GiB = 1,073,741,824 bytes. 1 TiB = 1,024 GiB."
@@ -1067,44 +1138,16 @@ impl Gui {
             });
         }
         ui.add_space(8.);
-        ui.columns(2, |cols| {
-            Self::card(&mut cols[0], |ui| {
-                ui.set_min_height(154.);
-                ui.heading("Live files");
-                ui.label(if self.c.vault_enabled {
-                    mount_label(self.status.vault)
-                } else {
-                    "Not configured"
-                });
-                ui.label(format!(
-                    "Mount service: {}",
-                    self.status.service.as_deref().unwrap_or("Unavailable")
-                ));
-                if crate::design::primary(ui, "Browse files").clicked() {
-                    self.page = 1;
-                }
+        if ui.available_width() >= 760. {
+            ui.columns(2, |cols| {
+                self.overview_workflow(&mut cols[0], false);
+                self.overview_workflow(&mut cols[1], true);
             });
-            Self::card(&mut cols[1], |ui| {
-                ui.set_min_height(154.);
-                ui.heading("Backups");
-                ui.label(if self.c.backup_enabled {
-                    "Encrypted recovery points"
-                } else {
-                    "Not configured"
-                });
-                let profile = self
-                    .catalog
-                    .profiles
-                    .iter()
-                    .find(|p| p.id == self.catalog.active)
-                    .unwrap();
-                self.workbench
-                    .backup_overview(ui, profile, self.schedules_paused);
-                if ui.button("Manage backups").clicked() {
-                    self.page = 2;
-                }
-            });
-        });
+        } else {
+            self.overview_workflow(ui, false);
+            ui.add_space(8.);
+            self.overview_workflow(ui, true);
+        }
         ui.add_space(16.);
         ui.heading("Recent activity");
         let recent: Vec<_> = self
