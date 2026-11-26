@@ -1164,12 +1164,39 @@ impl Workbench {
                 };
                 (job.id.clone(), job.state, directory.clone())
             });
+        let incomplete = self
+            .runtime
+            .jobs()
+            .iter()
+            .rev()
+            .find(|job| {
+                job.provider_id == p.id
+                    && job.config == p.config
+                    && matches!(job.task, Task::List { .. })
+            })
+            .filter(|job| {
+                pending.is_none()
+                    && matches!(
+                        job.state,
+                        State::Failed | State::Cancelled | State::Interrupted
+                    )
+            })
+            .map(|job| {
+                let Task::List { directory } = &job.task else {
+                    unreachable!()
+                };
+                (job.state, directory.clone(), job.detail.clone())
+            });
         if let Some((id, state, directory)) = &pending {
             self.browser.selected = None;
             ui.horizontal_wrapped(|ui| {
-                ui.spinner();
+                if *state == State::Running {
+                    ui.spinner();
+                }
                 ui.label(if *state == State::Queued {
                     format!("Waiting to load /{directory}…")
+                } else if self.browser.loaded && directory == &self.browser.directory {
+                    format!("Refreshing /{directory}…")
                 } else {
                     format!("Connecting and loading /{directory}…")
                 });
@@ -1179,27 +1206,40 @@ impl Workbench {
             });
             ui.weak("You can use other pages while this folder loads.");
         }
-        if pending.is_none()
-            && let Some(job) = self.runtime.jobs().iter().rev().find(|job| {
-                job.provider_id == p.id
-                    && job.config == p.config
-                    && matches!(job.task, Task::List { .. })
-            })
-            && matches!(
-                job.state,
-                State::Failed | State::Cancelled | State::Interrupted
-            )
-        {
-            if job.state == State::Cancelled {
-                ui.weak("Folder loading cancelled. Select Refresh folder to try again.");
-            } else {
-                ui.label("Folder loading did not complete. Displayed contents may be out of date.");
-                if let Some(destination) =
-                    crate::error_help::show(ui, &job.detail, job.state == State::Failed)
-                {
-                    self.error_destination = Some(destination);
-                }
-            }
+        if let Some((state, directory, detail)) = &incomplete {
+            egui::Frame::group(ui.style())
+                .inner_margin(12.)
+                .show(ui, |ui| {
+                    ui.strong(match state {
+                        State::Cancelled => "Folder loading cancelled",
+                        State::Interrupted => "Folder loading was interrupted",
+                        _ => "Could not load folder",
+                    });
+                    ui.label(format!("Requested folder: /{directory}"));
+                    if ui
+                        .add_enabled(!self.runtime.blocked(), egui::Button::new("Retry folder"))
+                        .clicked()
+                    {
+                        self.enqueue(
+                            p,
+                            Task::List {
+                                directory: directory.clone(),
+                            },
+                        );
+                    }
+                    if *state != State::Cancelled
+                        && let Some(destination) =
+                            crate::error_help::show(ui, detail, *state == State::Failed)
+                    {
+                        self.error_destination = Some(destination);
+                    }
+                });
+        }
+        if self.browser.loaded && (pending.is_some() || incomplete.is_some()) {
+            ui.weak(format!(
+                "Showing previously loaded contents of /{}. They may be out of date.",
+                self.browser.directory
+            ));
         }
         let show_root_label = ui.available_width() >= 740.;
         let back_key = ui.is_enabled()
@@ -1560,12 +1600,20 @@ impl Workbench {
                 ui.vertical_centered(|ui| {
                     ui.heading(if pending.is_some() {
                         "Waiting for folder contents…"
+                    } else if incomplete.is_some() {
+                        "Folder contents could not be confirmed"
+                    } else if self.runtime.blocked() {
+                        "Folder browsing is unavailable"
                     } else if self.browser.loaded {
                         "No files yet"
                     } else {
                         "Folder contents have not been loaded. Select Refresh folder."
                     });
-                    if self.browser.loaded && pending.is_none() {
+                    if self.browser.loaded
+                        && pending.is_none()
+                        && incomplete.is_none()
+                        && !self.runtime.blocked()
+                    {
                         ui.label("Upload a file or create a folder using the buttons above.");
                         if p.config.vault_enabled {
                             ui.label("Looking for an earlier backup? Choose Browse saved backups.");
@@ -3213,6 +3261,96 @@ fn analysis_results<'a>(ui: &mut egui::Ui, mut jobs: impl Iterator<Item = &'a cr
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn folder_failure_is_not_empty_and_retry_targets_the_requested_folder() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut w = Workbench::new(temp.path().join("jobs.json"));
+        let p = Profile {
+            id: "fixture".into(),
+            config: vaultbox::Config::defaults(temp.path()),
+        };
+        w.provider(&p);
+        w.browser.loaded = true;
+        w.browser.directory = "Documents".into();
+        w.enqueue(
+            &p,
+            Task::List {
+                directory: "Pictures/Årsbilder [1]".into(),
+            },
+        );
+        let ctx = egui::Context::default();
+        let frame = |w: &mut Workbench, events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1100., 900.),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| w.files(ui, &p));
+                },
+            )
+        };
+        for state in [State::Failed, State::Cancelled, State::Interrupted] {
+            w.runtime.fixture().jobs.last_mut().unwrap().state = state;
+            let output = frame(&mut w, vec![]);
+            let labels: Vec<_> = output
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::epaint::Shape::Text(t) => Some(t.galley.text()),
+                    _ => None,
+                })
+                .collect();
+            assert!(labels.contains(&"Folder contents could not be confirmed"));
+            assert!(!labels.contains(&"No files yet"));
+            assert!(
+                labels
+                    .iter()
+                    .any(|s| s.contains("previously loaded contents of /Documents"))
+            );
+        }
+        for _ in 0..3 {
+            frame(&mut w, vec![]);
+        }
+        let output = frame(&mut w, vec![]);
+        let pos = output
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::epaint::Shape::Text(t) if t.galley.text() == "Retry folder" => {
+                    Some(t.pos + t.galley.size() * 0.5)
+                }
+                _ => None,
+            })
+            .unwrap();
+        for pressed in [true, false] {
+            frame(
+                &mut w,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        assert_eq!(w.runtime.jobs().len(), 2);
+        assert!(
+            matches!(&w.runtime.jobs().last().unwrap().task, Task::List { directory } if directory == "Pictures/Årsbilder [1]")
+        );
+        assert_eq!(w.browser.directory, "Documents");
+        w.runtime.fixture().jobs.last_mut().unwrap().state = State::Succeeded;
+        let output = frame(&mut w, vec![]);
+        assert!(output.shapes.iter().any(|s| matches!(&s.shape, egui::epaint::Shape::Text(t) if t.galley.text() == "No files yet")));
+    }
+
     #[test]
     fn file_actions_stay_above_long_lists_and_search_preserves_safe_selection() {
         let temp = tempfile::tempdir().unwrap();

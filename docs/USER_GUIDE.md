@@ -64,6 +64,8 @@ folder still includes its contents even if a separately selected child is remove
 Active backup progress appears above backup health, with preparation, scanning,
 processing and finalization states. The health card links directly to restoration
 and plans. Password controls are under **Encrypted backups · Password and access**.
+Files keeps previously loaded contents visible while connecting or refreshing and labels them as potentially out of date. Failed, interrupted and cancelled loads are distinct from a confirmed empty folder. **Retry folder** retries the requested location, even when the page still displays an earlier folder.
+
 Files has clickable folder breadcrumbs and **Back / Forward** navigation
 (**Alt+Left / Alt+Right**). History changes only after a successful folder load;
 failed or cancelled loads leave the current location intact. **Up** opens the
