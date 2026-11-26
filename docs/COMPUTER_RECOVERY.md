@@ -84,6 +84,24 @@ Inventory commands are read-only. Vaultbox never runs inventory text as a script
 
 ## Recover after reinstalling
 
+Start with **Getting started → Recover after reinstall**. Choose **Connect existing
+backup** to enter the original repository address (not to create a new one).
+Reauthorize cloud access or restore SSH access separately if needed. Once the
+correct backup storage is selected, **Find setup backups** reads its snapshots,
+requesting the original backup password when necessary. It does not restore files,
+initialize a repository or require history from the old Vaultbox installation.
+
+Vaultbox identifies setup backups by their saved tag and shows **Saved computer
+setups found**. Choose the original computer and date. This is a recovery point for
+backed-up files and settings, not an OS rollback. Untagged/older/CLI backups remain
+under **All backups**. An empty result may mean a different repository is needed;
+it is not proof that no backup exists anywhere. The search covers only the connected
+repository and any restic environment filters, not every account or folder.
+
+The expandable **What can I recover** guide explains selected files/settings,
+app reinstallation, separately held passwords/keys and what this preset excludes.
+The backup password cannot be retrieved from a kit that it is needed to decrypt.
+
 1. Install a compatible distribution/desktop, preferably the same family and
    compatible app versions. Reinstall Vaultbox and its required tools.
 2. Reconnect to the existing repository using recovery secrets stored elsewhere.
@@ -133,3 +151,36 @@ regular recurring plan from a tagged setup snapshot is disabled: it would reuse
 an old package inventory and omit the one-time backup's additional exclusions.
 Ordinary folder backup plans remain available separately. Automated refresh of
 the recovery inventory is not implemented yet.
+
+## Conflicts when applying recovered settings
+
+Restoring a snapshot and applying settings are different steps. Vaultbox restores
+into a new directory, refuses an existing destination and verifies restored data.
+It does not overwrite the current desktop as part of recovery.
+
+Before manually applying a component, check:
+
+- **Current changes:** preserve the current app configuration first. Replacing it
+  with an older version can discard newer preferences, bookmarks or account changes.
+- **Compatibility:** compare distribution, desktop and app versions. Newer databases
+  may not work with older apps; configuration formats can change.
+- **Paths and hardware:** review usernames, absolute paths, monitor names, GPU/display
+  settings and mount locations. Avoid replacing all desktop settings at once.
+- **Active applications:** close the app before changing its files. Running apps
+  may overwrite restored settings or leave databases inconsistent.
+- **Credentials and synchronization:** old keyring passwords may still be required;
+  cloud sync can overwrite local changes or propagate them elsewhere. Review the
+  application's own recovery/sync process before reconnecting it.
+
+An automated compare/merge/apply flow with undo copies is not implemented. The
+current guide does not claim to resolve these conflicts or roll back the OS.
+
+## Full and incremental backups
+
+Each successful run creates a restic snapshot of the included files and metadata.
+Unchanged data is reused; only additional data needs storing. Choose a saved date
+to restore, without manually assembling a full-plus-incremental chain. Keep the
+repository intact: individual snapshots are not standalone archive files.
+Exclusions and unreadable or changing source files still affect what is recoverable.
+
+See [restic's backup documentation](https://restic.readthedocs.io/en/stable/040_backup.html).

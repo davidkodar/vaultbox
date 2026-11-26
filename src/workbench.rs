@@ -2520,6 +2520,18 @@ expected_excludes: None,wait_for_network: plan.wait_for_network, source_mounts: 
         self.browser.focus_snapshots = true;
     }
 
+    pub fn find_computer_backups(&mut self, p: &Profile) {
+        self.browse_computer_backups(p);
+        if !self.runtime.jobs().iter().any(|job| {
+            job.provider_id == p.id
+                && job.config == p.config
+                && job.state.unfinished()
+                && matches!(job.task, Task::Snapshots)
+        }) {
+            self.enqueue(p, Task::Snapshots);
+        }
+    }
+
     pub fn restores(&mut self, ui: &mut egui::Ui, p: &Profile) {
         self.provider(p);
         ui.heading("Saved backups");
@@ -2528,10 +2540,30 @@ expected_excludes: None,wait_for_network: plan.wait_for_network, source_mounts: 
             ui.selectable_value(&mut self.browser.computer_only, true, "Computer setup");
         });
         if self.browser.computer_only {
-            ui.label("Setup backups created through Protect this computer. Choose the original computer and date, then restore the recovery kit and needed folders into a new staging folder.");
+            ui.label("Your saved computer setups. Choose your computer and a date to recover its backed-up files and settings.");
+            ui.small("Files are restored into a separate folder first. This does not roll back your operating system or automatically reinstall apps.");
             ui.weak("The setup tag identifies the backup's purpose; it does not certify completeness or a successful restore test. Untagged and CLI backups remain under All backups.");
         } else {
             self.find_backup_files(ui, p);
+        }
+        if self.browser.snapshots_loaded {
+            let count = self
+                .browser
+                .snapshots
+                .iter()
+                .filter(|s| s.computer_setup())
+                .count();
+            if count > 0 {
+                egui::Frame::group(ui.style()).inner_margin(12.).rounding(8.).show(ui, |ui| {
+                    ui.strong(format!("Saved computer setups found: {count}"));
+                    ui.label("These are saved in this repository; no history from the old Vaultbox installation is needed. Check the original computer, date and included folders before restoring.");
+                    if !self.browser.computer_only && ui.button("Show computer setup backups").clicked() {
+                        self.browse_computer_backups(p);
+                    }
+                });
+            } else if self.browser.computer_only {
+                ui.label("No computer setup backups were identified in the loaded list. This does not mean your files are missing: check All backups for older or CLI backups, or reconnect another repository.");
+            }
         }
         self.restore_test(ui, p);
         ui.weak("Recovery points stored in this repository, including backups made with the restic CLI.");

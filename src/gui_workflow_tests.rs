@@ -455,7 +455,7 @@ fn computer_recovery_requires_review_and_queues_selected_components_with_exclusi
             h.click("Browse saved backups");
             assert!(h.app.computer_recovery.is_none());
             assert_eq!(h.app.backup_section, 2);
-            h.wait_for("Setup backups created through Protect this computer");
+            h.wait_for("Your saved computer setups");
             assert!(h.jobs().is_empty());
             h.click("More");
             h.click("Protect this computer…");
@@ -588,6 +588,46 @@ fn setup_backup_requires_explicit_opt_out_for_unsupported_source_filesystems() {
                     .notes
                     .iter()
                     .any(|n| n.contains("explicitly turned off"))
+            );
+            assert!(!root.join("backup-args").exists());
+        },
+    );
+}
+
+#[test]
+fn fresh_install_recovery_finds_repository_snapshots_without_old_history_or_writes() {
+    isolated(
+        "gui::workflow_tests::fresh_install_recovery_finds_repository_snapshots_without_old_history_or_writes",
+        |root| {
+            let mut h = Harness::new(root, egui::vec2(1440., 1100.));
+            let mut snapshots: serde_json::Value =
+                serde_json::from_slice(&fs::read(root.join("snapshots.json")).unwrap()).unwrap();
+            snapshots[0]["tags"] = serde_json::json!([crate::computer_recovery::SNAPSHOT_TAG]);
+            fs::write(root.join("snapshots.json"), snapshots.to_string()).unwrap();
+            assert!(h.jobs().is_empty());
+            h.click("Getting started");
+            h.click("Recover after reinstall");
+            h.wait_for("Bring your files and setup to this installation");
+            h.click("Connect existing backup");
+            let editor = h.app.editor.as_ref().unwrap();
+            assert!(editor.new && editor.profile.config.backup_enabled);
+            assert_eq!(editor.section, 2);
+            assert!(editor.profile.config.repository.is_empty());
+            assert!(
+                h.app.provision.is_none(),
+                "Recovery must not open repository creation"
+            );
+            assert!(h.jobs().is_empty());
+            h.click("Cancel");
+            h.click("Find setup backups");
+            assert_eq!(h.app.backup_section, 2);
+            h.unlock();
+            h.wait_state(crate::jobs::State::Succeeded);
+            h.wait_for("Saved computer setups found: 1");
+            assert!(
+                h.jobs()
+                    .iter()
+                    .all(|job| matches!(job.task, crate::jobs::Task::Snapshots))
             );
             assert!(!root.join("backup-args").exists());
         },

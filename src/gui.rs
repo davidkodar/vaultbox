@@ -2274,6 +2274,16 @@ impl Gui {
                     self.page = 7;
                 }
             }
+            Some(GuideAction::ReconnectBackup) => self.import_recovery_provider(),
+            Some(GuideAction::FindComputer) => {
+                if profile.config.backup_enabled {
+                    self.workbench.find_computer_backups(&profile);
+                    self.page = 2;
+                    self.backup_section = 2;
+                } else {
+                    self.import_recovery_provider();
+                }
+            }
             Some(GuideAction::Credentials) => {
                 self.page = 6;
                 self.settings_section = 5;
@@ -2834,6 +2844,14 @@ impl Gui {
         });
         self.wizard = Some(wizard);
     }
+    fn import_recovery_provider(&mut self) {
+        self.import_provider();
+        if let Some(editor) = &mut self.editor {
+            editor.section = 2;
+            editor.profile.config.name = "Recovered backup storage".into();
+            editor.profile.config.backup_enabled = true;
+        }
+    }
     fn import_provider(&mut self) {
         let id = match self.catalog.next_id() {
             Ok(id) => id,
@@ -2979,6 +2997,7 @@ impl Gui {
                         }
                         _=>{
                             ui.heading("Versioned backups");
+                            ui.label("Connect the original backup repository. Saving these settings does not create, replace or erase a repository. Re-establish cloud or SSH access in Connection first if needed.");
                             ui.checkbox(&mut c.backup_enabled,"Enable this workflow");
                             ui.add_enabled_ui(c.backup_enabled,|ui| {
                                 field(ui,"Existing restic repository",&mut c.repository);

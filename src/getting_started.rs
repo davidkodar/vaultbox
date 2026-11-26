@@ -8,6 +8,7 @@ pub enum Goal {
     Backups,
     Existing,
     Computer,
+    Recover,
 }
 
 #[derive(Clone, Copy)]
@@ -22,6 +23,8 @@ pub enum Action {
     Dismiss,
     Computer,
     RecoverComputer,
+    ReconnectBackup,
+    FindComputer,
 }
 
 #[derive(Default)]
@@ -46,6 +49,7 @@ pub fn show(
     }
     ui.add_space(16.);
     ui.horizontal_wrapped(|ui| {
+        ui.selectable_value(goal, Goal::Recover, "Recover after reinstall");
         ui.selectable_value(goal, Goal::Files, "Browse cloud files");
         ui.selectable_value(goal, Goal::Backups, "Protect my folders");
         ui.selectable_value(goal, Goal::Existing, "Use an existing setup");
@@ -69,7 +73,35 @@ pub fn show(
         });
         ui.add_space(12.);
     }
+    if *goal == Goal::Recover {
+        ui.heading("Bring your files and setup to this installation");
+        ui.label("Recover your backed-up files and settings from a saved date. Your installed OS stays in place; apps may need reinstalling.");
+        ui.label("You do not need the old Vaultbox history. Your recovery points live in your backup repository. Reconnect its storage and provide the original backup password to read them.");
+        ui.small("Vaultbox cannot search disconnected accounts or guess a repository address. If SSH access depended on a key lost with the old installation, recover that key separately or arrange new access with your provider first.");
+        crate::computer_recovery::recovery_scope(ui, false);
+        ui.add_space(12.);
+    }
     let steps: Vec<(&str, &str, &str, Action)> = match goal {
+        Goal::Recover => vec![
+            (
+                "1. Reconnect the backup you already have",
+                "Sign in to the original storage account if needed, then connect the existing restic repository at its original address or folder. This opens existing-backup settings; it does not create a repository. Your cloud login and backup password are different secrets.",
+                "Connect existing backup",
+                Action::ReconnectBackup,
+            ),
+            (
+                "2. Find your computer's recovery points",
+                "Select the connected backup storage in the sidebar, then search it. Vaultbox asks for the backup password when needed and looks for setup-tagged snapshots. Older or CLI backups remain available under All backups. Nothing is restored yet.",
+                "Find setup backups",
+                Action::FindComputer,
+            ),
+            (
+                "3. Recover into a separate folder",
+                "Choose the original computer and date. Restore the recovery kit and folders into a new staging folder; then use the guide to review app installation and settings one component at a time. Verify a small restore before applying settings.",
+                "Open recovery guide",
+                Action::RecoverComputer,
+            ),
+        ],
         Goal::Computer => vec![
             (
                 "1. Choose an encrypted destination",

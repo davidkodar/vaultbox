@@ -1015,3 +1015,13 @@ A filesystem without a UUID cannot use this protection. You can explicitly turn
 checks off in the guide; the review and recovery inventory record that choice.
 Connect and inspect the intended drives before preparation. Checks do not monitor
 mid-backup disconnections or nested mounts, so still review the result and test a restore.
+
+### Recovering after a fresh installation
+
+Open **Getting started → Recover after reinstall**. Reconnect the original storage
+and existing repository, then choose **Find setup backups**. Unlock with the original
+backup password to find saved computer setups without importing old Activity history.
+Choose the source computer and date; restore selected files into a new folder before
+applying settings. This does not roll back Linux or automatically reinstall apps.
+The guide's **What can I recover** section explains coverage and exceptions. Older
+and CLI-created backups remain available under **All backups**.

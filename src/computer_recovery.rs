@@ -20,6 +20,28 @@ use vaultbox::catalog::Profile;
 pub const SNAPSHOT_TAG: &str = "vaultbox-computer-recovery";
 
 const GUIDE: &str = include_str!("../docs/COMPUTER_RECOVERY.md");
+/// Shared plain-language scope for both fresh-install onboarding and recovery.
+pub fn recovery_scope(ui: &mut egui::Ui, expanded: bool) {
+    egui::CollapsingHeader::new("What can I recover — and what needs a separate step?")
+        .default_open(expanded).show(ui, |ui| {
+            ui.label("Each successful backup saves a restore point for the included files. Later backups reuse unchanged data, so you choose a saved date without managing full/incremental backup chains.");
+            for (title, text) in [
+                ("Files and settings you selected", "Personal files, desktop/app settings and selected browser profiles can be restored if they were included and readable. Exclusions, skipped folders and backup errors can leave gaps. Check the kit's inventory and notices; a setup tag alone is not proof of completeness."),
+                ("Apps: a checklist for reinstallation", "The kit records installed packages; it does not store or reinstall those packages. Reinstall compatible apps from trusted sources, then recover their settings with the apps closed. Package versions and availability can change."),
+                ("Before applying recovered settings", "Restore into a new folder first: Vaultbox rejects an existing destination and verifies restored files. Compare OS, desktop and app versions, usernames, paths and hardware. Close the affected apps and preserve their current settings before applying one component. Vaultbox does not yet merge conflicts, create an undo copy of live settings or apply them automatically."),
+                ("Keep these recovery keys separately", "You need access to the storage and the original backup password before reading the kit. Browser and desktop keyrings may still need their old passwords. Cloud accounts may need a fresh sign-in. Vaultbox cannot recover hardware-held private keys or bypass encryption."),
+                ("Outside this computer-setup preset", "The operating system, partitions, boot setup, system-wide configuration and services are not included by this preset. Custom app locations and linked folders' external targets need separate selection. Downloads and private keys are optional. Vaultbox does not automatically overwrite your live desktop or run the package list as commands."),
+            ] {
+                egui::Frame::group(ui.style()).inner_margin(10.).rounding(8.).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.strong(title);
+                    ui.label(text);
+                });
+                ui.add_space(6.);
+            }
+        });
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Component {
     pub name: String,
@@ -416,6 +438,7 @@ impl Wizard {
                 });
                 ui.add_space(10.);
                 if self.restore {
+                    recovery_scope(ui, false);
                     ui.label("Recover into a separate folder first. Nothing here installs apps or overwrites your current desktop.");
                     for (index, title) in ["1. Reinstall a compatible Linux desktop", "2. Restore the recovery kit and selected folders", "3. Review and reinstall apps", "4. Apply settings with apps closed", "5. Verify files, browser data and access"].iter().enumerate() {
                         ui.selectable_value(&mut self.stage, index, *title);
