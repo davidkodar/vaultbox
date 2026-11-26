@@ -378,3 +378,30 @@ fn compact_backup_navigation_and_dialog_cancellation() {
         },
     );
 }
+
+#[test]
+fn settings_changes_remain_reviewable_across_tabs_and_discard_restores_preview() {
+    isolated(
+        "gui::workflow_tests::settings_changes_remain_reviewable_across_tabs_and_discard_restores_preview",
+        |root| {
+            let mut h = Harness::new(root, egui::vec2(780., 600.));
+            h.app.page = 6;
+            h.wait_for("Preferences saved");
+            h.app.settings.binary_units = !h.app.catalog.settings.binary_units;
+            h.app.settings.background_opacity = 0.8;
+            h.wait_for("Unsaved preferences");
+            h.click("About");
+            h.wait_for("Unsaved preferences");
+            h.click("Discard changes");
+            h.wait_for("Preferences saved");
+            assert_eq!(h.app.settings, h.app.catalog.settings);
+            h.app.settings.notifications = !h.app.catalog.settings.notifications;
+            h.app.excludes.push_str("unsaved-pattern\n");
+            h.wait_for("Save or discard your exclusion edits");
+            h.click("Save settings");
+            assert_ne!(h.app.settings, h.app.catalog.settings);
+            assert!(h.app.legacy_permit.is_none());
+            assert!(h.jobs().is_empty());
+        },
+    );
+}

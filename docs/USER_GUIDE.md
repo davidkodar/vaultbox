@@ -109,7 +109,7 @@ from 70–100% on transparent window surfaces. Workspace and sidebar backgrounds
 become translucent; text, cards and dialogs stay opaque. This is opt-in (100%
 by default). Blur and any additional window opacity are controlled by the desktop
 compositor; Vaultbox does not edit compositor configuration. Appearance previews immediately; **Save settings** persists
-preferences. Startup and the session schedule pause take effect immediately.
+preferences. A fixed bar above Settings shows whether preferences have unsaved changes and keeps **Save settings** and **Discard changes** accessible while scrolling or switching tabs. Saving is disabled until active storage jobs finish; the bar explains when another operation or unsaved exclusion edits block it. Discard restores all saved preferences, including the appearance preview. Startup and the session schedule pause take effect immediately.
 
 | Page | Behavior |
 | --- | --- |

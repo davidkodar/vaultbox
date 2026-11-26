@@ -2123,6 +2123,81 @@ impl Gui {
         }
     }
 
+    fn settings_actions(&mut self, ui: &mut egui::Ui) {
+        let changed = self.settings != self.catalog.settings;
+        let blocked = if self.legacy_permit.is_some() {
+            Some("Wait for the current operation to finish before saving.")
+        } else if self.workbench.active() {
+            Some("Save becomes available when the current storage jobs finish.")
+        } else if self.excludes != self.original {
+            Some("Save or discard your exclusion edits before saving preferences.")
+        } else {
+            None
+        };
+        egui::Frame::group(ui.style())
+            .inner_margin(12.)
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.strong(if changed {
+                        "Unsaved preferences"
+                    } else {
+                        "Preferences saved"
+                    });
+                    if ui
+                        .add_enabled_ui(changed && blocked.is_none(), |ui| {
+                            crate::design::primary(ui, "Save settings")
+                        })
+                        .inner
+                        .clicked()
+                    {
+                        let mut catalog = self.catalog.clone();
+                        catalog.settings = self.settings.clone();
+                        self.save_catalog(catalog);
+                    }
+                    if ui
+                        .add_enabled(
+                            changed && self.legacy_permit.is_none(),
+                            egui::Button::new("Discard changes"),
+                        )
+                        .clicked()
+                    {
+                        self.settings = self.catalog.settings.clone();
+                    }
+                });
+                if changed {
+                    let saved = &self.catalog.settings;
+                    let draft = &self.settings;
+                    let mut groups = Vec::new();
+                    if draft.binary_units != saved.binary_units
+                        || draft.file_manager != saved.file_manager
+                        || draft.refresh_seconds != saved.refresh_seconds
+                    {
+                        groups.push("General");
+                    }
+                    if draft.appearance != saved.appearance
+                        || draft.text_scale != saved.text_scale
+                        || draft.background_opacity != saved.background_opacity
+                    {
+                        groups.push("Appearance");
+                    }
+                    if draft.notifications != saved.notifications {
+                        groups.push("Notifications");
+                    }
+                    if !groups.is_empty() {
+                        ui.label(format!("Changed: {}", groups.join(", ")));
+                    }
+
+                    ui.small(
+                        "Changes stay in this window until saved. Appearance previews immediately.",
+                    );
+                    if let Some(reason) = blocked {
+                        ui.label(reason);
+                    }
+                }
+            });
+        ui.add_space(12.);
+    }
+
     fn settings_page(&mut self, ui: &mut egui::Ui) {
         Self::heading(
             ui,
@@ -2131,17 +2206,14 @@ impl Gui {
         );
         ui.horizontal_wrapped(|ui| {
             for (index, label) in [
-                "General",
-                "Appearance",
-                "Background",
-                "Notifications",
-                "About",
-                "Credentials",
-            ]
-            .iter()
-            .enumerate()
-            {
-                ui.selectable_value(&mut self.settings_section, index, *label);
+                (0, "General"),
+                (1, "Appearance"),
+                (2, "Background"),
+                (3, "Notifications"),
+                (5, "Credentials"),
+                (4, "About"),
+            ] {
+                ui.selectable_value(&mut self.settings_section, index, label);
             }
         });
         ui.separator();
@@ -2359,28 +2431,6 @@ impl Gui {
                     self.file_managers = vaultbox::file_manager::installed();
                 }
             });
-        }
-        ui.add_space(18.);
-        ui.horizontal_wrapped(|ui| {
-            if ui
-                .add_enabled_ui(
-                    !self.legacy_permit.is_some() && !self.workbench.active(),
-                    |ui| crate::design::primary(ui, "Save settings"),
-                )
-                .inner
-                .clicked()
-            {
-                let mut catalog = self.catalog.clone();
-                catalog.settings = self.settings.clone();
-                self.save_catalog(catalog);
-            }
-            if ui.button("Discard changes").clicked() {
-                self.settings = self.catalog.settings.clone();
-            }
-        });
-        ui.weak("Save settings to keep your preferences. Appearance previews immediately.");
-        if self.workbench.active() {
-            ui.small("You can adjust appearance now. Save becomes available when the current storage jobs finish.");
         }
         ui.collapsing("Local configuration and privacy", |ui| {
             ui.label(format!("Settings: {}", self.path.display()));
@@ -3388,6 +3438,9 @@ impl Gui {
                     .inner_margin(if ctx.screen_rect().width() < 900. { 16. } else { 28. }),
             )
             .show(ctx, |ui| {
+                if self.page == 6 {
+                    ui.add_enabled_ui(!modal, |ui| self.settings_actions(ui));
+                }
                 let content_width = ui.available_width();
                 egui::ScrollArea::vertical()
                     .id_salt(("main-scroll", self.page, &self.catalog.active))
