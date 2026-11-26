@@ -872,6 +872,22 @@ impl Workbench {
         None
     }
 
+    fn activity_wait_reason(&self, job: &Job) -> Option<&'static str> {
+        if job.state == State::Queued && self.password_job.as_deref() == Some(&job.id) {
+            Some("Waiting for your backup password — complete or cancel the unlock dialog")
+        } else {
+            self.queue_wait_reason(job)
+        }
+    }
+
+    fn activity_status(&self, job: &Job) -> &'static str {
+        if self.activity_wait_reason(job).is_some() {
+            "Waiting"
+        } else {
+            job.state.label()
+        }
+    }
+
     pub fn provider_status(&self, p: &Profile) -> Option<&'static str> {
         let matches = |j: &&Job| j.provider_id == p.id && j.config == p.config;
         if self
@@ -3072,13 +3088,13 @@ impl Workbench {
                 crate::activity_ui::Row {
                     operation: job.task.label(),
                     provider: &job.provider_name,
-                    status: job.state.label(),
+                    status: self.activity_status(job),
                     source: if job.automatic { "Automatic" } else { "Manual" },
                     time,
                     seconds,
                 },
                 |ui, expanded| {
-                    if let Some(reason) = self.queue_wait_reason(job) {
+                    if let Some(reason) = self.activity_wait_reason(job) {
                         ui.label(reason);
                     }
                     if job.state == State::Running {
@@ -3139,6 +3155,11 @@ impl Workbench {
                     ui.strong("Operation details");
                     task_summary(ui, &job.task);
                     ui.small(format!("Queued: {}", history::local_timestamp(job.created)));
+                    if let Some(time) = job.started {
+                        ui.small(format!("Started: {}", history::local_timestamp(time)));
+                    } else {
+                        ui.small("Not started. Duration is shown only after execution begins.");
+                    }
                     if let Some(time) = job.finished {
                         ui.small(format!("Finished: {}", history::local_timestamp(time)));
                     }
@@ -3701,6 +3722,69 @@ fn analysis_results<'a>(ui: &mut egui::Ui, mut jobs: impl Iterator<Item = &'a cr
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn activity_distinguishes_password_waits_from_queue_and_finished_jobs() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut w = super::Workbench::new(temp.path().join("jobs.json"));
+        let p = vaultbox::catalog::Profile {
+            id: "fixture".into(),
+            config: vaultbox::Config::defaults(temp.path()),
+        };
+        w.enqueue(&p, crate::jobs::Task::Snapshots);
+        assert_eq!(w.activity_status(&w.runtime.jobs()[0]), "Queued");
+        w.password_job = Some(w.runtime.jobs()[0].id.clone());
+        assert_eq!(w.activity_status(&w.runtime.jobs()[0]), "Waiting");
+        assert!(
+            w.activity_wait_reason(&w.runtime.jobs()[0])
+                .unwrap()
+                .contains("backup password")
+        );
+        for width in [600., 1200.] {
+            let ctx = egui::Context::default();
+            for frame in 0..3 {
+                let output = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(width, 900.),
+                        )),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| w.jobs(ui, &p));
+                    },
+                );
+                if frame == 2 {
+                    let labels: Vec<_> = output
+                        .shapes
+                        .iter()
+                        .filter_map(|shape| match &shape.shape {
+                            egui::epaint::Shape::Text(text) => Some(text.galley.text()),
+                            _ => None,
+                        })
+                        .collect();
+                    assert!(labels.contains(&"Waiting"));
+                    assert!(
+                        labels
+                            .iter()
+                            .any(|text| text.contains("Waiting for your backup password"))
+                    );
+                    assert!(labels.contains(&"Cancel job"));
+                }
+            }
+        }
+        for state in [
+            crate::jobs::State::Running,
+            crate::jobs::State::Succeeded,
+            crate::jobs::State::Failed,
+            crate::jobs::State::Cancelled,
+        ] {
+            w.runtime.fixture().jobs[0].state = state;
+            assert_eq!(w.activity_status(&w.runtime.jobs()[0]), state.label());
+            assert!(w.activity_wait_reason(&w.runtime.jobs()[0]).is_none());
+        }
+    }
+
     #[test]
     fn keyring_work_has_a_specific_status_without_queue_counts() {
         let temp = tempfile::tempdir().unwrap();

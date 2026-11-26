@@ -45,6 +45,10 @@ pub fn status_style(ui: &egui::Ui, status: &str) -> (Color32, &'static str) {
             ui.visuals().warn_fg_color,
             "Waiting for a prerequisite; the operation has not started.",
         ),
+        "Queued" => (
+            ui.visuals().text_color(),
+            "Queued for execution. Waiting jobs show their unmet prerequisite separately.",
+        ),
         "Cancelled" => (
             ui.visuals().text_color(),
             "Cancelled: deliberately stopped; partial transfers may need review.",

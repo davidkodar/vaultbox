@@ -955,3 +955,8 @@ When queued work needs the encrypted cloud credential store, the footer offers
 appears while automatic scheduling is paused; resuming still respects network,
 source-drive and credential checks. Waiting status identifies the provider and
 queue count. Desktop-keyring operations show their own status.
+
+Activity distinguishes **Queued** work from **Waiting** work with an unmet
+prerequisite. Waiting rows use an amber status badge and show the reason directly,
+including backup-password requests. Expand a row for queued, started and finished
+times; duration measures execution, not time spent in the queue.
