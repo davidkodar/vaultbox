@@ -131,9 +131,9 @@ impl ApplicationHandler for Resident {
             }
             WindowEvent::RedrawRequested => {
                 if let Err(e) = view.draw(&mut self.app) {
-                    eprintln!("Vaultbox window failed: {e:#}. Cancelling active work safely.");
+                    eprintln!("Vaultbox window failed: {e:#}. Backups continue in the background.");
                     self.error = Some(format!("{e:#}"));
-                    self.app.stop_after_window_failure();
+                    self.app.window_unavailable(&format!("{e:#}"));
                 }
             }
             _ => {
@@ -151,6 +151,9 @@ impl ApplicationHandler for Resident {
             event_loop.exit();
             return;
         }
+        if !self.app.hidden && self.error.is_some() {
+            self.error = None;
+        }
         if self.app.hidden || self.error.is_some() {
             self.view = None;
         } else if self.view.is_none() && self.error.is_none() {
@@ -160,9 +163,9 @@ impl ApplicationHandler for Resident {
                     self.view = Some(view);
                 }
                 Err(e) => {
-                    eprintln!("Vaultbox window failed: {e:#}. Cancelling active work safely.");
+                    eprintln!("Vaultbox window failed: {e:#}. Backups continue in the background.");
                     self.error = Some(format!("{e:#}"));
-                    self.app.stop_after_window_failure();
+                    self.app.window_unavailable(&format!("{e:#}"));
                     event_loop.set_control_flow(ControlFlow::WaitUntil(
                         Instant::now() + Duration::from_millis(50),
                     ));
@@ -181,6 +184,9 @@ impl ApplicationHandler for Resident {
     }
 }
 pub fn run(app: crate::gui::Gui) -> Result<()> {
+    run_prepared(app, EventLoop::new()?)
+}
+pub(crate) fn run_prepared(app: crate::gui::Gui, event_loop: EventLoop<()>) -> Result<()> {
     let mut resident = Resident {
         app,
         view: None,
@@ -188,7 +194,7 @@ pub fn run(app: crate::gui::Gui) -> Result<()> {
         error: None,
         last_redraw: Instant::now() - Duration::from_secs(1),
     };
-    EventLoop::new()?.run_app(&mut resident)?;
+    event_loop.run_app(&mut resident)?;
     if let Some(error) = resident.error {
         anyhow::bail!(error);
     }

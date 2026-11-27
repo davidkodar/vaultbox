@@ -1,4 +1,4 @@
-//! Off-thread checks of recurring setup selections. Cached results authorize
+//! Off-thread checks of every backup plan’s selected folders and exclusions. Cached results authorize
 //! scheduling only; execution repeats the checks before contacting the repository.
 use crate::{computer_recovery::Recipe, plans::Plan};
 use std::{
@@ -11,7 +11,7 @@ use std::{
 #[derive(Clone, PartialEq)]
 struct Request {
     id: String,
-    recipe: Recipe,
+    recipe: Option<Recipe>,
     folders: Vec<PathBuf>,
     excludes: PathBuf,
 }
@@ -32,13 +32,11 @@ impl Monitor {
     pub fn watch(&mut self, plans: &[Plan]) {
         let watched = plans
             .iter()
-            .filter_map(|plan| {
-                plan.computer.as_ref().map(|recipe| Request {
-                    id: plan.id.clone(),
-                    recipe: recipe.clone(),
-                    folders: plan.folders.clone(),
-                    excludes: plan.config.excludes.clone(),
-                })
+            .map(|plan| Request {
+                id: plan.id.clone(),
+                recipe: plan.computer.clone(),
+                folders: plan.folders.clone(),
+                excludes: plan.config.excludes.clone(),
             })
             .collect::<Vec<_>>();
         if watched != self.watched {
@@ -81,10 +79,14 @@ impl Monitor {
                     .map(|request| {
                         (
                             request.id.clone(),
-                            request
-                                .recipe
-                                .review(&request.folders, &request.excludes)
-                                .map_err(|error| format!("{error:#}")),
+                            match &request.recipe {
+                                Some(recipe) => recipe.review(&request.folders, &request.excludes),
+                                None => vaultbox::backup_sources::validate(
+                                    &request.folders,
+                                    &request.excludes,
+                                ),
+                            }
+                            .map_err(|error| format!("{error:#}")),
                         )
                     })
                     .collect();
@@ -99,7 +101,7 @@ impl Monitor {
             .is_none_or(|time| time.elapsed() > Duration::from_secs(20))
             || !self.watched.iter().any(|request| {
                 request.id == plan.id
-                    && Some(&request.recipe) == plan.computer.as_ref()
+                    && request.recipe.as_ref() == plan.computer.as_ref()
                     && request.folders == plan.folders
                     && request.excludes == plan.config.excludes
             })

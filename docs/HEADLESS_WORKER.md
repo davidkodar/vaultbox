@@ -22,20 +22,23 @@ a service, enable login startup, change lingering, or guarantee survival after l
 Enabled, due plans can start immediately; missed intervals catch up once rather
 than building a backlog. Disabled plans remain disabled.
 
-Open Vaultbox normally while the worker is running to see a live monitoring window.
-It shows plan readiness, recent jobs and backup progress. Socket communication runs
-off the UI thread. Closing this monitoring window leaves the worker alone. It shows
-up to 100 plans and 100 recent jobs; full retained Activity remains in the main app.
+Open Vaultbox normally while a worker started in your graphical session is running.
+The same process opens the full desktop using its existing runtime: active backups,
+queue locks and progress continue without restarting. You can browse, configure and
+unlock credentials through the normal desktop. Closing the window offers the usual
+background/quit choices. A failed window creation leaves backups running.
 
-The monitoring window can pause/resume schedules, finish the current backup and
-stop the worker, or cancel backups and stop. Stopping cancels queued runs and waits
-for the active result to be recorded. Pause does not cancel the current backup.
-Pause is specific to this worker lifetime; it is not a persistent plan change.
+This is an in-process transition to the resident desktop, not a separate remote GUI
+client. After it succeeds, use the desktop/tray controls; the worker control socket
+has closed. Existing unattended jobs keep their original authentication restrictions.
+Keyring access resumes through the normal desktop workflow; secrets never travel
+through the control socket.
 
-To browse files, restore, edit providers or change settings, stop the worker, close
-the monitoring window and reopen the full app. Keeping those actions behind the
-existing single-owner lock prevents overlap with legacy desktop operations. A full
-GUI/CLI client migration and seamless worker handoff remain future work.
+If the worker started without a graphical display, Vaultbox opens a limited monitoring
+window instead. It shows up to 100 plans and recent jobs, with off-thread status polling.
+It can pause/resume schedules, finish the current backup and stop, or cancel and stop.
+Closing that monitor leaves the worker running. Stop that worker before reopening the
+full app. Pause lasts for the process lifetime and does not edit saved plans.
 
 ## Credential requirements
 

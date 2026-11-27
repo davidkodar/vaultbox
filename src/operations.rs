@@ -747,14 +747,23 @@ pub fn execute(
             let summary = Arc::new(std::sync::Mutex::new(None));
             let captured = summary.clone();
             let notify = notify.clone();
-            process::run(&mut cmd, Duration::from_secs(86400), cancel, move |line| {
-                if let Some(report) = backup_summary(&line) {
-                    *captured.lock().unwrap() = Some(report);
-                } else if let Some(p) = progress(&line) {
-                    notify(Update::Progress(p));
-                } else {
-                    notify(Update::Log(line));
-                }
+            let mut watched = source_mounts.clone().unwrap_or_default();
+            if let Some(guard) = computer
+                .as_ref()
+                .and_then(|recipe| recipe.kit_guard.as_ref())
+            {
+                watched.push(guard.clone());
+            }
+            crate::source_mounts::during_backup(&watched, cancel, || {
+                process::run(&mut cmd, Duration::from_secs(86400), cancel, move |line| {
+                    if let Some(report) = backup_summary(&line) {
+                        *captured.lock().unwrap() = Some(report);
+                    } else if let Some(p) = progress(&line) {
+                        notify(Update::Progress(p));
+                    } else {
+                        notify(Update::Log(line));
+                    }
+                })
             })?;
             let report = summary.lock().unwrap().take().unwrap_or_else(|| "Backup completed. Open Saved backups to inspect the snapshot; this restic version did not provide a detailed summary.".into());
             let report = if let Some(kit) = fresh_kit {

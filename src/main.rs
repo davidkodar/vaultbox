@@ -6,7 +6,6 @@ mod backup_review;
 mod build_info;
 mod cloud_store;
 mod cloud_store_ui;
-mod computer_plan_monitor;
 mod computer_recovery;
 mod connection_ui;
 mod credentials;
@@ -29,6 +28,7 @@ mod onboarding;
 mod operations;
 mod password_prompt;
 mod path_edit;
+mod plan_monitor;
 mod plans;
 mod process;
 mod provider_logo;
@@ -490,6 +490,21 @@ fn main() -> Result<()> {
             if let Ok(snapshot) =
                 worker_protocol::request(&config_path, worker_protocol::Command::Status, None)
             {
+                let opened = worker_protocol::request(
+                    &config_path,
+                    worker_protocol::Command::OpenDesktop,
+                    Some(&snapshot.instance),
+                );
+                let destination = format!(
+                    "open {}",
+                    args.get(1).map(String::as_str).unwrap_or("backups")
+                );
+                let resident_opened = background::forward(&destination).is_ok();
+                if opened.is_ok() || resident_opened {
+                    return Ok(());
+                }
+                let mut snapshot = snapshot;
+                snapshot.error = opened.err().map(|error| format!("{error:#}"));
                 let settings = vaultbox::catalog::Catalog::load(
                     &config_path.with_extension("app.toml"),
                     config.clone(),

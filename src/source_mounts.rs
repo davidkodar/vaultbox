@@ -266,3 +266,71 @@ mod tests {
         assert!(monitor.problem(&[guard]).is_some());
     }
 }
+
+/// A source change is a failed/incomplete run, not a user cancellation. A
+/// snapshot may already exist and must remain available for inspection.
+#[derive(Debug)]
+pub struct ChangedDuringBackup(String);
+impl std::fmt::Display for ChangedDuringBackup {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Source drive changed or could not be verified during backup. The backup was stopped and must not be treated as complete. Inspect any saved snapshot before retrying. {}",
+            self.0
+        )
+    }
+}
+impl std::error::Error for ChangedDuringBackup {}
+
+pub fn during_backup<T>(
+    guards: &[Guard],
+    cancel: &AtomicBool,
+    run: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    if guards.is_empty() {
+        return run();
+    }
+    let stopped = AtomicBool::new(false);
+    let failure = std::sync::Mutex::new(None);
+    std::thread::scope(|scope| {
+        let monitor = scope.spawn(|| {
+            while !stopped.load(std::sync::atomic::Ordering::Relaxed) {
+                if let Err(error) = verify(guards, &stopped) {
+                    if !stopped.load(std::sync::atomic::Ordering::Relaxed) {
+                        *failure.lock().unwrap() =
+                            Some(format!("{error:#}").replace(". The backup has not started", ""));
+                        cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    break;
+                }
+                std::thread::park_timeout(Duration::from_secs(1));
+            }
+        });
+        struct StopMonitor<'a>(&'a AtomicBool, std::thread::Thread);
+        impl Drop for StopMonitor<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+                self.1.unpark();
+            }
+        }
+        let stop_monitor = StopMonitor(&stopped, monitor.thread().clone());
+        let result = run();
+        drop(stop_monitor);
+        if monitor.join().is_err() {
+            return Err(
+                ChangedDuringBackup("Source monitoring stopped unexpectedly".into()).into(),
+            );
+        }
+        if let Some(reason) = failure.lock().unwrap().take() {
+            return Err(ChangedDuringBackup(reason).into());
+        }
+        if result.is_ok() && !cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            verify(guards, cancel).map_err(|error| {
+                ChangedDuringBackup(
+                    format!("{error:#}").replace(". The backup has not started", ""),
+                )
+            })?;
+        }
+        result
+    })
+}

@@ -113,5 +113,8 @@ Worker control uses a private Unix socket with same-UID peer checks in both dire
 version/configuration/instance checks, bounded messages and I/O timeouts. It is not a
 security boundary against another process running as the same user. The worker holds
 the existing application and journal locks; the monitoring window cannot mutate
-storage. No systemd service or logout persistence is enabled automatically. See
+storage. A graphical-session worker can open the full GUI in its own process,
+retaining its live runtime and locks. Normal interactive credential access then
+resumes locally; IPC carries no secrets. Existing unattended jobs retain their
+transport restrictions. No systemd service or logout persistence is enabled automatically. See
 [worker limits](docs/HEADLESS_WORKER.md).

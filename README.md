@@ -169,8 +169,9 @@ not the entire backup. See [Computer recovery](docs/COMPUTER_RECOVERY.md).
   notice when the installed executable changes; active jobs are not stopped.
 - CLI/TUI access, including status reporting and backups through the shared job runtime.
 - Optional [headless worker preview](docs/HEADLESS_WORKER.md) for saved local/SFTP
-  backup plans using explicit private password files, with live GUI monitoring,
-  pause/resume and safe stop/cancel controls. No service or logout persistence is
+  backup plans using explicit private password files. Graphical-session workers can
+  open the full desktop without restarting active jobs; display-less workers have
+  live monitoring, pause/resume and safe stop/cancel controls. No service or logout persistence is
   enabled automatically; the normal desktop workflow remains the default.
 
 **Status:** an early desktop application, not a production-proven backup product.
@@ -271,7 +272,11 @@ the storage tool, and partially completed operations are not replayed automatica
 Backup source preflight reports unavailable folders and unreadable exclusions before
 starting restic, with path-specific errors. Saved plans offer opt-in source-drive
 protection: remember connected filesystem UUIDs and wait when a drive is missing
-or replaced. Ordinary **Back up now** jobs are unprotected one-off backups;
+or replaced. Protected runs continue checking during backup; detected source loss
+stops the job and marks it failed for review. Polling cannot catch every brief
+disconnect or nested mount change. All saved plans hold missing selected folders
+for attention without silently omitting them or consuming a due run.
+Ordinary **Back up now** jobs are unprotected one-off backups;
 computer-setup backups have their own default-enabled drive checks. In all cases,
 connect the expected drives and inspect their contents before recording identities.
 

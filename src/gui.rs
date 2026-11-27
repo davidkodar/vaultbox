@@ -441,6 +441,51 @@ pub fn launch(
     crate::native::run(app)
 }
 
+/// Prepare every fallible desktop dependency before taking ownership of a live
+/// runtime. Failure leaves the headless owner and its active backup untouched.
+pub(crate) struct DesktopAttachment {
+    catalog: Catalog,
+    path: PathBuf,
+    revision: Option<String>,
+    host: crate::background::Host,
+    startup: crate::startup::Setup,
+    event_loop: winit::event_loop::EventLoop<()>,
+}
+impl DesktopAttachment {
+    pub fn prepare(config_path: &std::path::Path, home: &std::path::Path) -> Result<Self> {
+        anyhow::ensure!(
+            std::env::var_os("WAYLAND_DISPLAY").is_some() || std::env::var_os("DISPLAY").is_some(),
+            "This worker was started without a desktop display. Backups continue; use the monitor or stop it before opening the full app"
+        );
+        let initial = Config::load(config_path, home)?;
+        let path = config_path.with_extension("app.toml");
+        let (catalog, revision) = Catalog::load(&path, initial)?;
+        let startup = crate::startup::Setup::for_user(config_path.into())?;
+        let host = crate::background::Host::start()?;
+        let event_loop = winit::event_loop::EventLoop::new()?;
+        Ok(Self {
+            catalog,
+            path,
+            revision,
+            host,
+            startup,
+            event_loop,
+        })
+    }
+    pub fn run(self, runtime: crate::job_runtime::Runtime, paused: bool) -> Result<()> {
+        let ctx = egui::Context::default();
+        let mut app =
+            Gui::with_runtime(self.catalog, self.path, self.revision, &ctx, Some(runtime));
+        app.host = Some(self.host);
+        app.startup = Some(self.startup);
+        app.refresh_startup();
+        app.schedules_paused = paused;
+        app.page = 2;
+        app.backup_section = 0;
+        crate::native::run_prepared(app, self.event_loop)
+    }
+}
+
 struct Editor {
     section: usize,
     profile: Profile,
@@ -653,6 +698,15 @@ impl Gui {
         }
     }
     fn new(catalog: Catalog, path: PathBuf, revision: Option<String>, ctx: &egui::Context) -> Self {
+        Self::with_runtime(catalog, path, revision, ctx, None)
+    }
+    fn with_runtime(
+        catalog: Catalog,
+        path: PathBuf,
+        revision: Option<String>,
+        ctx: &egui::Context,
+        runtime: Option<crate::job_runtime::Runtime>,
+    ) -> Self {
         let c = catalog.active_config().clone();
         let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
         let history_path = std::env::var_os("XDG_STATE_HOME")
@@ -667,7 +721,13 @@ impl Gui {
         let (events, rx) = mpsc::sync_channel(512);
         let cancel = Arc::new(AtomicBool::new(false));
         let repaint = ctx.clone();
-        let workbench = crate::workbench::Workbench::new(history_path.with_file_name("jobs.json"));
+        let workbench = match runtime {
+            Some(runtime) => crate::workbench::Workbench::with_runtime(
+                history_path.with_file_name("jobs.json"),
+                runtime,
+            ),
+            None => crate::workbench::Workbench::new(history_path.with_file_name("jobs.json")),
+        };
         let execution = workbench.execution();
         let mut worker = Worker {
             credentials: workbench.credentials.clone(),
@@ -3213,16 +3273,17 @@ impl Gui {
     fn setup_running(&self) -> bool {
         self.cloud_credentials.busy() || self.wizard.as_ref().is_some_and(|wizard| wizard.busy())
     }
-    pub(crate) fn stop_after_window_failure(&mut self) {
-        if let Some(wizard) = &self.wizard {
-            wizard.cancel();
-        }
+    pub(crate) fn window_unavailable(&mut self, error: &str) {
         self.hidden = true;
         self.quit = false;
-        self.execution.stop();
-        self.status_cancel.store(true, Ordering::Relaxed);
+        self.error = Some(format!(
+            "The window could not be displayed: {error}. Backups are still running. Reopen Vaultbox to try again."
+        ));
     }
     pub(crate) fn poll(&mut self, ctx: &egui::Context) {
+        if crate::worker::termination_requested() {
+            self.execution.stop();
+        }
         self.update_status.poll();
         self.cloud_credentials.poll(ctx);
         if let Some(rx) = &self.status_refresh {

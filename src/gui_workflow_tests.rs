@@ -118,7 +118,7 @@ struct Harness {
     size: egui::Vec2,
 }
 impl Harness {
-    fn new(root: &Path, size: egui::Vec2) -> Self {
+    fn catalog(root: &Path) -> Catalog {
         let mut config = Config::defaults(root);
         config.name = "UI fixture storage".into();
         config.vault_enabled = false;
@@ -136,6 +136,10 @@ impl Harness {
         catalog.settings.appearance = vaultbox::catalog::Appearance::Dark;
         catalog.settings.guide_dismissed = true;
         catalog.settings.notifications = false;
+        catalog
+    }
+    fn new(root: &Path, size: egui::Vec2) -> Self {
+        let catalog = Self::catalog(root);
         let ctx = egui::Context::default();
         let app = Gui::new(catalog, root.join("config/app.toml"), None, &ctx);
         Self {
@@ -862,6 +866,133 @@ fn recurring_computer_plan_requires_review_and_saves_a_recipe_not_a_stale_kit() 
             assert!(
                 h.jobs().is_empty(),
                 "Saving a disabled plan must not queue a backup"
+            );
+        },
+    );
+}
+
+fn adopt_live_backup(root: &Path) -> Harness {
+    let catalog = Harness::catalog(root);
+    let profile = catalog.profiles[0].clone();
+    let path = root.join("state/vaultbox/jobs.json");
+    let mut runtime = crate::job_runtime::Runtime::new(path.clone());
+    let guards = crate::source_mounts::capture(&profile.config.folders).unwrap();
+    runtime.watch_sources(guards.clone());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while runtime.source_problem(&guards).is_some() {
+        assert!(Instant::now() < deadline);
+        runtime.poll();
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(runtime.enqueue_source(
+        &profile,
+        crate::jobs::Task::Backup {
+            computer: None,
+            extra_excludes: vec![],
+            expected_excludes: None,
+            source_mounts: Some(guards),
+            wait_for_network: false,
+            folders: profile.config.folders.clone(),
+            tag: None,
+        },
+        false
+    ));
+    let id = runtime.jobs()[0].id.clone();
+    runtime.launch(
+        &id,
+        "fixture-only-secret".into(),
+        &crate::credentials::Credentials::ephemeral(),
+        crate::credentials::Retention::Once,
+        || {},
+    );
+    while runtime.jobs()[0].progress.is_none() {
+        assert!(Instant::now() < deadline);
+        runtime.poll();
+        thread::sleep(Duration::from_millis(10));
+    }
+    fs::write(
+        path.with_file_name("credentials.json"),
+        serde_json::to_vec(&vec![profile.config.repository.clone()]).unwrap(),
+    )
+    .unwrap();
+    let ctx = egui::Context::default();
+    let app = Gui::with_runtime(
+        catalog,
+        root.join("config/app.toml"),
+        None,
+        &ctx,
+        Some(runtime),
+    );
+    assert!(
+        app.workbench
+            .credentials
+            .remembered(&profile.config.repository)
+    );
+    assert!(
+        app.execution
+            .acquire(Arc::new(AtomicBool::new(false)), false)
+            .is_none(),
+        "Legacy mutations must share the live backup's permit"
+    );
+    Harness {
+        app,
+        ctx,
+        root: root.into(),
+        size: egui::vec2(1440., 1000.),
+    }
+}
+
+#[test]
+fn full_gui_adopts_live_backup_and_window_failure_does_not_cancel_it() {
+    isolated(
+        "gui::workflow_tests::full_gui_adopts_live_backup_and_window_failure_does_not_cancel_it",
+        |root| {
+            let mut h = adopt_live_backup(root);
+            assert_eq!(h.jobs()[0].state, crate::jobs::State::Running);
+            h.click("Backups");
+            h.app.window_unavailable("fixture rendering failure");
+            assert!(h.app.hidden);
+            assert!(!h.app.execution.stopping());
+            fs::write(root.join("finish"), "done").unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while h.jobs()[0].state == crate::jobs::State::Running {
+                assert!(Instant::now() < deadline);
+                h.app.poll(&h.ctx);
+                thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(h.jobs()[0].state, crate::jobs::State::Succeeded);
+            h.app.hidden = false;
+            h.wait_for("Backups");
+            assert!(!h.app.execution.stopping());
+        },
+    );
+}
+#[test]
+fn source_drive_loss_during_backup_is_failed_not_success_or_user_cancelled() {
+    isolated(
+        "gui::workflow_tests::source_drive_loss_during_backup_is_failed_not_success_or_user_cancelled",
+        |root| {
+            let mut h = adopt_live_backup(root);
+            fs::write(root.join("wrong-drive"), "disconnected fixture").unwrap();
+            let deadline = Instant::now() + Duration::from_secs(8);
+            while h.jobs()[0].state == crate::jobs::State::Running {
+                assert!(Instant::now() < deadline);
+                h.app.poll(&h.ctx);
+                thread::sleep(Duration::from_millis(20));
+            }
+            assert_eq!(h.jobs()[0].state, crate::jobs::State::Failed);
+            assert!(
+                h.jobs()[0]
+                    .detail
+                    .contains("must not be treated as complete")
+            );
+            let saved: serde_json::Value =
+                serde_json::from_slice(&fs::read(root.join("state/vaultbox/jobs.json")).unwrap())
+                    .unwrap();
+            assert_eq!(saved["jobs"][0]["state"], "Failed");
+            assert!(
+                h.app.workbench.credentials.remembered(&h.app.c.repository),
+                "Drive failure must not invalidate repository credentials"
             );
         },
     );

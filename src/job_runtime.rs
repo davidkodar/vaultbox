@@ -23,6 +23,7 @@ pub(crate) enum Message {
     SourceUnavailable(String),
     NetworkOffline,
     Done(Result<Output, String>),
+    SourceLost(String),
 }
 pub enum Event {
     Log(String),
@@ -45,7 +46,7 @@ struct Commit {
 pub struct Runtime {
     journal: Journal,
     source_monitor: crate::source_mounts::Monitor,
-    computer_monitor: crate::computer_plan_monitor::Monitor,
+    plan_monitor: crate::plan_monitor::Monitor,
     network_monitor: crate::network_status::Monitor,
     path: PathBuf,
     blocked: bool,
@@ -122,7 +123,7 @@ impl Runtime {
         };
         Self {
             source_monitor: Default::default(),
-            computer_monitor: Default::default(),
+            plan_monitor: Default::default(),
             network_monitor: Default::default(),
             journal,
             path,
@@ -139,14 +140,11 @@ impl Runtime {
             permit: None,
         }
     }
-    pub fn watch_computer_plans(&mut self, plans: &[crate::plans::Plan]) {
-        self.computer_monitor.watch(plans);
+    pub fn watch_plans(&mut self, plans: &[crate::plans::Plan]) {
+        self.plan_monitor.watch(plans);
     }
-    pub fn computer_plan_status(
-        &self,
-        plan: &crate::plans::Plan,
-    ) -> crate::computer_plan_monitor::Status<'_> {
-        self.computer_monitor.status(plan)
+    pub fn plan_status(&self, plan: &crate::plans::Plan) -> crate::plan_monitor::Status<'_> {
+        self.plan_monitor.status(plan)
     }
     pub fn jobs(&self) -> &[Job] {
         &self.journal.jobs
@@ -391,7 +389,9 @@ impl Runtime {
             )
         });
         let network_probe = self.network_monitor.probe();
+        let unattended = crate::worker::active();
         self.worker = Some(thread::spawn(move || {
+            let _policy = crate::worker::job_policy(unattended);
             if waits_for_network(&job) && network_probe() == crate::network_status::State::Offline {
                 let _ = tx.send(Message::NetworkOffline);
                 wake();
@@ -443,15 +443,25 @@ impl Runtime {
                 })
             } else {
                 execute(&password)
-            }
-            .map_err(|e| format!("{e:#}"));
-            let _ = tx.send(Message::Done(result));
+            };
+            let source_lost = result.as_ref().err().is_some_and(|error| {
+                error
+                    .downcast_ref::<crate::source_mounts::ChangedDuringBackup>()
+                    .is_some()
+            });
+            let result = result.map_err(|error| format!("{error:#}"));
+            let message = if source_lost {
+                Message::SourceLost(result.unwrap_err())
+            } else {
+                Message::Done(result)
+            };
+            let _ = tx.send(message);
             wake();
         }));
     }
     pub fn poll(&mut self) -> Vec<Event> {
         self.source_monitor.poll();
-        self.computer_monitor.poll();
+        self.plan_monitor.poll();
         self.network_monitor.poll();
         if let Some(rx) = &self.finishing {
             match rx.try_recv() {
@@ -493,6 +503,7 @@ impl Runtime {
                                 matches!(
                                     m,
                                     Message::Done(_)
+                                        | Message::SourceLost(_)
                                         | Message::CloudLocked
                                         | Message::SourceUnavailable(_)
                                         | Message::NetworkOffline
@@ -577,7 +588,12 @@ impl Runtime {
                     self.save();
                     events.push(Event::Warning(crate::cloud_store::WAITING.into()));
                 }
-                Message::Done(result) => {
+                message @ (Message::Done(_) | Message::SourceLost(_)) => {
+                    let (result, source_lost) = match message {
+                        Message::SourceLost(error) => (Err(error), true),
+                        Message::Done(result) => (result, false),
+                        _ => unreachable!(),
+                    };
                     let previous = self.journal.jobs[index].clone();
                     let job = &mut self.journal.jobs[index];
                     job.finished = Some(history::now());
@@ -595,7 +611,7 @@ impl Runtime {
                             Some(output)
                         }
                         Err(error) => {
-                            job.state = if self.cancel.load(Ordering::Relaxed) {
+                            job.state = if self.cancel.load(Ordering::Relaxed) && !source_lost {
                                 State::Cancelled
                             } else {
                                 State::Failed

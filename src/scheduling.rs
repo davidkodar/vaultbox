@@ -21,8 +21,8 @@ pub enum Readiness {
     Paused,
     Pending,
     SourceDrives,
-    CheckingComputer,
-    ComputerAttention,
+    CheckingSources,
+    SourceAttention,
     Offline,
     Ready,
 }
@@ -30,7 +30,7 @@ impl Readiness {
     pub fn warning(self) -> bool {
         matches!(
             self,
-            Self::ComputerAttention
+            Self::SourceAttention
                 | Self::Offline
                 | Self::SourceDrives
                 | Self::MissingProvider
@@ -43,11 +43,11 @@ impl Readiness {
     }
     pub fn explanation(self) -> &'static str {
         match self {
-            Self::CheckingComputer => {
-                "Checking computer-backup folders and reviewed exclusions in the background. No backup has started."
+            Self::CheckingSources => {
+                "Checking selected backup folders and exclusions in the background. No backup has started."
             }
-            Self::ComputerAttention => {
-                "Needs attention: review the selected folders and exclusions in this computer plan. Missing folders are still selected; no backup has started."
+            Self::SourceAttention => {
+                "Needs attention: review the selected folders and exclusions in this backup plan. Missing folders are still selected; no backup has started."
             }
             Self::Offline => crate::network_status::WAITING,
             Self::SourceDrives => {
@@ -94,9 +94,9 @@ impl Readiness {
                     "paused for this session"
                 } else if self == Self::Pending {
                     "waiting for current backup"
-                } else if self == Self::CheckingComputer {
+                } else if self == Self::CheckingSources {
                     "checking selected folders"
-                } else if self == Self::ComputerAttention {
+                } else if self == Self::SourceAttention {
                     "needs attention"
                 } else if self == Self::Offline {
                     "waiting for network"
@@ -152,13 +152,13 @@ pub fn readiness(
     if !guarded_sources.is_empty() && jobs.source_problem(&guarded_sources).is_some() {
         return Readiness::SourceDrives;
     }
-    if plan.computer.is_some() {
-        match jobs.computer_plan_status(plan) {
-            crate::computer_plan_monitor::Status::Checking => return Readiness::CheckingComputer,
-            crate::computer_plan_monitor::Status::Attention(_) => {
-                return Readiness::ComputerAttention;
+    {
+        match jobs.plan_status(plan) {
+            crate::plan_monitor::Status::Checking => return Readiness::CheckingSources,
+            crate::plan_monitor::Status::Attention(_) => {
+                return Readiness::SourceAttention;
             }
-            crate::computer_plan_monitor::Status::Ready => {}
+            crate::plan_monitor::Status::Ready => {}
         }
     }
     if paused {
@@ -242,6 +242,8 @@ mod tests {
         let password = root.join("password");
         std::fs::write(&password, "fixture").unwrap();
         config.password_file = Some(password);
+        config.excludes = root.join("excludes");
+        std::fs::write(&config.excludes, "").unwrap();
         let profile = Profile {
             id: "fixture".into(),
             config: config.clone(),
@@ -261,12 +263,28 @@ mod tests {
             next_due: 1,
             retention: Default::default(),
         });
+        let mut runtime = Runtime::new(root.join("jobs.json"));
+        settle_plans(&mut runtime, &plans);
         (
             plans,
             profile,
-            Runtime::new(root.join("jobs.json")),
+            runtime,
             Credentials::new(root.join("credentials.json")),
         )
+    }
+    fn settle_plans(runtime: &mut Runtime, plans: &Plans) {
+        runtime.watch_plans(&plans.items);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while plans.items.iter().any(|plan| {
+            matches!(
+                runtime.plan_status(plan),
+                crate::plan_monitor::Status::Checking
+            )
+        }) {
+            assert!(std::time::Instant::now() < deadline);
+            runtime.poll();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
     }
     #[test]
     fn computer_selection_attention_does_not_enqueue_or_advance_due_time() {
@@ -284,11 +302,11 @@ mod tests {
             expected_excludes: "reviewed\n".into(),
             include_shell: false,
         });
-        jobs.watch_computer_plans(&plans.items);
+        jobs.watch_plans(&plans.items);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
         while matches!(
-            jobs.computer_plan_status(&plans.items[0]),
-            crate::computer_plan_monitor::Status::Checking
+            jobs.plan_status(&plans.items[0]),
+            crate::plan_monitor::Status::Checking
         ) {
             assert!(std::time::Instant::now() < deadline);
             jobs.poll();
@@ -303,7 +321,62 @@ mod tests {
                 false,
                 false
             ),
-            Readiness::ComputerAttention
+            Readiness::SourceAttention
+        );
+        dispatch_due(
+            &mut plans,
+            &d.path().join("plans.json"),
+            &[profile],
+            &mut jobs,
+            &credentials,
+            false,
+            100,
+        )
+        .unwrap();
+        assert!(jobs.jobs().is_empty());
+        assert_eq!(plans.items[0].next_due, 1);
+        assert_eq!(
+            plans.items[0].folders,
+            vec![d.path().join("missing-settings")]
+        );
+    }
+    #[test]
+    fn ordinary_selection_attention_does_not_enqueue_or_advance_due_time() {
+        let d = tempfile::tempdir().unwrap();
+        let (mut plans, mut profile, mut jobs, credentials) = fixture(d.path());
+        profile.config.excludes = d.path().join("excludes");
+        std::fs::write(&profile.config.excludes, "reviewed\n").unwrap();
+        plans.items[0].config = profile.config.clone();
+        plans.items[0].folders = vec![d.path().join("missing-settings")];
+        plans.items[0].computer = Some(crate::computer_recovery::Recipe {
+            home: std::env::var_os("HOME").unwrap().into(),
+            kit_root: d.path().join("kits"),
+            kit_guard: None,
+            extra_excludes: vec![],
+            expected_excludes: "reviewed\n".into(),
+            include_shell: false,
+        });
+        plans.items[0].computer = None;
+        jobs.watch_plans(&plans.items);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while matches!(
+            jobs.plan_status(&plans.items[0]),
+            crate::plan_monitor::Status::Checking
+        ) {
+            assert!(std::time::Instant::now() < deadline);
+            jobs.poll();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(
+            readiness(
+                &plans.items[0],
+                Some(&profile),
+                &jobs,
+                &credentials,
+                false,
+                false
+            ),
+            Readiness::SourceAttention
         );
         dispatch_due(
             &mut plans,
@@ -574,6 +647,7 @@ mod tests {
         // Reopen the runtime to get a fresh probe, as after application restart.
         drop(jobs);
         let mut jobs = Runtime::new(d.path().join("jobs.json"));
+        settle_plans(&mut jobs, &plans);
         write_report("expected-drive", d.path());
         jobs.watch_sources(guards.clone());
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
@@ -794,6 +868,7 @@ mod tests {
         let id = jobs.jobs()[0].id.clone();
         drop(jobs);
         let mut jobs = Runtime::new(d.path().join("jobs.json"));
+        settle_plans(&mut jobs, &plans);
         let state = readiness(
             &plans.items[0],
             Some(&profile),
@@ -868,6 +943,7 @@ mod tests {
         assert_eq!(jobs.jobs().len(), 1);
         drop(jobs);
         let mut jobs = Runtime::new(d.path().join("jobs.json"));
+        settle_plans(&mut jobs, &plans);
         let mut plans = Plans::load(&path).unwrap();
         assert_eq!(plans.items[0].next_due, 1);
         assert_eq!(

@@ -21,6 +21,19 @@ use zeroize::Zeroizing;
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static STOP: AtomicBool = AtomicBool::new(false);
+thread_local! { static JOB_POLICY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+pub struct JobPolicy(bool);
+impl Drop for JobPolicy {
+    fn drop(&mut self) {
+        JOB_POLICY.set(self.0);
+    }
+}
+pub fn job_policy(unattended: bool) -> JobPolicy {
+    JobPolicy(JOB_POLICY.replace(unattended))
+}
+pub fn termination_requested() -> bool {
+    STOP.load(Ordering::Relaxed)
+}
 pub fn active() -> bool {
     ACTIVE.load(Ordering::Relaxed)
 }
@@ -85,7 +98,7 @@ fn eligibility(plan: &Plan) -> Result<()> {
 // Suppress interactive helpers and inherited restic password overrides. The
 // admitted password is supplied in memory by the job runtime, never argv/IPC.
 pub fn constrain(command: &mut std::process::Command, config: &Config) {
-    if !active() {
+    if !active() && !JOB_POLICY.get() {
         return;
     }
     command
@@ -189,7 +202,7 @@ impl Worker {
         (state.schedule_label(plan), state.explanation().into())
     }
     fn tick(&mut self) {
-        self.runtime.watch_computer_plans(&self.plans.items);
+        self.runtime.watch_plans(&self.plans.items);
         self.runtime.watch_sources(
             self.plans
                 .items
@@ -383,6 +396,7 @@ pub fn run(home: &Path, config_path: PathBuf) -> Result<()> {
         gates: Default::default(),
     };
     loop {
+        let mut desktop = None;
         if STOP.load(Ordering::Relaxed) {
             worker.stopping = true;
             worker.runtime.request_cancel();
@@ -408,6 +422,23 @@ pub fn run(home: &Path, config_path: PathBuf) -> Result<()> {
                 )
             } else {
                 match request.command {
+                    Command::OpenDesktop => {
+                        if worker.stopping {
+                            let _ = server.reply(
+                                stream,
+                                worker.snapshot(),
+                                Some("Worker is stopping; reopen Vaultbox after it exits".into()),
+                            );
+                            continue;
+                        }
+                        match crate::gui::DesktopAttachment::prepare(&worker.config_path, home) {
+                            Ok(prepared) => desktop = Some(prepared),
+                            Err(error) => {
+                                let _ = server.reply(stream, worker.snapshot(), Some(format!("Cannot open the full app: {error:#}. Running backups were not stopped.")));
+                                continue;
+                            }
+                        }
+                    }
                     Command::Status => {}
                     Command::Pause(paused) => worker.paused = paused,
                     Command::Stop { cancel_running } => {
@@ -420,6 +451,16 @@ pub fn run(home: &Path, config_path: PathBuf) -> Result<()> {
                 None
             };
             let _ = server.reply(stream, worker.snapshot(), error);
+            if desktop.is_some() {
+                break;
+            }
+        }
+        if let Some(desktop) = desktop {
+            // Move the actual live owner, not a reloaded journal. In-flight jobs
+            // retain their per-thread noninteractive policy and existing permits.
+            ACTIVE.store(false, Ordering::Relaxed);
+            drop(server);
+            return desktop.run(worker.runtime, worker.paused);
         }
         worker.tick();
         if worker.stopping && !worker.runtime.running() {
@@ -438,6 +479,34 @@ pub fn run(home: &Path, config_path: PathBuf) -> Result<()> {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+    #[test]
+    fn in_flight_worker_policy_survives_desktop_adoption() {
+        let config = Config::defaults(std::path::Path::new("/fixture"));
+        let mut normal = config.restic();
+        constrain(&mut normal, &config);
+        assert!(
+            !normal
+                .get_args()
+                .any(|arg| arg.to_string_lossy().contains("sftp.args"))
+        );
+        {
+            let _policy = job_policy(true);
+            let mut running = config.restic();
+            constrain(&mut running, &config);
+            assert!(
+                running
+                    .get_args()
+                    .any(|arg| arg.to_string_lossy().contains("BatchMode=yes"))
+            );
+        }
+        let mut later = config.restic();
+        constrain(&mut later, &config);
+        assert!(
+            !later
+                .get_args()
+                .any(|arg| arg.to_string_lossy().contains("sftp.args"))
+        );
+    }
     #[test]
     fn unattended_password_rejects_links_public_files_multiline_and_empty_values() {
         let temp = tempfile::tempdir().unwrap();

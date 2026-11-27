@@ -15,7 +15,7 @@ use std::{
     time::Duration,
 };
 
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 const LIMIT: usize = 2 * 1024 * 1024;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -28,6 +28,7 @@ pub struct Request {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Command {
     Status,
+    OpenDesktop,
     Pause(bool),
     Stop { cancel_running: bool },
 }

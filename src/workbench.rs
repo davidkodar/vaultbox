@@ -388,7 +388,9 @@ pub struct Workbench {
 }
 impl Workbench {
     pub fn new(path: PathBuf) -> Self {
-        let mut runtime = crate::job_runtime::Runtime::new(path.clone());
+        Self::with_runtime(path.clone(), crate::job_runtime::Runtime::new(path))
+    }
+    pub(crate) fn with_runtime(path: PathBuf, mut runtime: crate::job_runtime::Runtime) -> Self {
         let error = runtime.take_error();
         let (plans, plans_error) =
             match crate::plans::Plans::load(&path.with_file_name("plans.json")) {
@@ -2159,7 +2161,7 @@ impl Workbench {
     }
     pub fn schedule(&mut self, profiles: &[Profile], paused: bool) {
         self.scheduling_paused = paused;
-        self.runtime.watch_computer_plans(&self.plans.items);
+        self.runtime.watch_plans(&self.plans.items);
         self.runtime.poll_network();
         self.runtime.watch_sources(
             self.plans
@@ -2280,11 +2282,9 @@ wait_for_network: true,
             ui.push_id(&plan.id, |ui| egui::Frame::group(ui.style()).inner_margin(14.).show(ui,|ui|{
                 ui.set_min_width(ui.available_width());
                 ui.heading(&plan.name);
-                if plan.computer.is_some() {
-                    ui.label("Computer setup · fresh recovery inventory on every run");
-                    if let crate::computer_plan_monitor::Status::Attention(reason) = self.runtime.computer_plan_status(&plan) {
-                        ui.colored_label(ui.visuals().warn_fg_color, reason);
-                    }
+                if plan.computer.is_some() { ui.label("Computer setup · fresh recovery inventory on every run"); }
+                if let crate::plan_monitor::Status::Attention(reason) = self.runtime.plan_status(&plan) {
+                    ui.colored_label(ui.visuals().warn_fg_color, reason);
                 }
                 let same = plan.config == p.config;
                 let latest = self.runtime.jobs().iter().rev().find(|job|
@@ -4425,6 +4425,21 @@ mod tests {
     }
 
     use super::*;
+    fn settle_plan_checks(w: &mut Workbench) {
+        w.runtime.watch_plans(&w.plans.items);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while w.plans.items.iter().any(|plan| {
+            matches!(
+                w.runtime.plan_status(plan),
+                crate::plan_monitor::Status::Checking
+            )
+        }) {
+            assert!(std::time::Instant::now() < deadline);
+            w.runtime.poll();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
     #[test]
     fn restore_review_escape_cancels_and_start_queues_exact_selection() {
         let dir = tempfile::tempdir().unwrap();
@@ -5277,6 +5292,8 @@ mod tests {
         let password = d.path().join("password");
         std::fs::write(&password, "fixture-only").unwrap();
         config.password_file = Some(password);
+        config.excludes = d.path().join("excludes");
+        std::fs::write(&config.excludes, "").unwrap();
         let p = Profile {
             id: "fixture".into(),
             config,
@@ -5313,6 +5330,7 @@ mod tests {
                 retention: Default::default(),
             });
         }
+        settle_plan_checks(&mut w);
         w.schedule(&[p], false);
         assert!(w.runtime.blocked());
         assert!(w.runtime.fixture().jobs.is_empty());
@@ -6397,6 +6415,8 @@ mod tests {
         let password = d.path().join("password");
         std::fs::write(&password, "fixture").unwrap();
         config.password_file = Some(password);
+        config.excludes = d.path().join("excludes");
+        std::fs::write(&config.excludes, "").unwrap();
         let profile = Profile {
             id: "fixture".into(),
             config: config.clone(),
@@ -6415,7 +6435,9 @@ mod tests {
             next_due: 1,
             retention: Default::default(),
         });
+        settle_plan_checks(&mut w);
         w.schedule(std::slice::from_ref(&profile), false);
+        settle_plan_checks(&mut w);
         w.schedule(std::slice::from_ref(&profile), false);
         assert_eq!(w.runtime.fixture().jobs.len(), 1);
         assert!(w.runtime.fixture().jobs[0].automatic);
@@ -6424,6 +6446,7 @@ mod tests {
         w.plans.items[0].next_due = 1;
         let mut changed = profile;
         changed.config.repository = "different-repository".into();
+        settle_plan_checks(&mut w);
         w.schedule(&[changed], false);
         assert_eq!(
             w.runtime.fixture().jobs.len(),
@@ -6440,6 +6463,8 @@ mod tests {
         let password = d.path().join("password");
         std::fs::write(&password, "fixture").unwrap();
         config.password_file = Some(password);
+        config.excludes = d.path().join("excludes");
+        std::fs::write(&config.excludes, "").unwrap();
         let p = Profile {
             id: "fixture".into(),
             config: config.clone(),
@@ -6485,6 +6510,7 @@ mod tests {
             next_due: 1,
             retention: Default::default(),
         });
+        settle_plan_checks(&mut w);
         w.schedule(std::slice::from_ref(&p), false);
         assert_eq!(w.runtime.fixture().jobs.len(), 1);
         assert_eq!(w.plans.items[0].next_due, 1);
@@ -6493,6 +6519,7 @@ mod tests {
         let persisted = Journal::load(&path).unwrap();
         assert_eq!(persisted.jobs[0].state, State::Interrupted);
         assert!(persisted.jobs[0].recovery_reviewed);
+        settle_plan_checks(&mut w);
         w.schedule(std::slice::from_ref(&p), false);
         assert_eq!(w.runtime.fixture().jobs.len(), 2);
         assert!(w.runtime.fixture().jobs[1].automatic);

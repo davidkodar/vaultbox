@@ -40,8 +40,9 @@ all applications and credentials can be moved between computers.
 8. Prepare the kit, review inventory warnings, then start the encrypted backup.
    Filesystem identities are checked again before restic starts. Changed or missing
    drives keep the queued job waiting; reconnect the expected drive or cancel the job.
-   This does not monitor disconnections during a backup, nested mounts within sources,
-   or prove the filesystem's contents. Inspect backup results and test restoration.
+   Periodic checks during backup stop the operation if a remembered drive changes.
+   They cannot catch every brief disconnect or nested mount change, or prove filesystem
+   contents. Inspect backup results and test restoration.
 9. Verify the snapshot and perform a small restore test.
 
 The private local kit contains inventory.json, this guide, and copies of ordinary

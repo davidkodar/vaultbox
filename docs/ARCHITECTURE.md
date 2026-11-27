@@ -33,9 +33,12 @@ lifecycle messages over a private Unix socket. Credentials never cross that seam
 `worker_ui.rs` is a non-owning monitoring client; it never loads a journal as an
 execution owner or runs storage commands. Its socket polling is off the UI thread.
 
-This preview deliberately blocks the full desktop while the worker owns execution.
-Legacy setup/maintenance actions have not yet migrated to the remote queue, so
-allowing them to run in parallel would defeat the single-owner invariant. See
+A worker started with a graphical display can prepare a desktop attachment and move
+its live Runtime into Gui in the same process. Fallible preparation happens before
+that move. The application lock, journal lock and Execution permits remain held;
+legacy operations still share execution admission. No secret crosses IPC. In-flight
+worker jobs retain unattended transport policy through a thread-local guard.
+Workers without a display retain the limited monitoring client. See
 [Headless worker](HEADLESS_WORKER.md) for credential limits and lifecycle semantics.
 
 ## Execution and persistence
@@ -121,7 +124,13 @@ Job completion writes the journal and Activity on a persistence worker. Executio
 admission remains occupied until that worker reports durable completion; new
 queue mutations wait until this brief commit finishes. Runtime teardown cancels
 and joins its worker before releasing the journal lock. A window-rendering failure
-requests safe cancellation and continues headless polling until shutdown completes.
+hides the unavailable window while jobs continue; reopening retries window creation.
+
+All saved plans receive asynchronous source/exclusion validation before scheduling.
+Protected backups also monitor remembered filesystem identities during restic execution
+and verify them at completion. Detected loss requests cancellation and records Failed,
+even though cancellation was used internally. Polling cannot detect every brief change
+or nested mount; partial results are never automatically replayed.
 Snapshot and snapshot-file lists render only visible rows.
 
 CI runs format, Clippy and portable regression tests with the lockfile. Checks

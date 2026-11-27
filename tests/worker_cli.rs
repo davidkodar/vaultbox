@@ -181,6 +181,33 @@ fn headless_worker_owns_queue_streams_progress_and_drains_without_duplicate_runs
             .status
             .success()
     );
+    // Desktop preparation without a display must leave the live owner intact.
+    let mut stream =
+        UnixStream::connect(fixture.root().join("runtime/vaultbox-worker.sock")).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let message = serde_json::to_vec(&json!({
+        "version":2,"config":fixture.config,"instance":status["instance"],
+        "command":"OpenDesktop"
+    }))
+    .unwrap();
+    stream
+        .write_all(&(message.len() as u32).to_be_bytes())
+        .unwrap();
+    stream.write_all(&message).unwrap();
+    let mut length = [0; 4];
+    stream.read_exact(&mut length).unwrap();
+    let mut reply = vec![0; u32::from_be_bytes(length) as usize];
+    stream.read_exact(&mut reply).unwrap();
+    let reply: Value = serde_json::from_slice(&reply).unwrap();
+    assert!(
+        reply["error"]
+            .as_str()
+            .unwrap()
+            .contains("Running backups were not stopped")
+    );
+    fixture.wait(|s| s["jobs"][0]["state"] == "Running");
     // A disconnected/malformed client cannot stop a backup or take its queue lock.
     let mut stream =
         UnixStream::connect(fixture.root().join("runtime/vaultbox-worker.sock")).unwrap();
@@ -239,7 +266,7 @@ fn insecure_password_file_holds_due_time_and_wrong_instance_cannot_mutate_worker
     stream
         .set_read_timeout(Some(Duration::from_secs(2)))
         .unwrap();
-    let message = serde_json::to_vec(&json!({"version":1,"config":fixture.config,"instance":"stale-instance","command":{"Pause":true}})).unwrap();
+    let message = serde_json::to_vec(&json!({"version":2,"config":fixture.config,"instance":"stale-instance","command":{"Pause":true}})).unwrap();
     stream
         .write_all(&(message.len() as u32).to_be_bytes())
         .unwrap();

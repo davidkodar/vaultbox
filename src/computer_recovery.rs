@@ -549,7 +549,7 @@ impl Wizard {
                             });
                     }
                     ui.checkbox(&mut self.protect_drives, "Check source drives before backup");
-                    ui.small("Remember filesystem identities during preparation and recheck before backup. Connect your drives and inspect their files first. Requires local filesystems with UUIDs; does not monitor disconnections during backup.");
+                    ui.small("Remember filesystem identities during preparation and recheck before backup. Connect your drives and inspect their files first. Requires local filesystems with UUIDs. Checks continue during backup, but cannot detect every brief disconnect or nested mount change.");
                     if !self.protect_drives { ui.colored_label(ui.visuals().warn_fg_color, "Drive checks are off. An empty mount folder can be mistaken for your files."); }
                     ui.checkbox(&mut self.include_shell, "Include shell startup and Git configuration files");
                     ui.checkbox(&mut self.omit_disposable, "Skip known caches and trash");

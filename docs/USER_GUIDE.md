@@ -249,9 +249,10 @@ uploads complete before stopping its mount service.
 
 The normal desktop workflow below remains the default. An optional
 [headless worker preview](HEADLESS_WORKER.md) can run saved local/SFTP plans with
-explicit private password files and a separate live monitoring window. It installs
-no service and enables no after-logout behavior automatically. Stop that worker
-before returning to the full app for configuration, browsing or maintenance.
+explicit private password files. Opening Vaultbox attaches the full desktop to the
+same live runtime when the worker started in a graphical session; active backups
+continue. Workers without a display retain a limited monitoring window instead.
+No service or after-logout behavior is enabled automatically.
 
 By default, closing the window keeps Vaultbox running: scheduled backups,
 transfers and the queue retain their process and state. The native Wayland/X11
@@ -897,10 +898,15 @@ Protection applies to automatic backups and **Run now** on that saved plan. Queu
 jobs retain their original guard settings even if you edit the plan. A worker
 rechecks before accessing the repository and again before running the backup. A
 failure at the early check returns the job to waiting without recording a failed
-backup. A later disconnect can still fail the operation; partial work is never
-blindly replayed. This is preflight protection, not a guarantee against unplugging
-a drive during a backup or an authenticated hardware-identity check. A cloned
-filesystem UUID is not a distinct identity.
+backup. During execution, periodic checks and a final check detect changes to the
+remembered filesystems. Detected loss stops the operation and records it as failed,
+with guidance to inspect any snapshot already saved. Partial work is never blindly
+replayed. Polling cannot catch every brief disconnect or nested mount change, and
+UUIDs are not authenticated hardware identities: a cloned UUID is not distinct.
+
+All saved plans also check selected folders and exclusions asynchronously before
+scheduling. Missing selected folders require attention; they are not silently removed
+from the plan and do not consume its next due run.
 
 Existing plans remain compatible and explicitly show **not configured** until you
 opt in. Changing protected source folders requires remembering their drives again
@@ -1019,8 +1025,9 @@ it waiting. Reconnect the expected drive or cancel the job in Activity.
 
 A filesystem without a UUID cannot use this protection. You can explicitly turn
 checks off in the guide; the review and recovery inventory record that choice.
-Connect and inspect the intended drives before preparation. Checks do not monitor
-mid-backup disconnections or nested mounts, so still review the result and test a restore.
+Connect and inspect the intended drives before preparation. Periodic checks during
+backup detect source-drive changes, but cannot catch every brief disconnect or nested
+mount change. Review the result and test a restore.
 
 ### Recovering after a fresh installation
 
