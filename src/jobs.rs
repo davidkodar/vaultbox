@@ -43,6 +43,8 @@ pub enum Task {
         preview: crate::retention::Preview,
     },
     Backup {
+        #[serde(default)]
+        computer: Option<crate::computer_recovery::Recipe>,
         /// Explicit extra exclusions reviewed for this one-off backup.
         #[serde(default)]
         extra_excludes: Vec<String>,
@@ -563,6 +565,7 @@ mod tests {
             provider_name: "Fixture".into(),
             config: Config::defaults(d.path()),
             task: Task::Backup {
+                computer: None,
                 extra_excludes: Vec::new(),
                 expected_excludes: None,
                 wait_for_network: true,
@@ -626,6 +629,7 @@ mod tests {
                 is_dir: false,
             },
             Task::Backup {
+                computer: None,
                 extra_excludes: Vec::new(),
                 expected_excludes: None,
                 wait_for_network: true,

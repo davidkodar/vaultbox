@@ -6,6 +6,7 @@ use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use std::{
     fs,
+    io::Write,
     os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
     process::Command,
@@ -671,6 +672,7 @@ pub fn execute(
 
         Task::Backup {
             folders,
+            computer,
             tag,
             source_mounts,
             extra_excludes,
@@ -681,27 +683,66 @@ pub fn execute(
                 crate::source_mounts::coverage(guards, folders)?;
                 crate::source_mounts::verify(guards, cancel)?;
             }
-            runtime.config.backup(folders)?;
+            let mut actual_folders = folders.clone();
+            let mut actual_excludes = extra_excludes.clone();
+            let mut fresh_kit = None;
+            if let Some(recipe) = computer {
+                notify(Update::Progress(Progress {
+                    phase: Some("Preparing fresh computer recovery inventory".into()),
+                    ..Default::default()
+                }));
+                let kit = recipe.refresh(
+                    folders,
+                    &runtime.config.excludes,
+                    source_mounts.as_deref(),
+                    cancel,
+                )?;
+                actual_folders.push(kit.clone());
+                actual_excludes.extend(recipe.extra_excludes.clone());
+                fresh_kit = Some(kit);
+            }
+            runtime.config.backup(&actual_folders)?;
             if let Some(expected) = expected_excludes {
                 ensure!(
                     fs::read_to_string(&runtime.config.excludes)? == *expected,
                     "Exclusions changed after computer-backup review. No backup was started; prepare and review the recovery kit again."
                 );
             }
+            // Pin reviewed rules for the entire run: an editor changing the
+            // provider file after preflight must not change this snapshot's selection.
+            let reviewed = computer
+                .as_ref()
+                .map(|recipe| &recipe.expected_excludes)
+                .or(expected_excludes.as_ref());
+            let mut pinned_excludes = reviewed
+                .map(|text| -> Result<tempfile::NamedTempFile> {
+                    let mut file = tempfile::NamedTempFile::new()?;
+                    file.write_all(text.as_bytes())?;
+                    file.flush()?;
+                    Ok(file)
+                })
+                .transpose()?;
+            let excludes_path = pinned_excludes
+                .as_mut()
+                .map(|file| file.path())
+                .unwrap_or(&runtime.config.excludes);
             let mut cmd = runtime.restic();
             cmd.args(["--json", "backup", "--exclude-file"])
-                .arg(&runtime.config.excludes);
+                .arg(excludes_path);
             if let Some(tag) = tag {
                 cmd.arg("--tag").arg(tag);
             }
-            for pattern in extra_excludes {
+            if computer.is_some() {
+                cmd.arg("--tag").arg(crate::computer_recovery::SNAPSHOT_TAG);
+            }
+            for pattern in &actual_excludes {
                 ensure!(
                     !pattern.is_empty() && !pattern.chars().any(char::is_control),
                     "Invalid backup exclusion pattern"
                 );
                 cmd.arg("--exclude").arg(pattern);
             }
-            cmd.arg("--").args(folders);
+            cmd.arg("--").args(&actual_folders);
             cmd.env("RESTIC_PROGRESS_FPS", "1");
             let summary = Arc::new(std::sync::Mutex::new(None));
             let captured = summary.clone();
@@ -716,6 +757,14 @@ pub fn execute(
                 }
             })?;
             let report = summary.lock().unwrap().take().unwrap_or_else(|| "Backup completed. Open Saved backups to inspect the snapshot; this restic version did not provide a detailed summary.".into());
+            let report = if let Some(kit) = fresh_kit {
+                format!(
+                    "{report}\nFresh computer recovery kit: {}. Kept locally for inspection. Active applications may require a separate consistency check.",
+                    kit.display()
+                )
+            } else {
+                report
+            };
             Ok(Output::Completed(report))
         }
         Task::Check { read_data } => {
@@ -1160,6 +1209,7 @@ mod tests {
         };
         let error = execute(
             &Task::Backup {
+                computer: None,
                 folders: vec![temp.path().into()],
                 extra_excludes: vec![],
                 expected_excludes: Some("reviewed-rule\n".into()),
@@ -1348,6 +1398,7 @@ mod tests {
             fs::write(&file, content).unwrap();
             execute(
                 &Task::Backup {
+                    computer: None,
                     extra_excludes: vec![source.join(".cache").display().to_string()],
                     expected_excludes: None,
                     folders: vec![source.clone()],
@@ -1506,6 +1557,7 @@ mod tests {
         .unwrap();
         let result = execute(
             &Task::Backup {
+                computer: None,
                 extra_excludes: Vec::new(),
                 expected_excludes: None,
                 wait_for_network: true,
@@ -1651,6 +1703,7 @@ mod tests {
 
         fs::create_dir_all(&config.backup_mount).unwrap();
         let backup = Task::Backup {
+            computer: None,
             extra_excludes: Vec::new(),
             expected_excludes: None,
             wait_for_network: true,

@@ -187,6 +187,67 @@ fn private_file(path: &Path, bytes: &[u8]) -> Result<()> {
     file.sync_all()?;
     Ok(())
 }
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Recipe {
+    pub home: PathBuf,
+    pub kit_root: PathBuf,
+    pub kit_guard: Option<crate::source_mounts::Guard>,
+    pub extra_excludes: Vec<String>,
+    pub expected_excludes: String,
+    pub include_shell: bool,
+}
+impl Recipe {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.home.is_absolute() && self.kit_root.is_absolute(),
+            "Recovery recipe paths must be absolute"
+        );
+        if let Some(guard) = &self.kit_guard {
+            crate::source_mounts::coverage(
+                std::slice::from_ref(guard),
+                std::slice::from_ref(&self.kit_root),
+            )?;
+        }
+        ensure!(
+            self.extra_excludes
+                .iter()
+                .all(|p| !p.is_empty() && !p.chars().any(char::is_control)),
+            "Invalid recovery exclusions"
+        );
+        Ok(())
+    }
+    pub fn review(&self, sources: &[PathBuf], configured: &Path) -> Result<()> {
+        self.validate()?;
+        ensure!(
+            std::env::var_os("HOME").map(PathBuf::from).as_ref() == Some(&self.home),
+            "This computer-backup plan belongs to a different home; prepare a new plan on this computer"
+        );
+        ensure!(
+            fs::read_to_string(configured)? == self.expected_excludes,
+            "Exclusions changed since this computer plan was reviewed. Review the plan's exclusions before running again"
+        );
+        vaultbox::backup_sources::validate(sources, configured)?;
+        Ok(())
+    }
+    pub fn refresh(
+        &self,
+        sources: &[PathBuf],
+        configured: &Path,
+        guards: Option<&[crate::source_mounts::Guard]>,
+        cancel: &AtomicBool,
+    ) -> Result<PathBuf> {
+        self.review(sources, configured)?;
+        if let Some(guards) = guards {
+            crate::source_mounts::coverage(guards, sources)?;
+            crate::source_mounts::verify(guards, cancel)?;
+        }
+        if let Some(guard) = &self.kit_guard {
+            crate::source_mounts::verify(std::slice::from_ref(guard), cancel)?;
+        }
+        prepare(&self.home, &self.kit_root, Selection { sources: sources.to_vec(), excludes: self.extra_excludes.clone(), include_shell: self.include_shell, protect_drives: guards.is_some(), discovery_notes: vec!["Generated freshly for a recurring computer-setup backup. Applications were not closed automatically; active databases may require an app-specific backup or a retry with the app closed.".into()] }, configured, cancel)
+    }
+}
+
 struct Selection {
     sources: Vec<PathBuf>,
     excludes: Vec<String>,
@@ -330,6 +391,7 @@ fn prepare(
 
 pub enum Outcome {
     Cancel,
+    Schedule(Box<crate::plans::Plan>),
     Backup(
         Vec<PathBuf>,
         Vec<String>,
@@ -498,7 +560,7 @@ impl Wizard {
                         match fs::read_to_string(&self.profile.config.excludes) { Ok(text) => { ui.monospace(text); }, Err(_) => { ui.colored_label(ui.visuals().error_fg_color, "Exclusions cannot be read. Fix them in Backup settings first."); } }
                     });
                     ui.checkbox(&mut self.acknowledged, "I have closed the apps being backed up and saved my recovery passwords separately");
-                    ui.small("Selected settings may contain secrets. Shell configuration files are copied into a private local recovery kit. The restic backup encrypts their remote copy. This is a one-time backup; an app left writing can make its files inconsistent.");
+                    ui.small("Selected settings may contain secrets. Shell configuration files are copied into a private local recovery kit. The restic backup encrypts their remote copy. After preparation, choose a one-time backup or review a recurring plan. An app left writing can make its files inconsistent.");
                     });
                     if self.busy() { ui.horizontal(|ui| { ui.spinner(); ui.label("Preparing app inventory and recovery guide…"); }); }
                     if ui.add_enabled(!self.busy() && self.acknowledged && self.components.iter().any(|c| c.selected), egui::Button::new("Prepare recovery kit")).clicked() {
@@ -523,6 +585,20 @@ impl Wizard {
                         for note in inventory.notes { ui.colored_label(ui.visuals().warn_fg_color, note); }
                     }
                     ui.label("This queues one backup. The kit stays on this computer if the job fails or is cancelled. Verify the resulting snapshot and restore a small file afterwards.");
+                    ui.separator();
+                    ui.label("Or create a recurring setup plan: every run generates a fresh package inventory and recovery kit. Apps are not closed automatically; schedule a quiet time and test recovery.");
+                    if ui.button("Create recurring computer backup plan…").clicked() {
+                        let planned = (|| -> Result<crate::plans::Plan> {
+                            let inventory: Inventory = serde_json::from_slice(&fs::read(kit.join("inventory.json"))?)?;
+                            let kit_root = kit.parent().context("Missing recovery kit directory")?.to_path_buf();
+                            let mut kit_guard = inventory.source_mounts.as_ref().and_then(|guards| guards.last()).cloned();
+                            if let Some(guard) = &mut kit_guard { guard.folder = kit_root.clone(); }
+                            let source_mounts = inventory.source_mounts.map(|mut guards| { guards.pop(); guards });
+                            let plan = crate::plans::Plan { id: crate::jobs::id(), name: "Computer setup".into(), provider_id: self.profile.id.clone(), config: self.profile.config.clone(), folders: inventory.sources, source_mounts, computer: Some(Recipe { home: inventory.original_home, kit_root, kit_guard, extra_excludes: inventory.extra_excludes, expected_excludes: inventory.configured_excludes, include_shell: inventory.shell_configuration }), wait_for_network: true, interval_hours: 24, enabled: false, next_due: crate::history::now() + 86400, retention: Default::default() };
+                            plan.validate()?; Ok(plan)
+                        })();
+                        match planned { Ok(plan) => result = Some(Outcome::Schedule(Box::new(plan))), Err(e) => self.error = Some(format!("{e:#}")) }
+                    }
                     if ui.button("Start encrypted computer backup").clicked() {
                         let mut paths: Vec<_> = self.components.iter().filter(|c| c.selected).flat_map(|c| c.paths.clone()).collect();
                         paths.push(kit.clone());
@@ -548,6 +624,146 @@ impl Drop for Wizard {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn recurring_recipe_refreshes_settings_and_refuses_selection_drift() {
+        const CHILD: &str = "VAULTBOX_RECIPE_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let temp = tempfile::tempdir().unwrap();
+            let bin = temp.path().join("bin");
+            fs::create_dir(&bin).unwrap();
+            fs::write(
+                bin.join("pacman"),
+                "#!/bin/sh\n/bin/cat \"$HOME/package-state\"\n",
+            )
+            .unwrap();
+            fs::set_permissions(bin.join("pacman"), fs::Permissions::from_mode(0o700)).unwrap();
+            let mut paths = vec![bin];
+            paths.extend(std::env::split_paths(
+                &std::env::var_os("PATH").unwrap_or_default(),
+            ));
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "computer_recovery::tests::recurring_recipe_refreshes_settings_and_refuses_selection_drift"])
+                .env(CHILD, "1").env("PATH", std::env::join_paths(paths).unwrap()).env("HOME", temp.path()).output().unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+        let sources = vec![home.join("settings")];
+        fs::create_dir(&sources[0]).unwrap();
+        let excludes = home.join("excludes");
+        fs::write(&excludes, "cache\n").unwrap();
+        let recipe = Recipe {
+            home: home.clone(),
+            kit_root: home.join("kits"),
+            kit_guard: None,
+            extra_excludes: vec!["scratch".into()],
+            expected_excludes: "cache\n".into(),
+            include_shell: true,
+        };
+        let cancel = AtomicBool::new(false);
+        fs::write(home.join("package-state"), "first-app 1.0\n").unwrap();
+        fs::write(home.join(".bashrc"), "first settings").unwrap();
+        let first = recipe.refresh(&sources, &excludes, None, &cancel).unwrap();
+        fs::write(home.join("package-state"), "new-app 2.0\n").unwrap();
+        fs::write(home.join(".bashrc"), "updated settings").unwrap();
+        let second = recipe.refresh(&sources, &excludes, None, &cancel).unwrap();
+        assert_ne!(first, second);
+        assert_eq!(
+            fs::read_to_string(first.join("shell-files/.bashrc")).unwrap(),
+            "first settings"
+        );
+        assert_eq!(
+            fs::read_to_string(second.join("shell-files/.bashrc")).unwrap(),
+            "updated settings"
+        );
+        let inventory: Inventory =
+            serde_json::from_slice(&fs::read(second.join("inventory.json")).unwrap()).unwrap();
+        assert_eq!(inventory.sources, sources);
+        assert!(
+            inventory
+                .packages
+                .iter()
+                .any(|list| list.tool == "pacman -Q" && list.output == "new-app 2.0\n")
+        );
+        assert_eq!(inventory.extra_excludes, recipe.extra_excludes);
+        assert_eq!(inventory.configured_excludes, recipe.expected_excludes);
+        // Exercise the real backup path, including both discovery tags and a fresh kit.
+        let mut config = vaultbox::Config::defaults(&home);
+        config.repository = home.join("repository").display().to_string();
+        config.excludes = excludes.clone();
+        config.password_file = None;
+        let runtime = crate::operations::Runtime {
+            config: &config,
+            password: "disposable-recipe-test",
+            rclone_config: None,
+        };
+        crate::process::capture(
+            runtime.restic().arg("init"),
+            Duration::from_secs(30),
+            &cancel,
+        )
+        .unwrap();
+        let result = crate::operations::execute(
+            &crate::jobs::Task::Backup {
+                computer: Some(recipe.clone()),
+                folders: sources.clone(),
+                tag: Some("vaultbox-plan-fixture".into()),
+                source_mounts: None,
+                wait_for_network: false,
+                extra_excludes: vec![],
+                expected_excludes: None,
+            },
+            &runtime,
+            &cancel,
+            |_| {},
+        )
+        .unwrap();
+        assert!(
+            matches!(result, crate::operations::Output::Completed(ref message) if message.contains("Fresh computer recovery kit"))
+        );
+        let snapshots = crate::process::capture(
+            runtime.restic().args(["snapshots", "--json"]),
+            Duration::from_secs(30),
+            &cancel,
+        )
+        .unwrap();
+        let snapshots: serde_json::Value = serde_json::from_str(&snapshots).unwrap();
+        let snapshot = &snapshots[0];
+        let tags = snapshot["tags"].as_array().unwrap();
+        assert!(tags.contains(&serde_json::json!(SNAPSHOT_TAG)));
+        assert!(tags.contains(&serde_json::json!("vaultbox-plan-fixture")));
+        let paths = snapshot["paths"].as_array().unwrap();
+        assert_eq!(paths.len(), 2);
+        assert!(!paths.contains(&serde_json::json!(first)));
+        assert!(!paths.contains(&serde_json::json!(second)));
+        fs::write(&excludes, "changed\n").unwrap();
+        assert!(
+            recipe
+                .refresh(&sources, &excludes, None, &cancel)
+                .unwrap_err()
+                .to_string()
+                .contains("Exclusions changed")
+        );
+        fs::write(&excludes, &recipe.expected_excludes).unwrap();
+        fs::remove_dir(&sources[0]).unwrap();
+        assert!(recipe.refresh(&sources, &excludes, None, &cancel).is_err());
+        assert_eq!(
+            fs::read_dir(&recipe.kit_root).unwrap().count(),
+            3,
+            "Rejected runs must not create a partial kit"
+        );
+        assert_eq!(
+            sources,
+            vec![home.join("settings")],
+            "Missing selections stay selected"
+        );
+    }
+
     #[test]
     fn kit_roundtrip_records_selection_without_exporting_keyring_contents() {
         let temp = tempfile::tempdir().unwrap();

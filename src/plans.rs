@@ -59,6 +59,8 @@ pub fn wait_for_network_default() -> bool {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Plan {
+    #[serde(default)]
+    pub computer: Option<crate::computer_recovery::Recipe>,
     pub id: String,
     pub name: String,
     pub provider_id: String,
@@ -74,6 +76,28 @@ pub struct Plan {
     pub retention: Retention,
 }
 impl Plan {
+    pub fn guarded_sources(&self) -> Vec<crate::source_mounts::Guard> {
+        let mut guards = self.source_mounts.clone().unwrap_or_default();
+        if let Some(guard) = self
+            .computer
+            .as_ref()
+            .and_then(|recipe| recipe.kit_guard.as_ref())
+        {
+            guards.push(guard.clone());
+        }
+        guards
+    }
+    pub fn task(&self) -> crate::jobs::Task {
+        crate::jobs::Task::Backup {
+            computer: self.computer.clone(),
+            folders: self.folders.clone(),
+            tag: Some(self.tag()),
+            source_mounts: self.source_mounts.clone(),
+            wait_for_network: self.wait_for_network,
+            extra_excludes: vec![],
+            expected_excludes: None,
+        }
+    }
     pub fn tag(&self) -> String {
         format!("vaultbox-plan-{}", self.id)
     }
@@ -101,6 +125,9 @@ impl Plan {
         );
         if let Some(guards) = &self.source_mounts {
             crate::source_mounts::coverage(guards, &self.folders)?;
+        }
+        if let Some(recipe) = &self.computer {
+            recipe.validate()?;
         }
         self.retention.validate()?;
         Ok(())
@@ -229,6 +256,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let path = d.path().join("plans.json");
         let mut p = Plan {
+            computer: None,
             wait_for_network: true,
             source_mounts: None,
             id: "test".into(),
@@ -241,6 +269,26 @@ mod tests {
             next_due: 0,
             retention: Retention::default(),
         };
+        let mut legacy = serde_json::to_value(&p).unwrap();
+        legacy.as_object_mut().unwrap().remove("computer");
+        assert!(
+            serde_json::from_value::<Plan>(legacy)
+                .unwrap()
+                .computer
+                .is_none()
+        );
+        p.computer = Some(crate::computer_recovery::Recipe {
+            home: d.path().into(),
+            kit_root: d.path().join("kits"),
+            kit_guard: None,
+            extra_excludes: vec!["cache".into()],
+            expected_excludes: "reviewed\n".into(),
+            include_shell: true,
+        });
+        assert!(
+            matches!(p.task(), crate::jobs::Task::Backup { computer: Some(recipe), tag: Some(tag), .. }
+            if Some(&recipe) == p.computer.as_ref() && tag == p.tag())
+        );
         p.advance(100);
         assert_eq!(p.next_due, 86500);
         let mut plans = Plans {
@@ -249,7 +297,9 @@ mod tests {
             revision: None,
         };
         plans.save(&path).unwrap();
-        assert_eq!(Plans::load(&path).unwrap().items[0].name, "Documents");
+        let loaded = Plans::load(&path).unwrap();
+        assert_eq!(loaded.items[0].name, "Documents");
+        assert_eq!(loaded.items[0].computer, plans.items[0].computer);
         assert_eq!(
             fs::metadata(&path).unwrap().permissions().mode() & 0o777,
             0o600

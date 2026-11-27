@@ -70,6 +70,7 @@ mod tests {
         };
         let mut runtime = crate::job_runtime::Runtime::new(dir.path().join("jobs.json"));
         let plan = Plan {
+            computer: None,
             wait_for_network: true,
             source_mounts: None,
             id: "daily".into(),
@@ -85,6 +86,7 @@ mod tests {
         assert!(runtime.enqueue_source(
             &profile,
             Task::Backup {
+                computer: None,
                 extra_excludes: Vec::new(),
                 expected_excludes: None,
                 wait_for_network: true,
@@ -128,6 +130,7 @@ mod tests {
         assert!(overdue(&plan, &[], 200_000));
         // A manual backup without this plan's tag cannot silently satisfy its coverage.
         runtime.fixture().jobs[0].task = Task::Backup {
+            computer: None,
             extra_excludes: Vec::new(),
             expected_excludes: None,
             wait_for_network: true,

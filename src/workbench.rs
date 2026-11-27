@@ -2159,14 +2159,13 @@ impl Workbench {
     }
     pub fn schedule(&mut self, profiles: &[Profile], paused: bool) {
         self.scheduling_paused = paused;
+        self.runtime.watch_computer_plans(&self.plans.items);
         self.runtime.poll_network();
         self.runtime.watch_sources(
             self.plans
                 .items
                 .iter()
-                .filter_map(|p| p.source_mounts.as_ref())
-                .flatten()
-                .cloned()
+                .flat_map(|p| p.guarded_sources())
                 .collect(),
         );
         if self.plans_error.is_some() || self.plan_edit.is_some() || self.plan_remove.is_some() {
@@ -2184,6 +2183,16 @@ impl Workbench {
             self.plans_error = Some(format!("{error:#}"));
         }
         self.runtime_error();
+    }
+    pub fn review_computer_plan(&mut self, plan: crate::plans::Plan) {
+        match plan_folder_text(&plan.folders) {
+            Ok(text) => {
+                self.plan_folders = text;
+                self.plan_new = true;
+                self.plan_edit = Some(plan);
+            }
+            Err(e) => self.error = Some(e.to_string()),
+        }
     }
     pub fn plans(&mut self, ui: &mut egui::Ui, p: &Profile, folders: &[PathBuf]) {
         if self.recovery_blocks(p) {
@@ -2236,7 +2245,8 @@ impl Workbench {
                     .clicked()
                 {
                     let mut plan = crate::plans::Plan {
-                        wait_for_network: true,
+                        computer: None,
+wait_for_network: true,
                         source_mounts: None,
                         id: jobs::id(),
                         name: self.plan_name.trim().into(),
@@ -2270,6 +2280,12 @@ impl Workbench {
             ui.push_id(&plan.id, |ui| egui::Frame::group(ui.style()).inner_margin(14.).show(ui,|ui|{
                 ui.set_min_width(ui.available_width());
                 ui.heading(&plan.name);
+                if plan.computer.is_some() {
+                    ui.label("Computer setup · fresh recovery inventory on every run");
+                    if let crate::computer_plan_monitor::Status::Attention(reason) = self.runtime.computer_plan_status(&plan) {
+                        ui.colored_label(ui.visuals().warn_fg_color, reason);
+                    }
+                }
                 let same = plan.config == p.config;
                 let latest = self.runtime.jobs().iter().rev().find(|job|
                     job.provider_id == p.id && matches!(&job.task, Task::Backup { tag: Some(tag), .. } if tag == &plan.tag()));
@@ -2298,9 +2314,7 @@ impl Workbench {
                 if !plan.enabled { ui.small("Run now performs one backup. Enable scheduled backups in Edit plan for recurring protection."); }
                 ui.add_space(8.);
                 ui.horizontal_wrapped(|ui|{
-                    if ui.add_enabled(same && !self.runtime.blocked() && !pending,egui::Button::new("Run now")).clicked(){self.enqueue(p,Task::Backup {
-extra_excludes: Vec::new(),
-expected_excludes: None,wait_for_network: plan.wait_for_network, source_mounts: plan.source_mounts.clone(), folders:plan.folders.clone(),tag:Some(plan.tag())});}
+                    if ui.add_enabled(same && !self.runtime.blocked() && !pending,egui::Button::new("Run now")).clicked(){self.enqueue(p,plan.task());}
                     if ui.add_enabled(same && !self.runtime.blocked(),egui::Button::new("Edit plan…")).clicked(){match plan_folder_text(&plan.folders) { Ok(text) => { self.plan_folders=text;self.plan_new=false;self.plan_edit=Some(plan.clone()); }, Err(error) => self.error=Some(error.to_string()) }}
                     ui.menu_button("More", |ui| {
                         if ui.add_enabled(same && !self.runtime.blocked(),egui::Button::new("Preview retention")).clicked(){self.enqueue(p,Task::RetentionPreview {tag:plan.tag(),policy:plan.retention.clone()});ui.close_menu();}
@@ -3019,6 +3033,7 @@ expected_excludes: None,wait_for_network: plan.wait_for_network, source_mounts: 
                 .find(|s| s.id == self.browser.snapshot)
         {
             let plan = crate::plans::Plan {
+                computer: None,
                 wait_for_network: true,
                 source_mounts: None,
                 id: jobs::id(),
@@ -3694,8 +3709,18 @@ expected_excludes: None,wait_for_network: plan.wait_for_network, source_mounts: 
                     }
                 }
             }
-            crate::dialog::window(ctx, if self.plan_new {"Create plan from existing backup"} else {"Edit backup plan"}).default_width(560.).max_height(ctx.available_rect().height() * 0.85).show(ctx,|ui| {
+            crate::dialog::window(ctx, if self.plan_new && plan.computer.is_some() {"Create computer backup plan"} else if self.plan_new {"Create plan from existing backup"} else {"Edit backup plan"}).default_width(560.).max_height(ctx.available_rect().height() * 0.85).show(ctx,|ui| {
                 ui.label("Use the existing repository; saved snapshots are kept. No retention deletion runs automatically.");
+                if let Some(recipe) = &mut plan.computer {
+                    ui.strong("Recurring computer setup");
+                    ui.label("Every run refreshes the app inventory and shell files before backing up these folders. No application is closed automatically. Fresh kits remain locally for inspection.");
+                    ui.collapsing("Reviewed computer-backup exclusions", |ui| {
+                        for pattern in &recipe.extra_excludes { ui.label(pattern); }
+                        ui.monospace(&recipe.expected_excludes);
+                        if ui.button("Review current exclusion file for this plan").clicked() { match std::fs::read_to_string(&plan.config.excludes) { Ok(text) => recipe.expected_excludes = text, Err(e) => self.error = Some(e.to_string()) } }
+                        ui.small("Review the displayed rules before saving. Changes apply to future runs only.");
+                    });
+                }
                 ui.label("Plan name");ui.text_edit_singleline(&mut plan.name);
                 ui.label("Source folders — one absolute path per line");ui.add(egui::TextEdit::multiline(&mut self.plan_folders).desired_rows(3).desired_width(f32::INFINITY));
                 ui.separator();
@@ -5274,6 +5299,7 @@ mod tests {
         w.plans.version = 1;
         for id in ["first", "second"] {
             w.plans.items.push(crate::plans::Plan {
+                computer: None,
                 wait_for_network: true,
                 source_mounts: None,
                 id: id.into(),
@@ -6017,6 +6043,7 @@ mod tests {
         let path = dir.path().join("plans.json");
         let mut saved = crate::plans::Plans::load(&path).unwrap();
         saved.items.push(crate::plans::Plan {
+            computer: None,
             wait_for_network: true,
             source_mounts: None,
             id: "external-plan".into(),
@@ -6274,6 +6301,7 @@ mod tests {
         assert!(w.enqueue_source(
             &p,
             Task::Backup {
+                computer: None,
                 extra_excludes: Vec::new(),
                 expected_excludes: None,
                 wait_for_network: true,
@@ -6374,6 +6402,7 @@ mod tests {
             config: config.clone(),
         };
         w.plans.items.push(crate::plans::Plan {
+            computer: None,
             wait_for_network: true,
             source_mounts: None,
             id: "plan".into(),
@@ -6418,6 +6447,7 @@ mod tests {
         w.enqueue(
             &p,
             Task::Backup {
+                computer: None,
                 extra_excludes: Vec::new(),
                 expected_excludes: None,
                 wait_for_network: true,
@@ -6442,6 +6472,7 @@ mod tests {
         assert_eq!(w.recovery_count(), 1);
         assert_eq!(w.runtime.fixture().jobs[0].state, State::Interrupted);
         w.plans.items.push(crate::plans::Plan {
+            computer: None,
             wait_for_network: true,
             source_mounts: None,
             id: "plan".into(),
@@ -6603,6 +6634,7 @@ mod tests {
             config: vaultbox::Config::defaults(d.path()),
         };
         let plan = crate::plans::Plan {
+            computer: None,
             wait_for_network: true,
             source_mounts: None,
             id: "stable".into(),
@@ -6668,6 +6700,7 @@ mod tests {
         w.enqueue(
             &profile,
             Task::Backup {
+                computer: None,
                 extra_excludes: Vec::new(),
                 expected_excludes: None,
                 wait_for_network: true,
@@ -6700,6 +6733,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let mut w = Workbench::new(d.path().join("jobs.json"));
         let plan = crate::plans::Plan {
+            computer: None,
             wait_for_network: true,
             source_mounts: None,
             id: "stable".into(),

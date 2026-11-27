@@ -2922,6 +2922,7 @@ impl Gui {
                     if self.workbench.enqueue(
                         &wizard.profile,
                         crate::jobs::Task::Backup {
+                            computer: None,
                             extra_excludes,
                             expected_excludes: Some(expected_excludes),
                             folders,
@@ -2933,6 +2934,11 @@ impl Gui {
                         self.backup_focus_progress = true;
                         self.page = 2;
                     }
+                }
+                Some(crate::computer_recovery::Outcome::Schedule(plan)) => {
+                    self.workbench.review_computer_plan(*plan);
+                    self.page = 2;
+                    self.backup_section = 1;
                 }
                 Some(crate::computer_recovery::Outcome::Browse) => {
                     self.workbench.browse_computer_backups(&wizard.profile);
@@ -2949,6 +2955,7 @@ impl Gui {
                     if self.workbench.enqueue(
                         &profile,
                         crate::jobs::Task::Backup {
+                            computer: None,
                             extra_excludes: Vec::new(),
                             expected_excludes: None,
                             folders,

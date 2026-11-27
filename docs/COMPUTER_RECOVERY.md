@@ -147,11 +147,37 @@ Actual cross-distribution desktop restoration still requires acceptance testing.
 
 ## Keeping the recovery inventory current
 
-Run **Protect this computer** again when you want a fresh setup backup. Creating a
-regular recurring plan from a tagged setup snapshot is disabled: it would reuse
-an old package inventory and omit the one-time backup's additional exclusions.
-Ordinary folder backup plans remain available separately. Automated refresh of
-the recovery inventory is not implemented yet.
+In **Protect this computer**, prepare and review the recovery kit, then choose
+**Create recurring computer backup plan…**. Review the sources, interval and
+exclusions in the plan editor. New plans start with automatic backups disabled;
+explicitly enable the schedule and save when ready. **Run now** also creates a
+fresh inventory without enabling the schedule.
+
+Each run collects the current package inventory, OS information and selected
+shell files into a new private kit, then backs it up with the selected folders.
+Snapshots carry both the plan tag and the computer-recovery tag, so they appear
+in computer recovery and plan history. Kits remain locally for inspection and
+can contain sensitive settings. They are not automatically removed.
+
+The plan preserves its reviewed exclusion text and extra exclusion patterns.
+Changed provider exclusions block the run; review the current file in the plan
+editor and save before retrying. Reviewed rules are copied into a private
+per-run file so an edit during backup cannot silently change that run's rules.
+Off-thread preflight shows **Needs attention** for missing selected folders or
+changed exclusions and holds the scheduled run without advancing its due time.
+Previously selected missing folders are not silently removed. Remembered source
+drives are checked before preparing the new kit; reconnect the intended drive
+rather than recapturing a different filesystem as the expected source.
+
+Applications are not closed automatically for scheduled runs. Schedule a quiet
+time, use application-specific exports where needed, and test recovery. Existing
+plans do not automatically add newly discovered folders or applications outside
+selected directories: review your selection after changing locations.
+
+Creating an ordinary folder plan directly from a tagged setup snapshot remains
+disabled because that would reuse its old kit. Use the guide's recurring-plan
+option instead. Scheduling still requires Vaultbox to be running; independent
+headless scheduling is not implemented yet.
 
 ## Conflicts when applying recovered settings
 

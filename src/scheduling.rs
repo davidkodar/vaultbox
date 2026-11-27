@@ -21,6 +21,8 @@ pub enum Readiness {
     Paused,
     Pending,
     SourceDrives,
+    CheckingComputer,
+    ComputerAttention,
     Offline,
     Ready,
 }
@@ -28,7 +30,8 @@ impl Readiness {
     pub fn warning(self) -> bool {
         matches!(
             self,
-            Self::Offline
+            Self::ComputerAttention
+                | Self::Offline
                 | Self::SourceDrives
                 | Self::MissingProvider
                 | Self::ChangedProvider
@@ -40,6 +43,12 @@ impl Readiness {
     }
     pub fn explanation(self) -> &'static str {
         match self {
+            Self::CheckingComputer => {
+                "Checking computer-backup folders and reviewed exclusions in the background. No backup has started."
+            }
+            Self::ComputerAttention => {
+                "Needs attention: review the selected folders and exclusions in this computer plan. Missing folders are still selected; no backup has started."
+            }
             Self::Offline => crate::network_status::WAITING,
             Self::SourceDrives => {
                 "Waiting for the expected source drives. Reconnect them at their original locations; no backup has started."
@@ -85,6 +94,10 @@ impl Readiness {
                     "paused for this session"
                 } else if self == Self::Pending {
                     "waiting for current backup"
+                } else if self == Self::CheckingComputer {
+                    "checking selected folders"
+                } else if self == Self::ComputerAttention {
+                    "needs attention"
                 } else if self == Self::Offline {
                     "waiting for network"
                 } else if self == Self::SourceDrives {
@@ -135,12 +148,18 @@ pub fn readiness(
     {
         return Readiness::Credentials;
     }
-    if plan
-        .source_mounts
-        .as_ref()
-        .is_some_and(|guards| jobs.source_problem(guards).is_some())
-    {
+    let guarded_sources = plan.guarded_sources();
+    if !guarded_sources.is_empty() && jobs.source_problem(&guarded_sources).is_some() {
         return Readiness::SourceDrives;
+    }
+    if plan.computer.is_some() {
+        match jobs.computer_plan_status(plan) {
+            crate::computer_plan_monitor::Status::Checking => return Readiness::CheckingComputer,
+            crate::computer_plan_monitor::Status::Attention(_) => {
+                return Readiness::ComputerAttention;
+            }
+            crate::computer_plan_monitor::Status::Ready => {}
+        }
     }
     if paused {
         return Readiness::Paused;
@@ -180,18 +199,7 @@ pub fn dispatch_due(
         // The durable queued job is the dispatch intent. Never advance the plan
         // until that intent exists. A crash between these writes leaves a visible
         // interrupted job and the existing recovery hold prevents automatic replay.
-        if !jobs.enqueue_source(
-            profile,
-            Task::Backup {
-                extra_excludes: Vec::new(),
-                expected_excludes: None,
-                wait_for_network: plan.wait_for_network,
-                source_mounts: plan.source_mounts.clone(),
-                folders: plan.folders.clone(),
-                tag: Some(plan.tag()),
-            },
-            true,
-        ) {
+        if !jobs.enqueue_source(profile, plan.task(), true) {
             return Ok(()); // Journal failure blocks further dispatch.
         }
         plans.items[index].advance(now);
@@ -217,6 +225,7 @@ mod tests {
         };
         let mut plans = Plans::load(&root.join("plans.json")).unwrap();
         plans.items.push(Plan {
+            computer: None,
             wait_for_network: true,
             source_mounts: None,
             id: "plan".into(),
@@ -235,6 +244,60 @@ mod tests {
             Runtime::new(root.join("jobs.json")),
             Credentials::new(root.join("credentials.json")),
         )
+    }
+    #[test]
+    fn computer_selection_attention_does_not_enqueue_or_advance_due_time() {
+        let d = tempfile::tempdir().unwrap();
+        let (mut plans, mut profile, mut jobs, credentials) = fixture(d.path());
+        profile.config.excludes = d.path().join("excludes");
+        std::fs::write(&profile.config.excludes, "reviewed\n").unwrap();
+        plans.items[0].config = profile.config.clone();
+        plans.items[0].folders = vec![d.path().join("missing-settings")];
+        plans.items[0].computer = Some(crate::computer_recovery::Recipe {
+            home: std::env::var_os("HOME").unwrap().into(),
+            kit_root: d.path().join("kits"),
+            kit_guard: None,
+            extra_excludes: vec![],
+            expected_excludes: "reviewed\n".into(),
+            include_shell: false,
+        });
+        jobs.watch_computer_plans(&plans.items);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while matches!(
+            jobs.computer_plan_status(&plans.items[0]),
+            crate::computer_plan_monitor::Status::Checking
+        ) {
+            assert!(std::time::Instant::now() < deadline);
+            jobs.poll();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(
+            readiness(
+                &plans.items[0],
+                Some(&profile),
+                &jobs,
+                &credentials,
+                false,
+                false
+            ),
+            Readiness::ComputerAttention
+        );
+        dispatch_due(
+            &mut plans,
+            &d.path().join("plans.json"),
+            &[profile],
+            &mut jobs,
+            &credentials,
+            false,
+            100,
+        )
+        .unwrap();
+        assert!(jobs.jobs().is_empty());
+        assert_eq!(plans.items[0].next_due, 1);
+        assert_eq!(
+            plans.items[0].folders,
+            vec![d.path().join("missing-settings")]
+        );
     }
     #[test]
     fn offline_schedules_wait_then_catch_up_once_and_worker_rechecks() {
@@ -695,6 +758,7 @@ mod tests {
         jobs.enqueue_source(
             &profile,
             Task::Backup {
+                computer: None,
                 extra_excludes: Vec::new(),
                 expected_excludes: None,
                 wait_for_network: true,

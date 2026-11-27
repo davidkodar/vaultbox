@@ -45,6 +45,7 @@ struct Commit {
 pub struct Runtime {
     journal: Journal,
     source_monitor: crate::source_mounts::Monitor,
+    computer_monitor: crate::computer_plan_monitor::Monitor,
     network_monitor: crate::network_status::Monitor,
     path: PathBuf,
     blocked: bool,
@@ -121,6 +122,7 @@ impl Runtime {
         };
         Self {
             source_monitor: Default::default(),
+            computer_monitor: Default::default(),
             network_monitor: Default::default(),
             journal,
             path,
@@ -136,6 +138,15 @@ impl Runtime {
             execution: Execution::default(),
             permit: None,
         }
+    }
+    pub fn watch_computer_plans(&mut self, plans: &[crate::plans::Plan]) {
+        self.computer_monitor.watch(plans);
+    }
+    pub fn computer_plan_status(
+        &self,
+        plan: &crate::plans::Plan,
+    ) -> crate::computer_plan_monitor::Status<'_> {
+        self.computer_monitor.status(plan)
     }
     pub fn jobs(&self) -> &[Job] {
         &self.journal.jobs
@@ -440,6 +451,7 @@ impl Runtime {
     }
     pub fn poll(&mut self) -> Vec<Event> {
         self.source_monitor.poll();
+        self.computer_monitor.poll();
         self.network_monitor.poll();
         if let Some(rx) = &self.finishing {
             match rx.try_recv() {
@@ -822,6 +834,7 @@ mod tests {
         runtime.enqueue_source(
             &profile,
             Task::Backup {
+                computer: None,
                 extra_excludes: Vec::new(),
                 expected_excludes: None,
                 folders: vec![d.path().into()],
@@ -862,6 +875,7 @@ mod tests {
         runtime.enqueue_source(
             &profile,
             Task::Backup {
+                computer: None,
                 extra_excludes: Vec::new(),
                 expected_excludes: None,
                 folders: vec![d.path().into()],
@@ -903,6 +917,7 @@ mod tests {
         assert!(runtime.enqueue_source(
             &profile,
             Task::Backup {
+                computer: None,
                 extra_excludes: Vec::new(),
                 expected_excludes: None,
                 wait_for_network: true,

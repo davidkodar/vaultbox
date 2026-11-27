@@ -99,6 +99,9 @@ Click any screenshot to view it at full size.
 - A private recovery kit records the OS, desktop, package inventory, selected paths,
   exclusions and recovery instructions. Computer-setup backups check remembered
   source filesystems by default, with an explicit opt-out for unsupported locations.
+- **Recurring computer backups:** create a reviewed plan from the recovery guide.
+  Each run prepares a fresh package inventory and recovery kit with the saved
+  selection and exclusions; changed exclusions require review.
 - **Recover after reinstall:** reconnect an existing repository and find tagged
   computer-setup backups without needing the old Vaultbox history. Select the
   original computer and saved date; ordinary and CLI backups remain in All backups.
@@ -117,8 +120,8 @@ Click any screenshot to view it at full size.
   irreversible copy cleanup. Interrupted cleanup can be reviewed and continued.
 
 This is file and settings recovery, not an OS image, automatic configuration/database
-migration, or whole-system rollback. Setup inventories currently need a fresh
-**Protect this computer** run to update them. A rehearsal verifies its selected file,
+migration, or whole-system rollback. Recurring setup plans refresh inventories but
+do not close applications or guarantee consistent copies of active databases. A rehearsal verifies its selected file,
 not the entire backup. See [Computer recovery](docs/COMPUTER_RECOVERY.md).
 
 ### Credentials and recovery

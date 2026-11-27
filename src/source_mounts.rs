@@ -52,12 +52,28 @@ fn parse(folder: &Path, text: &str) -> Result<Guard> {
         fsroot: m.fsroot,
     })
 }
+// findmnt requires an existing path. For a missing selected folder, inspect
+// its nearest existing ancestor: the expected mount identity still has to match.
+// This distinguishes a removed folder on the right disk from a disconnected disk.
+fn existing_ancestor(folder: &Path) -> Result<PathBuf> {
+    let mut probe = folder.to_path_buf();
+    loop {
+        match std::fs::metadata(&probe) {
+            Ok(_) => return Ok(probe),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                ensure!(probe.pop(), "Cannot locate source filesystem");
+            }
+            Err(error) => return Err(error).context("Cannot inspect source filesystem"),
+        }
+    }
+}
 fn inspect(folder: &Path, cancel: &AtomicBool) -> Result<Guard> {
     ensure!(folder.is_absolute(), "Source folder must be absolute");
+    let probe = existing_ancestor(folder)?;
     let text = crate::process::capture(
         Command::new("findmnt")
             .args(["--json", "--target"])
-            .arg(folder)
+            .arg(&probe)
             .args(["--output", "TARGET,FSTYPE,UUID,FSROOT"]),
         Duration::from_secs(10),
         cancel,
@@ -192,6 +208,14 @@ impl Monitor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn missing_folder_uses_existing_ancestor_without_changing_expected_identity() {
+        let temp = tempfile::tempdir().unwrap();
+        let missing = temp.path().join("removed/child");
+        assert_eq!(existing_ancestor(&missing).unwrap(), temp.path());
+        let report = serde_json::json!({"filesystems":[{"target":"/", "uuid":"expected", "fstype":"ext4", "fsroot":"/"}]}).to_string();
+        assert_eq!(parse(&missing, &report).unwrap().folder, missing);
+    }
     fn identity(target: &str, uuid: &str, root: &str) -> Guard {
         parse(Path::new("/media/photos/Album"), &serde_json::json!({"filesystems":[{"target":target,"uuid":uuid,"fstype":"ext4","fsroot":root}]}).to_string()).unwrap()
     }

@@ -6,6 +6,7 @@ mod backup_review;
 mod build_info;
 mod cloud_store;
 mod cloud_store_ui;
+mod computer_plan_monitor;
 mod computer_recovery;
 mod connection_ui;
 mod credentials;
@@ -279,6 +280,7 @@ impl App {
                 .collect::<Result<Vec<_>>>()?
         };
         self.task(jobs::Task::Backup {
+            computer: None,
             extra_excludes: Vec::new(),
             expected_excludes: None,
             folders,
@@ -483,6 +485,7 @@ fn main() -> Result<()> {
         Some("tui") => app.menu(),
         Some("status") => app.status(args.get(1).is_some_and(|s| s == "--json")),
         Some("backup") => app.task(jobs::Task::Backup {
+            computer: None,
             extra_excludes: Vec::new(),
             expected_excludes: None,
             wait_for_network: true,

@@ -817,3 +817,52 @@ fn rehearsal_runs_from_guide_and_records_snapshot_scoped_evidence() {
         },
     );
 }
+
+#[test]
+fn recurring_computer_plan_requires_review_and_saves_a_recipe_not_a_stale_kit() {
+    isolated(
+        "gui::workflow_tests::recurring_computer_plan_requires_review_and_saves_a_recipe_not_a_stale_kit",
+        |root| {
+            fs::create_dir_all(root.join(".config/omarchy")).unwrap();
+            let mut h = Harness::new(root, egui::vec2(1440., 1300.));
+            h.click("Backups");
+            h.click("More");
+            h.click("Protect this computer…");
+            h.wait_for("Step 1 of 2");
+            h.click(
+                "I have closed the apps being backed up and saved my recovery passwords separately",
+            );
+            h.click("Prepare recovery kit");
+            h.wait_for("Step 2 of 2");
+            h.click("Create recurring computer backup plan…");
+            h.wait_for("Create computer backup plan");
+            assert!(h.jobs().is_empty());
+            let path = root.join("state/vaultbox/plans.json");
+            assert!(
+                !path.exists(),
+                "Draft is not an enabled or persisted schedule"
+            );
+            h.click("Save plan");
+            let plans = crate::plans::Plans::load(&path).unwrap();
+            assert_eq!(plans.items.len(), 1);
+            let plan = &plans.items[0];
+            assert!(!plan.enabled);
+            let recipe = plan
+                .computer
+                .as_ref()
+                .expect("A refresh recipe must be saved");
+            assert!(
+                plan.folders
+                    .iter()
+                    .all(|folder| !folder.starts_with(&recipe.kit_root))
+            );
+            crate::source_mounts::coverage(plan.source_mounts.as_ref().unwrap(), &plan.folders)
+                .unwrap();
+            assert_eq!(recipe.kit_guard.as_ref().unwrap().folder, recipe.kit_root);
+            assert!(
+                h.jobs().is_empty(),
+                "Saving a disabled plan must not queue a backup"
+            );
+        },
+    );
+}
