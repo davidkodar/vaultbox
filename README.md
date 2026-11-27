@@ -1,11 +1,19 @@
 # Vaultbox
 
 A native Rust desktop app for managing cloud storage, encrypted live drives, and
-versioned backups on Linux. Vaultbox uses **rclone** for provider connections and
+versioned cloud, local and USB backups on Linux. Vaultbox uses **rclone** for provider connections and
 file operations, **rclone crypt** for encrypted live files, and **restic** for backups.
 
 It runs on Wayland and X11, follows Omarchy colors or the desktop's light/dark
 preference, and uses your chosen file manager, including Strata.
+
+## Local and USB backups
+
+Choose **Add storage → Local or USB drive…** to create an encrypted restic backup
+on an already-mounted drive or connect an existing repository. Vaultbox remembers
+the filesystem identity and waits when the expected drive is unavailable. Local
+backups use the same backup plans, snapshot browser and restore tools as remote
+backups. See the [local-drive guide](docs/USER_GUIDE.md#local-and-usb-backup-drives).
 
 ## Screenshots
 
@@ -56,6 +64,10 @@ Click any screenshot to view it at full size.
 - Browser authorization for Google, Microsoft, and Dropbox; Google Drive offers
   read-only or file-management access. iCloud uses local rclone authentication
   with an Apple Account password and verification, with consent before setup.
+- Google Drive currently uses rclone's shared OAuth client; users do not need to
+  register a Google developer project or supply their own client ID.
+- Actionable connection errors, guided OAuth reconnection with read-access checks,
+  preserved backup plans, and fresh status checks after renewal.
 - Connection checks, supported OAuth reconnection, existing-setup import, and
   links to manage provider access. Removing a profile does not revoke cloud access.
 - Folder browsing, filtering and sorting, uploads/downloads, new folders,
@@ -66,6 +78,12 @@ Click any screenshot to view it at full size.
 
 ### Backups and encrypted drives
 
+- Progress-aware first-backup guide with reviewed folders and exclusions, a direct
+  recovery-check step, and a copyable checklist for recovery after losing a computer.
+
+- Guided local/USB destinations: create an encrypted repository or verify an existing
+  one, remember its filesystem identity, and wait when the expected drive is missing.
+  No formatting or automatic mounting; cloud credential protection is not required.
 - Restic backups of selected folders with live progress, current-file information
   when reported by restic, completion summaries, and editable exclusion patterns.
 - Full recovery points with incremental, deduplicated storage: each successful
@@ -111,7 +129,7 @@ Click any screenshot to view it at full size.
 - Firefox recovery into a separate profile with a reviewed offline launch. Compatible
   system packages can be reviewed individually and reinstalled through the system
   package manager in a terminal; opening the installer does not prove installation.
-- **Recovery rehearsal:** check repository access, credentials and local space,
+- **Check my backup:** check repository access, credentials and local space,
   then restore and verify one regular file up to 100 MiB in a private test folder.
   Your content confirmation is separate. Snapshot-specific results show what passed
   and what was not tested; the latest and latest successful rehearsals are retained.
@@ -128,7 +146,7 @@ not the entire backup. See [Computer recovery](docs/COMPUTER_RECOVERY.md).
 
 - **Settings → Credentials** creates a separate encrypted cloud configuration,
   including cloud passwords, tokens and crypt secrets. New guided connections
-  require this setup.
+  to cloud services require this setup; local/USB backup setup does not.
 - Authenticated XSalsa20-Poly1305 encryption with Argon2id recovery-passphrase
   derivation; session unlock or optional desktop Secret Service keyring retention.
 - Encrypted connection staging and updates; locked credentials hold cloud jobs
@@ -175,8 +193,9 @@ not the entire backup. See [Computer recovery](docs/COMPUTER_RECOVERY.md).
   enabled automatically; the normal desktop workflow remains the default.
 
 **Status:** an early desktop application, not a production-proven backup product.
-Local workflows have integration and native GUI coverage. Real Google/Microsoft/Apple
-sign-in and GNOME/KDE integration still need validation. Provider capabilities depend
+Local workflows have integration and native GUI coverage. Google Drive and OneDrive
+have user-confirmed basic operation; full real-account acceptance, Apple sign-in,
+physical USB hot-unplug and GNOME/KDE integration still need validation. Provider capabilities depend
 on the installed rclone version. SSH-key generation and scheduling after logout or
 while the computer is off are not implemented. Tray visibility depends on desktop
 StatusNotifier support. Credential encryption protects stored files; it cannot
@@ -215,6 +234,9 @@ reinstalling; each path links to the relevant tools.
 You can skip it and reopen it from the sidebar whenever you need it. The guide
 does not mark a connection or backup as verified just because you opened a page.
 
+For a local or USB destination, follow the [local-drive guide](docs/USER_GUIDE.md#local-and-usb-backup-drives)
+and then select backup folders. No cloud account is needed. For a cloud connection:
+
 1. Use **Add storage** and choose your provider. Before the first sign-in,
    **Set up protection** guides you through protecting locally saved connection
    credentials without losing your selected provider.
@@ -229,7 +251,7 @@ does not mark a connection or backup as verified just because you opened a page.
 5. Select backup folders and create a plan. Scheduling starts disabled. Unattended
    backups need access to the restic password and, for rclone-backed repositories,
    unlocked cloud credentials. Save encryption/recovery secrets separately.
-6. Choose **Backups → More → Run a recovery rehearsal** to verify a small restored
+6. Choose **Backups → Check my backup** to verify a small restored
    file, then open it and record your content check before relying on the backup.
 
 Closing the window asks whether to quit or keep running in the background.
@@ -242,12 +264,13 @@ not automatically stop those mounts.
 
 | I want to… | Where to start |
 | --- | --- |
+| Back up to a local or USB drive | **Add storage → Local or USB drive…** |
 | Connect another storage account | **Add storage** → guided provider setup |
 | Continue an ordinary existing backup | **Backups → Saved backups → Create plan from this backup** |
 | Save this computer's settings and app inventory | **Backups → More → Protect this computer** |
 | Recover after reinstalling Linux | **Getting started → Recover after reinstall** |
 | Apply staged settings with reviewed replacements | **Backups → Review and apply recovered setup**, after a verified restore |
-| Test a small restore | **Backups → More → Run a recovery rehearsal** |
+| Test a small restore | **Backups → Check my backup** |
 | Undo applied settings or remove preserved copies | **Backups → More → Manage recovery copies** |
 
 ## Documentation
@@ -258,6 +281,7 @@ not automatically stop those mounts.
 | [User guide](docs/USER_GUIDE.md) | Providers, SSH, encryption, backups, restores, jobs, settings and background operation |
 | [Provider support](docs/PROVIDER_SUPPORT.md) | Verified protocols, real-account gaps and repeatable acceptance checks |
 | [Troubleshooting](docs/TROUBLESHOOTING.md) | Connection, mount, quota, portal and recovery errors |
+| [Headless worker](docs/HEADLESS_WORKER.md) | Optional unattended execution, credentials and lifecycle limits |
 | [Architecture](docs/ARCHITECTURE.md) | Modules, storage formats, workers and safety boundaries |
 | [Contributing](CONTRIBUTING.md) | Development commands and test requirements |
 | [Privacy](docs/PRIVACY.md) | Data flows, local records, credentials and disconnecting accounts |
@@ -278,9 +302,12 @@ or replaced. Protected runs continue checking during backup; detected source los
 stops the job and marks it failed for review. Polling cannot catch every brief
 disconnect or nested mount change. All saved plans hold missing selected folders
 for attention without silently omitting them or consuming a due run.
-Ordinary **Back up now** jobs are unprotected one-off backups;
+Ordinary **Back up now** jobs do not enable source-drive identity protection;
 computer-setup backups have their own default-enabled drive checks. In all cases,
 connect the expected drives and inspect their contents before recording identities.
+Local/USB destinations created through the guide check their destination identity
+for both manual and scheduled repository jobs. This is separate from source-drive
+protection and does not authenticate a disk against deliberate identity cloning.
 
 Credentials and personal configurations belong outside this repository. Do not
 commit rclone configuration, SSH keys, restic passwords, job/history files, backup

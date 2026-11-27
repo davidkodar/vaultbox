@@ -52,7 +52,8 @@ recoverability. Keep independent backups and periodically verify a restore.
 
 ## Encrypted cloud credential store
 
-New guided connections require **Settings → Credentials** setup. Vaultbox stores
+New guided cloud connections require **Settings → Credentials** setup. Local/USB
+repositories use their separate restic password and do not require a cloud store. Vaultbox stores
 its managed configuration in `$XDG_CONFIG_HOME/vaultbox/cloud/rclone.conf` (default
 `~/.config/vaultbox/cloud/rclone.conf`), encrypted in rclone's native SecretBox
 format with XSalsa20-Poly1305 authenticated encryption and fresh 192-bit nonces.
@@ -99,6 +100,21 @@ must establish a new session; Vaultbox therefore retains it inside the encrypted
 configuration rather than promising password-free reconnects. Removing a Vaultbox
 profile does not revoke provider access. Existing externally managed rclone
 configurations are not automatically upgraded by installing Vaultbox.
+
+## Local and USB destination protection
+
+Local setup creates an encrypted restic repository, not whole-disk encryption.
+Other files on the drive and restored output remain outside that protection.
+Vaultbox remembers the filesystem UUID, mount location and filesystem details,
+verifies them before access, and pins an open directory for the restic process.
+This prevents ordinary mount disappearance or path replacement from redirecting
+repository access into an empty mountpoint. It is not hardware authentication or
+a defense against a privileged attacker cloning identities or changing mounts.
+
+The drive must already be mounted. Missing or changed identities hold jobs;
+Vaultbox does not format disks or initialize replacement repositories automatically.
+Physical hot-unplug and hardware/filesystem failures still require real-device
+validation. Keep the repository password outside the computer and drive.
 
 ## Headless worker preview
 

@@ -32,6 +32,14 @@ creates and removes a uniquely named runtime unit; it never starts or enables it
 Other tests create temporary local rclone/restic data. Review the ignored test
 annotations before running under containers, CI or restricted sandboxes.
 
+## Interruption and restart checks
+
+`cargo test --locked --test worker_cli` exercises isolated worker processes,
+termination, abrupt restart and non-replay of interrupted backups.
+`cargo test --locked --bin vaultbox provider_tests::webdav_ -- --ignored` runs
+real loopback transfers, server loss, cancellation and fresh-destination recovery.
+Both are included in the CI workflow. Fixtures never use personal cloud accounts.
+
 ## Provider protocol checks
 
 Run `cargo test --locked --bin vaultbox provider_tests -- --ignored` with local TCP

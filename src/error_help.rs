@@ -5,6 +5,7 @@ use eframe::egui;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Destination {
     Connection,
+    Reconnect,
     Backups,
     Credentials,
     Activity,
@@ -12,6 +13,7 @@ pub enum Destination {
 impl Destination {
     fn label(self) -> &'static str {
         match self {
+            Self::Reconnect => "Reconnect account…",
             Self::Connection => "Open connection & security",
             Self::Backups => "Open backups",
             Self::Credentials => "Open credential settings",
@@ -33,12 +35,19 @@ pub fn explain(detail: &str) -> Advice {
         .collect::<String>()
         .to_lowercase();
     let has = |patterns: &[&str]| patterns.iter().any(|p| text.contains(p));
-    let (title, next, destination) = if has(&[
+    let (title, next, destination) = if has(&["waiting for the local backup drive"]) {
+        (
+            "Connect your backup drive",
+            "Connect and mount the original drive at the saved location, then retry. Do not create a new repository in an empty mount-point folder. Review Backups if its location has changed.",
+            Destination::Backups,
+        )
+    } else if has(&[
         "backup source check failed. restic has not started.",
+        "backup exclusions changed after review",
     ]) {
         (
             "Backup sources need attention",
-            "Restic has not started. Review every path in Technical details. Reconnect the source drive if needed, correct the selected folders or exclusions file, and check your access permissions. Then run the backup again; Vaultbox does not silently skip these sources.",
+            "Restic has not started. Review every path in Technical details. Reconnect the source drive if needed, correct the selected folders or exclusions file, and check your access permissions. Use Reload saved patterns in the exclusions editor to review external changes. Then run the backup again; Vaultbox does not silently skip these sources.",
             Destination::Backups,
         )
     } else if has(&["some files were not backed up"]) {
@@ -87,11 +96,13 @@ pub fn explain(detail: &str) -> Advice {
         "token expired",
         "token has been expired or revoked",
         "invalid refresh token",
+        "invalidauthenticationtoken",
+        "unauthenticated: token",
     ]) {
         (
             "Cloud authorization may have expired",
-            "Review this provider's connection and reconnect through its sign-in flow where supported. Approve access on the provider's own page; do not paste tokens into error reports.",
-            Destination::Connection,
+            "Reconnect to the same account and drive in your browser. Existing backup plans and provider settings are kept. Never paste tokens or your account password into an error report.",
+            Destination::Reconnect,
         )
     } else if has(&[
         "permission denied (publickey",
@@ -116,10 +127,24 @@ pub fn explain(detail: &str) -> Advice {
             Destination::Backups,
         )
     } else if has(&[
+        "ratelimitexceeded",
+        "userratelimitexceeded",
+        "rate limit exceeded",
+        "too many requests",
+        "activitylimitreached",
+        "dailylimitexceeded",
+    ]) {
+        (
+            "The provider is limiting requests",
+            "Wait before trying again. This is a request limit, not evidence that storage is full or that your password is wrong. Shared connections can share these limits. Review provider guidance if it persists.",
+            Destination::Connection,
+        )
+    } else if has(&[
+        "storagequotaexceeded",
+        "quota limit reached",
         "no space left on device",
         "disk quota exceeded",
         "storage quota exceeded",
-        "quota exceeded",
         "insufficient storage",
     ]) {
         (
@@ -132,6 +157,7 @@ pub fn explain(detail: &str) -> Advice {
         "operation timed out",
         "i/o timeout",
         "network is unreachable",
+        "network is down",
         "no route to host",
         "connection refused",
         "connection reset",
@@ -155,6 +181,8 @@ pub fn explain(detail: &str) -> Advice {
         "access denied",
         "accessdenied",
         "insufficient permissions",
+        "insufficientpermissions",
+        "insufficient authentication scopes",
         "read-only file system",
     ]) {
         (
@@ -234,12 +262,89 @@ pub fn show(ui: &mut egui::Ui, detail: &str, allow_navigation: bool) -> Option<D
     destination
 }
 
+/// Suppress repeated, understood failures for the same operation and exact setup.
+/// Retained job history makes this survive app restarts. Unknown errors still notify.
+pub fn should_notify(job: &crate::jobs::Job, jobs: &[crate::jobs::Job]) -> bool {
+    use crate::jobs::State;
+    if job.state != State::Failed {
+        return true;
+    }
+    let advice = explain(&job.detail);
+    if advice.destination == Destination::Activity {
+        return true;
+    }
+    let previous = jobs
+        .iter()
+        .filter(|previous| {
+            previous.id != job.id
+                && previous.provider_id == job.provider_id
+                && previous.config == job.config
+                && previous.task.label() == job.task.label()
+                && previous.finished.is_some()
+                && previous.finished <= job.finished
+        })
+        .max_by_key(|previous| previous.finished);
+    !previous.is_some_and(|previous| {
+        previous.state == State::Failed && explain(&previous.detail).title == advice.title
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
+    fn repeated_notifications_follow_durable_operation_history() {
+        use crate::jobs::{Job, State, Task};
+        let dir = tempfile::tempdir().unwrap();
+        let mut job: Job = serde_json::from_value(serde_json::json!({
+            "id": "current", "provider_id": "provider", "provider_name": "Cloud",
+            "config": vaultbox::Config::defaults(dir.path()), "task": Task::Snapshots,
+            "state": State::Failed, "created": 20, "started": 20, "finished": 21,
+            "detail": "invalid_grant"
+        }))
+        .unwrap();
+        assert!(should_notify(&job, &[]));
+        let mut previous = job.clone();
+        previous.id = "previous".into();
+        previous.finished = Some(10);
+        // Serialize/reload as on restart, rather than relying on in-memory flags.
+        let history: Vec<Job> =
+            serde_json::from_str(&serde_json::to_string(&vec![previous.clone()]).unwrap()).unwrap();
+        assert!(!should_notify(&job, &history));
+        previous.state = State::Succeeded;
+        assert!(should_notify(&job, &[previous.clone()]));
+        previous.state = State::Failed;
+        previous.config.repository = "other-repository".into();
+        assert!(should_notify(&job, &[previous]));
+        job.detail = "unrecognized provider error".into();
+        let mut previous = job.clone();
+        previous.id = "previous".into();
+        assert!(should_notify(&job, &[previous]));
+    }
+
+    #[test]
     fn guidance_distinguishes_credentials_identity_paths_and_partial_backups() {
         for (message, title, destination) in [
+            (
+                "googleapi: rateLimitExceeded: quota exceeded",
+                "The provider is limiting requests",
+                Destination::Connection,
+            ),
+            (
+                "storageQuotaExceeded",
+                "Storage reported insufficient space",
+                Destination::Connection,
+            ),
+            (
+                "InvalidAuthenticationToken",
+                "Cloud authorization may have expired",
+                Destination::Reconnect,
+            ),
+            (
+                "insufficientPermissions",
+                "Access to a file or folder was denied",
+                Destination::Connection,
+            ),
             (
                 "restic exited with code 3. Some files were not backed up; permission denied",
                 "The backup may be incomplete",
@@ -263,7 +368,7 @@ mod tests {
             (
                 "oauth2: invalid_grant",
                 "Cloud authorization may have expired",
-                Destination::Connection,
+                Destination::Reconnect,
             ),
             (
                 "Permission denied (publickey)",

@@ -207,7 +207,11 @@ impl Worker {
             self.plans
                 .items
                 .iter()
-                .flat_map(Plan::guarded_sources)
+                .flat_map(|p| {
+                    p.guarded_sources()
+                        .into_iter()
+                        .chain(p.config.destination_drive.clone())
+                })
                 .collect(),
         );
         self.runtime.poll_network();

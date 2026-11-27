@@ -22,7 +22,7 @@ jobs:
         run: python3 -m unittest discover -s tests -p 'test_build_identity.py'
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
-      - run: cargo test --locked --lib --test status_cli --test workflows
+      - run: cargo test --locked --lib --test status_cli --test workflows --test worker_cli
       - name: GUI workflow regression tests
         # Actual Gui::draw and pointer/keyboard input; isolated fake storage tools.
         # No display server, GPU, cloud account or desktop wallet is used.
@@ -36,4 +36,4 @@ jobs:
         # Loopback only, generated fixture credentials, no cloud accounts.
         # SFTP host_keys and the complete connector catalog are checked separately
         # with a recent rclone; distro packages may not expose those capabilities.
-        run: cargo test --locked --bin vaultbox provider_tests::webdav_auth_and_file_lifecycle -- --ignored
+        run: cargo test --locked --bin vaultbox provider_tests::webdav_ -- --ignored

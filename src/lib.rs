@@ -11,6 +11,15 @@ use std::{
     process::Command,
 };
 
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
+pub struct DriveIdentity {
+    pub folder: PathBuf,
+    pub target: PathBuf,
+    pub uuid: String,
+    pub fstype: String,
+    pub fsroot: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -27,6 +36,8 @@ pub struct Config {
     pub quota_remote: String,
     pub ssh_alias: String,
     pub repository: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destination_drive: Option<DriveIdentity>,
     pub vault_mount: PathBuf,
     pub backup_mount: PathBuf,
     pub vault_service: String,
@@ -41,6 +52,7 @@ pub enum CapacitySource {
     #[default]
     Ssh,
     Rclone,
+    Local,
 }
 fn enabled() -> bool {
     true
@@ -62,6 +74,7 @@ impl Config {
             quota_remote: default_quota_remote(),
             ssh_alias: "hetzner-box".into(),
             repository: "sftp:hetzner-box:backups/restic-repo".into(),
+            destination_drive: None,
             vault_mount: home.join("mnt/hetzner-vault"),
             backup_mount: home.join("mnt/hetzner-backup"),
             vault_service: "hetzner-vault.service".into(),
@@ -102,6 +115,30 @@ impl Config {
                     && !self.ssh_alias.starts_with('-')
                     && !self.ssh_alias.chars().any(char::is_whitespace),
                 "Invalid SSH alias"
+            );
+        }
+        if let Some(drive) = &self.destination_drive {
+            ensure!(
+                self.capacity_source == CapacitySource::Local
+                    && !self.vault_enabled
+                    && self.backup_enabled,
+                "Protected local storage supports the backup workflow only"
+            );
+            ensure!(
+                drive.folder.is_absolute()
+                    && drive.folder == Path::new(&self.repository)
+                    && drive.target.is_absolute()
+                    && drive.folder.starts_with(&drive.target)
+                    && !drive.uuid.is_empty()
+                    && !drive.fstype.is_empty()
+                    && drive.fsroot.starts_with('/'),
+                "Local destination identity does not match the repository; reconnect it through Local or USB drive setup"
+            );
+        }
+        if self.capacity_source == CapacitySource::Local {
+            ensure!(
+                self.destination_drive.is_some(),
+                "Local capacity requires a protected destination"
             );
         }
         if self.vault_enabled {
@@ -151,7 +188,15 @@ impl Config {
     }
     pub fn restic(&self) -> Command {
         let mut cmd = Command::new("restic");
-        cmd.args(["-r", &self.repository]);
+        if let Some(drive) = &self.destination_drive {
+            // A command launched without the checked process adapter must fail closed.
+            cmd.env("RESTIC_REPOSITORY", "/proc/self/fd/-1").env(
+                "VAULTBOX_DESTINATION_GUARD",
+                serde_json::to_string(drive).unwrap_or_default(),
+            );
+        } else {
+            cmd.args(["-r", &self.repository]);
+        }
         if let Some(path) = &self.password_file
             && path.is_file()
         {
@@ -165,6 +210,14 @@ impl Config {
             "Backups are not configured for this provider"
         );
         backup_sources::validate(folders, &self.excludes)?;
+        if let Some(drive) = &self.destination_drive {
+            for folder in folders {
+                ensure!(
+                    !drive.folder.starts_with(fs::canonicalize(folder)?),
+                    "The local repository is inside a selected source folder. Choose narrower source folders or a destination outside them to avoid backing up the backup itself"
+                );
+            }
+        }
         let mut cmd = self.restic();
         cmd.arg("backup")
             .arg("--exclude-file")

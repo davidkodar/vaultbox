@@ -68,7 +68,7 @@ pub const PROVIDERS: &[Provider] = &[
     Provider {
         name: "Google Drive",
         backend: "drive",
-        guide: "Sign in with Google in your browser. The standard rclone client works without your own client ID; leave optional client fields blank. Select the Google account and Drive you want to connect.",
+        guide: "Sign in with Google in your browser. Vaultbox currently uses rclone's shared Google connection, so Google's consent screen may name rclone. You do not need a developer account or your own client ID. If asked whether to continue with the shared client, choose Yes. Select the Google account and Drive you want to connect.",
         url: "https://rclone.org/drive/",
     },
     Provider {

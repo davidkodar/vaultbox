@@ -113,6 +113,7 @@ fn execute(
         !cancel.load(Ordering::Relaxed),
         "Operation cancelled before starting"
     );
+    let _destination = crate::local_backup::prepare(cmd, cancel)?;
     let _cloud_key = crate::cloud_store::prepare(cmd, cancel)?;
     let program = cmd.get_program().to_string_lossy().into_owned();
     let secret = diagnostic_password(cmd, std::env::var_os("RESTIC_PASSWORD"));

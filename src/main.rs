@@ -20,6 +20,7 @@ mod gui;
 mod history;
 mod job_runtime;
 mod jobs;
+mod local_backup;
 mod mount_monitor;
 mod mount_setup;
 mod native;
@@ -125,6 +126,8 @@ impl App {
         let mut command = self.config.restic();
         self.mount_key =
             cloud_store::prepare(&mut command, &std::sync::atomic::AtomicBool::new(false))?;
+        let _destination =
+            local_backup::prepare(&mut command, &std::sync::atomic::AtomicBool::new(false))?;
         let mut child = command
             .arg("mount")
             .arg(&self.config.backup_mount)

@@ -12,6 +12,7 @@ computer and outside a backup that requires those same secrets to unlock.
 | Workflow | Preserve |
 | --- | --- |
 | Managed cloud connections | The entire Vaultbox `cloud` directory, including **both** `rclone.conf` and `store.json`, plus its recovery passphrase stored separately |
+| Local / USB backups | The drive containing the existing repository, its folder location and repository password saved separately; old Vaultbox history is not required |
 | Restic backups | Repository address, repository password (or protected copy of its password file), and the credentials needed to reach that repository |
 | Encrypted live drive | Rclone crypt configuration and secrets, its underlying provider connection, and the correct remote path; the managed cloud-store copy includes these if they were imported |
 | SSH/SFTP storage | Host, port, username, trusted host-key verification information, and a protected copy of the SSH private key and its passphrase, or another provider-supported way to regain access |
@@ -50,6 +51,18 @@ or authorizing the cloud account again does not recreate lost crypt secrets.
 A small restore proves that the selected file can be recovered with those
 credentials. It does not verify every snapshot; use repository integrity checks
 as well. Keep original recovery copies until the replacement setup is verified.
+
+## Recover from a local or USB drive
+
+Mount the drive through your desktop, then choose **Add storage → Local or USB
+drive… → Connect existing backup**. Select the repository folder, check its drive
+identity and enter the original repository password. Add the verified destination
+and browse **Backups → Saved backups**. Do not choose new-repository creation.
+
+This works after reinstalling without the old Vaultbox catalog or cloud credential
+store. The new profile records the current mount location and filesystem identity.
+Review source paths and schedules on the replacement computer before enabling
+backups; use **Check my backup** and restore into a new folder first.
 
 ## After a power cut or interrupted operation
 

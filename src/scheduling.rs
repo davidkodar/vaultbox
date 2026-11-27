@@ -21,6 +21,7 @@ pub enum Readiness {
     Paused,
     Pending,
     SourceDrives,
+    DestinationDrive,
     CheckingSources,
     SourceAttention,
     Offline,
@@ -33,6 +34,7 @@ impl Readiness {
             Self::SourceAttention
                 | Self::Offline
                 | Self::SourceDrives
+                | Self::DestinationDrive
                 | Self::MissingProvider
                 | Self::ChangedProvider
                 | Self::StorageError
@@ -50,6 +52,7 @@ impl Readiness {
                 "Needs attention: review the selected folders and exclusions in this backup plan. Missing folders are still selected; no backup has started."
             }
             Self::Offline => crate::network_status::WAITING,
+            Self::DestinationDrive => crate::local_backup::WAITING,
             Self::SourceDrives => {
                 "Waiting for the expected source drives. Reconnect them at their original locations; no backup has started."
             }
@@ -100,6 +103,8 @@ impl Readiness {
                     "needs attention"
                 } else if self == Self::Offline {
                     "waiting for network"
+                } else if self == Self::DestinationDrive {
+                    "waiting for backup drive"
                 } else if self == Self::SourceDrives {
                     "waiting for source drives"
                 } else if matches!(self, Self::Credentials | Self::CloudCredentials) {
@@ -137,6 +142,11 @@ pub fn readiness(
     }
     if plan.config.repository.starts_with("rclone:") && crate::cloud_store::waiting() {
         return Readiness::CloudCredentials;
+    }
+    if let Some(drive) = &plan.config.destination_drive
+        && jobs.source_problem(std::slice::from_ref(drive)).is_some()
+    {
+        return Readiness::DestinationDrive;
     }
     if !(credentials.remembered(&plan.config.repository)
         && credentials.available(&plan.config.repository))

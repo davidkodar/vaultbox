@@ -11,13 +11,14 @@ pub enum Goal {
     Recover,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
     Credentials,
     Connect,
     Import,
     Security,
-    Backups,
+    ReviewBackup,
+    CheckBackup,
     Encryption,
     Restore,
     Dismiss,
@@ -33,6 +34,52 @@ pub struct Evidence {
     pub repository_configured: bool,
     pub successful_backup: Option<String>,
     pub confirmed_restore: Option<String>,
+    pub verified_recovery: Option<String>,
+    pub verified_recovery_confirmed: bool,
+}
+
+pub const RECOVERY_CHECKLIST: &str = "Vaultbox recovery checklist
+
+Keep this information somewhere you can access without this computer:
+
+1. Storage provider and the original backup repository address or folder (Connection & security).
+2. The restic backup password, stored securely outside this computer. Cloud sign-in cannot replace it.
+3. Provider account recovery and two-factor recovery codes; SSH key access if required.
+4. If keeping Vaultbox's encrypted connection store: its recovery passphrase and both store.json and rclone.conf files. A desktop keyring alone is not a recovery plan. You can instead reconnect supported cloud accounts.
+5. The date and snapshot of a successful recovery check, and which file you verified.
+
+After reinstalling: choose Getting started → Recover after reinstall, reconnect the original repository, unlock it, and restore into a separate folder first. Do not create a replacement repository over your existing backup.
+
+This checklist contains no passwords or account configuration. Fill it in and store secrets securely; do not post them in support reports.";
+
+pub fn next_backup_action(evidence: &Evidence) -> Option<(&'static str, &'static str, Action)> {
+    if !evidence.repository_configured {
+        Some((
+            "Set up a backup destination",
+            "Connect storage, then create an encrypted backup repository or import your existing one.",
+            Action::Encryption,
+        ))
+    } else if evidence.successful_backup.is_none() {
+        Some((
+            "Review first backup…",
+            "Review selected folders and saved exclusions before starting. Nothing runs until you confirm.",
+            Action::ReviewBackup,
+        ))
+    } else if evidence.verified_recovery.is_none() {
+        Some((
+            "Check my backup…",
+            "A backup completed. Now restore and verify one familiar file in a separate folder.",
+            Action::CheckBackup,
+        ))
+    } else if !evidence.verified_recovery_confirmed {
+        Some((
+            "Confirm recovered contents…",
+            "Automatic verification passed. Open the recovered file and confirm its contents in the recovery guide.",
+            Action::CheckBackup,
+        ))
+    } else {
+        None
+    }
 }
 
 pub fn show(
@@ -70,6 +117,25 @@ pub fn show(
                 }
             });
             ui.small("Evidence is for this provider's current settings and retained Vaultbox history. Imported snapshots can still be browsed; they do not automatically count as a tested restore.");
+        });
+        ui.add_space(12.);
+    }
+    if *goal == Goal::Backups {
+        egui::Frame::group(ui.style()).inner_margin(16.).show(ui, |ui| {
+            ui.heading("Your next step");
+            if let Some((label, description, next)) = next_backup_action(evidence) {
+                ui.label(description);
+                if crate::design::primary(ui, label).clicked() { action = Some(next); }
+            } else {
+                ui.strong("Backup and recovery evidence recorded");
+                ui.label("Your test covers the selected file and snapshot. Keep checking recovery periodically and retain the information below outside this computer.");
+            }
+            ui.collapsing("Keep a recovery checklist", |ui| {
+                ui.label(RECOVERY_CHECKLIST);
+                if ui.button("Copy recovery checklist").clicked() {
+                    ui.output_mut(|output| output.copied_text = RECOVERY_CHECKLIST.into());
+                }
+            });
         });
         ui.add_space(12.);
     }
@@ -151,21 +217,21 @@ pub fn show(
             ),
             (
                 "2. Set up backup encryption",
-                "In Manage providers, choose Set up encryption for your destination, then Versioned encrypted backups. Save the backup password separately. If you already have a repository, import it instead.",
+                "In Manage providers, choose Add encrypted workflow for your destination, then Versioned encrypted backups. Save the backup password separately. If you already have a repository, import it instead.",
                 "Manage providers",
                 Action::Encryption,
             ),
             (
                 "3. Back up your folders",
                 "Select your configured backup provider in the sidebar. In Backups, choose source folders, review exclusions and run your first backup. Scheduling is optional.",
-                "Open backups",
-                Action::Backups,
+                "Review folders and exclusions…",
+                Action::ReviewBackup,
             ),
             (
                 "4. Try restoring a file",
-                "After the backup succeeds, choose a saved snapshot and restore a small file to a new location. Open it to check the contents before relying on your backup.",
-                "Browse saved backups",
-                Action::Restore,
+                "Use Check my backup to verify one small file in a private temporary folder. Then open it and confirm its contents. This does not verify all snapshots or whole-computer recovery.",
+                "Open recovery check…",
+                Action::CheckBackup,
             ),
         ],
         Goal::Existing => vec![
@@ -219,4 +285,33 @@ pub fn show(
         }
     });
     action
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn next_step_requires_backup_verification_and_matching_confirmation() {
+        let mut evidence = Evidence::default();
+        assert_eq!(next_backup_action(&evidence).unwrap().2, Action::Encryption);
+        evidence.repository_configured = true;
+        assert_eq!(
+            next_backup_action(&evidence).unwrap().2,
+            Action::ReviewBackup
+        );
+        evidence.successful_backup = Some("yesterday".into());
+        assert_eq!(
+            next_backup_action(&evidence).unwrap().2,
+            Action::CheckBackup
+        );
+        evidence.verified_recovery = Some("today".into());
+        evidence.confirmed_restore = Some("an older restore".into());
+        assert_eq!(
+            next_backup_action(&evidence).unwrap().0,
+            "Confirm recovered contents…"
+        );
+        evidence.verified_recovery_confirmed = true;
+        assert!(next_backup_action(&evidence).is_none());
+        assert!(RECOVERY_CHECKLIST.contains("Cloud sign-in cannot replace it"));
+    }
 }

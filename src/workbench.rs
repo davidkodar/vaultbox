@@ -520,6 +520,17 @@ impl Workbench {
             successful_backup: crate::backup_health::latest_backup(self.runtime.jobs(), p, true)
                 .and_then(|job| job.finished)
                 .map(history::local_timestamp),
+            verified_recovery_confirmed: crate::backup_health::latest_verified_recovery(
+                self.runtime.jobs(),
+                p,
+            )
+            .is_some_and(|job| job.restore_confirmed.is_some()),
+            verified_recovery: crate::backup_health::latest_verified_recovery(
+                self.runtime.jobs(),
+                p,
+            )
+            .and_then(|job| job.finished)
+            .map(history::local_timestamp),
             confirmed_restore: crate::backup_health::latest_confirmed_restore(
                 self.runtime.jobs(),
                 p,
@@ -530,7 +541,7 @@ impl Workbench {
     }
 
     pub fn backup_health(&self, ui: &mut egui::Ui, p: &Profile) {
-        ui.heading("Backup health");
+        ui.heading("Your backup protection");
         let last = crate::backup_health::latest_backup(self.runtime.jobs(), p, true)
             .and_then(|job| job.finished)
             .map(history::local_timestamp);
@@ -578,46 +589,32 @@ impl Workbench {
                     )
                 }
             });
-        let restored = crate::backup_health::latest_confirmed_restore(self.runtime.jobs(), p)
-            .and_then(|job| job.restore_confirmed)
-            .map(history::local_timestamp);
+        let verified = crate::backup_health::latest_verified_recovery(self.runtime.jobs(), p);
         let rehearsal = crate::backup_health::latest_rehearsal(self.runtime.jobs(), p);
-        let test_summary = if let Some(job) = rehearsal {
+        let test_summary = if let Some(job) = verified {
             let snapshot = job
                 .task
                 .restored_selection()
                 .map(|s| s.0)
                 .unwrap_or_default();
-            let status = if job.state == State::Succeeded {
-                if job.restore_confirmed.is_some() {
-                    "Verified and confirmed"
-                } else {
-                    "Verified · check contents"
-                }
-            } else {
-                job.state.label()
-            };
             (
-                "Last recovery rehearsal",
+                "Last verified recovery",
+                history::local_timestamp(job.finished.unwrap_or(job.created)),
                 format!(
-                    "{status} · {}",
-                    history::local_timestamp(job.finished.unwrap_or(job.created))
-                ),
-                format!(
-                    "Snapshot {} · One selected file; see the guide for results and untested items.",
-                    snapshot.chars().take(8).collect::<String>()
+                    "One file verified against snapshot {}. {}",
+                    snapshot.chars().take(8).collect::<String>(),
+                    if job.restore_confirmed.is_some() {
+                        "You also confirmed its contents."
+                    } else {
+                        "Open the test result to confirm its contents."
+                    }
                 ),
             )
         } else {
             (
-                "Restore test",
-                restored.clone().unwrap_or_else(|| "Not confirmed".into()),
-                if restored.is_some() {
-                    "You confirmed the restored file's contents."
-                } else {
-                    "Run a recovery rehearsal to check one small file."
-                }
-                .to_owned(),
+                "Last verified recovery",
+                "Not tested yet".into(),
+                "Choose Check my backup to restore and verify one small file. A completed backup alone does not test recovery.".into(),
             )
         };
         let summaries = [
@@ -655,6 +652,16 @@ impl Workbench {
                 card(ui, summary);
                 ui.add_space(6.);
             }
+        }
+        if let Some(job) = rehearsal.filter(|job| job.state != State::Succeeded) {
+            ui.colored_label(
+                if matches!(job.state, State::Failed | State::Cancelled) {
+                    ui.visuals().warn_fg_color
+                } else {
+                    ui.visuals().text_color()
+                },
+                format!("Latest recovery check: {}. Open Check my backup for details. Earlier verification covers only its original file and snapshot.", job.state.label()),
+            );
         }
         let overdue = plans
             .iter()
@@ -918,6 +925,18 @@ impl Workbench {
     fn queue_wait_reason(&self, job: &Job) -> Option<&'static str> {
         if job.state != State::Queued {
             return None;
+        }
+        if let Some(drive) = job
+            .config
+            .destination_drive
+            .as_ref()
+            .filter(|_| job.task.needs_password())
+            && self
+                .runtime
+                .source_problem(std::slice::from_ref(drive))
+                .is_some()
+        {
+            return Some(crate::local_backup::WAITING);
         }
         if let Task::Backup {
             source_mounts: Some(guards),
@@ -1377,15 +1396,25 @@ impl Workbench {
                         }
                     }
                     if let Some(entry) = entry {
-                        if self.notifications {
+                        if self.notifications
+                            && crate::error_help::should_notify(&job, self.runtime.jobs())
+                        {
                             let tx = self.notification_tx.clone();
                             let ctx = ctx.clone();
                             let title = format!("Vaultbox · {}", job.state.label());
-                            let body = format!(
-                                "{} · {}. Open Activity for details.",
-                                job.provider_name,
-                                job.task.label()
-                            );
+                            let body = if job.state == State::Failed {
+                                format!(
+                                    "{} · {}. Open Activity for guidance and recovery actions.",
+                                    job.provider_name,
+                                    crate::error_help::explain(&job.detail).title
+                                )
+                            } else {
+                                format!(
+                                    "{} · {}. Open Activity for details.",
+                                    job.provider_name,
+                                    job.task.label()
+                                )
+                            };
                             thread::spawn(move || {
                                 let mut cmd = std::process::Command::new("notify-send");
                                 cmd.args([
@@ -2167,7 +2196,11 @@ impl Workbench {
             self.plans
                 .items
                 .iter()
-                .flat_map(|p| p.guarded_sources())
+                .flat_map(|p| {
+                    p.guarded_sources()
+                        .into_iter()
+                        .chain(p.config.destination_drive.clone())
+                })
                 .collect(),
         );
         if self.plans_error.is_some() || self.plan_edit.is_some() || self.plan_remove.is_some() {
@@ -2474,6 +2507,10 @@ wait_for_network: true,
     pub fn rehearsal_active(&self) -> bool {
         self.browser.restore_test
     }
+    pub fn finish_rehearsal_guide(&mut self) {
+        self.browser.restore_test = false;
+        self.browser.focus_rehearsal = false;
+    }
     pub fn start_rehearsal(&mut self, p: &Profile) {
         self.provider(p);
         self.browser.restore_test = true;
@@ -2512,18 +2549,22 @@ wait_for_network: true,
             return;
         }
         let guide = egui::Frame::group(ui.style()).inner_margin(12.).show(ui, |ui| {
-            ui.strong("Recovery rehearsal · test one small file");
+            ui.heading("Check my backup");
+            ui.label("Recover one familiar file safely, then check that it opens as expected.");
             ui.label("Readiness checks run before copying: repository access with your supplied credential, exact file availability, and destination space. Choose one regular file no larger than 100 MiB. No current settings are applied or replaced.");
-            ui.label("1. Load saved backups below, select a snapshot and browse to a familiar small file.");
-            ui.label("2. Select that file below, then choose Review recovery rehearsal. Vaultbox proposes a unique temporary test folder, checks readiness, and verifies the restored contents.");
-            ui.label("3. After it succeeds, open the restored file in your usual app and check its contents. Then confirm below.");
+            ui.strong("1. Choose a saved file");
+            ui.label("Load saved backups below, select a snapshot and browse to a familiar small file.");
+            ui.strong("2. Recover and verify");
+            ui.label("Select the file and choose Review backup check. Vaultbox checks access and space, then restores and verifies it in a unique private temporary folder.");
+            ui.strong("3. Confirm the result");
+            ui.label("Open the recovered file in your usual app. If its contents look right, record your confirmation below. Test files remain until you remove them.");
             let latest = crate::backup_health::latest_rehearsal(self.runtime.jobs(), p).or_else(|| self.runtime.jobs().iter().filter(|j| j.provider_id == p.id && j.config == p.config && j.task.restored_selection().is_some()).max_by_key(|j| j.finished.or(j.started).unwrap_or(j.created))).cloned();
             if let Some(job) = latest {
                 ui.separator();
                 ui.label(format!("Latest restore: {}", job.state.label()));
                 if matches!(job.task, Task::RehearseRestore { .. }) {
                     ui.label(&job.detail);
-                    if job.state == State::Succeeded { ui.strong("Automatic checks passed · your content check is still separate"); }
+                    if job.state == State::Succeeded { ui.strong(if job.restore_confirmed.is_some() { "Recovery verified · contents confirmed by you" } else { "Recovery verified · please confirm the contents" }); }
                 }
                 if let Some((snapshot, paths, destination)) = job.task.restored_selection() {
                     ui.label(format!("Snapshot: {snapshot}"));
@@ -3225,7 +3266,7 @@ wait_for_network: true,
             if ui
                 .add_enabled(
                     eligible && pending.is_none() && snapshot_available && !self.runtime.blocked(),
-                    egui::Button::new("Review recovery rehearsal…"),
+                    egui::Button::new("Review backup check…"),
                 )
                 .clicked()
             {
@@ -3971,7 +4012,7 @@ fn review_action_label(task: &Task) -> &'static str {
         Task::Rename { .. } => "Move or rename",
         Task::Trash { .. } => "Move to trash",
         Task::Restore { .. } => "Start restore",
-        Task::RehearseRestore { .. } => "Run recovery rehearsal",
+        Task::RehearseRestore { .. } => "Check this file",
         Task::DeleteRecoveryCopies { .. } => "Delete undo copies",
         _ => "Queue operation",
     }

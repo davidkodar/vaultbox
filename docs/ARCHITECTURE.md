@@ -19,6 +19,7 @@ Vaultbox does not implement its own encryption or backup format.
 | Providers | `catalog.rs`, `onboarding.rs`, `account.rs`, `rclone_document.rs` | Profiles, private staged rclone setup and supported token renewal |
 | Encryption | `provision.rs`, `security.rs` | New crypt/restic workflows, recovery acknowledgment and configuration checks |
 | Backups | `plans.rs`, `scheduling.rs`, `retention.rs` | Saved plans, shared readiness/dispatch, stable tags and exact-ID retention decisions |
+| Local destinations | `local_backup.rs`, `source_mounts.rs` | Guided creation/import, filesystem identity checks, pinned repository access and native capacity |
 | Mounts | `mount_setup.rs`, `mount_monitor.rs`, `service_status.rs` | Generated user units, reviewed cache edits, VFS monitoring and service status |
 | Desktop | `background.rs`, `startup.rs`, `file_picker.rs`, `file_manager.rs` | Tray/control socket, login startup, portals and file-manager launch |
 | Supporting data | `history.rs`, `capacity.rs`, `tool_checks.rs` | Action history, exact byte counters and executable checks |
@@ -80,6 +81,22 @@ The queued job is the dispatch intent: an interruption between the two writes
 leaves a visible interrupted job whose recovery hold prevents automatic replay. Disabled or blocked plans
 never advertise an unconditional next run.
 
+## Local repository execution
+
+A protected local profile persists `destination_drive` alongside its repository
+path. Scheduling and queued execution wait for that identity; process execution
+checks again. `local_backup::prepare` opens and verifies the directory and sets
+the restic child working directory through `fchdir`; repository access uses `.`.
+The open directory anchors access across a visible path replacement. Unprepared
+guarded commands point at an invalid repository and fail closed. Direct FUSE
+mount launches use the same preparation step.
+
+New setup uses a new child directory and refuses existing folders; import verifies
+access to an existing repository. Local profiles are backup-only and reject raw
+rclone file operations. Capacity uses the pinned filesystem counters and includes
+other data on that filesystem. Destination checks are distinct from optional
+source-drive monitoring.
+
 ## Storage locations
 
 | Data | Default location |
@@ -133,7 +150,9 @@ even though cancellation was used internally. Polling cannot detect every brief 
 or nested mount; partial results are never automatically replayed.
 Snapshot and snapshot-file lists render only visible rows.
 
-CI runs format, Clippy and portable regression tests with the lockfile. Checks
-requiring a systemd user manager and ignored real-tool integrations are validated
-locally with `cargo test --offline -- --include-ignored`; CI does not substitute
-for testing cloud sign-in and desktop integration on supported distributions.
+CI runs format, Clippy, portable regressions, GUI workflow fixtures and real
+loopback WebDAV checks with the lockfile. Local repository tests use real restic
+with simulated filesystem identities. Checks requiring a systemd user manager and
+the remaining ignored integrations need separate local runs; see
+[Contributing](../CONTRIBUTING.md). CI does not substitute for physical USB, cloud
+sign-in or desktop integration testing on supported distributions.

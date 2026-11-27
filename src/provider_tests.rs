@@ -32,6 +32,7 @@ fn isolated(name: &str) -> bool {
         .env("XDG_CACHE_HOME", home.path().join("cache"))
         .env("XDG_STATE_HOME", home.path().join("state"))
         .env("VAULTBOX_PROVIDER_TEST_CHILD", name)
+        .env("RCLONE_LOW_LEVEL_RETRIES", "1")
         .output()
         .unwrap();
     assert!(
@@ -429,4 +430,165 @@ fn advertised_connectors_exist_in_installed_rclone() {
             "SFTP setup requires rclone option {required}"
         );
     }
+}
+
+#[test]
+#[ignore = "Real interrupted loopback WebDAV transfer; requires rclone and local TCP sockets"]
+fn webdav_interruption_and_restart_preserve_partial_downloads() {
+    if isolated("webdav_interruption_and_restart_preserve_partial_downloads") {
+        return;
+    }
+    interrupted_webdav(false);
+}
+
+#[test]
+#[ignore = "Real cancelled loopback WebDAV transfer; requires rclone and local TCP sockets"]
+fn webdav_cancellation_and_restart_preserve_partial_downloads() {
+    if isolated("webdav_cancellation_and_restart_preserve_partial_downloads") {
+        return;
+    }
+    interrupted_webdav(true);
+}
+
+fn interrupted_webdav(cancel: bool) {
+    use crate::{
+        credentials::{Credentials, Retention},
+        job_runtime::Runtime,
+        jobs::State,
+    };
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path();
+    fs::create_dir_all(root.join("remote/payload")).unwrap();
+    let data = vec![0x5a; 8 * 1024 * 1024];
+    fs::write(root.join("remote/payload/sample.bin"), &data).unwrap();
+    let config_dir = PathBuf::from(std::env::var_os("XDG_CONFIG_HOME").unwrap()).join("rclone");
+    fs::create_dir_all(&config_dir).unwrap();
+    let connect = |server: &Server| {
+        fs::write(
+            config_dir.join("rclone.conf"),
+            format!(
+                "[fixture]\ntype = webdav\nurl = http://{}/\nvendor = other\n",
+                server.address
+            ),
+        )
+        .unwrap();
+    };
+    let mut server = Server::start(root, "webdav", &["--bwlimit", "512k"]);
+    connect(&server);
+    let mut config = vaultbox::Config::defaults(root);
+    config.vault_enabled = false;
+    config.quota_remote = "fixture:".into();
+    config.name = "Local interruption fixture".into();
+    config.backup_enabled = false;
+    config.repository.clear();
+    let profile = vaultbox::catalog::Profile {
+        id: "fixture".into(),
+        config,
+    };
+    let journal = root.join("jobs.json");
+    let credentials = Credentials::new(root.join("credentials.json"));
+    let task = |destination: PathBuf| Task::Download {
+        path: "payload".into(),
+        destination,
+        is_dir: true,
+    };
+    let launch = |runtime: &mut Runtime, task: Task| {
+        assert!(runtime.enqueue_source(&profile, task, false));
+        let id = runtime.jobs().last().unwrap().id.clone();
+        runtime.launch(&id, String::new(), &credentials, Retention::Once, || {});
+        assert!(runtime.running());
+    };
+    let finish = |runtime: &mut Runtime| {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while runtime.running() {
+            runtime.poll();
+            assert!(
+                Instant::now() < deadline,
+                "Transfer did not settle: {:?}",
+                runtime.jobs()
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!runtime.blocked());
+    };
+    let mut runtime = Runtime::new(journal.clone());
+    let interrupted = root.join("interrupted-download");
+    launch(&mut runtime, task(interrupted.clone()));
+    // Observe actual bytes on disk before dropping the server; no fixed-delay race.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        runtime.poll();
+        let bytes = fs::read_dir(&interrupted)
+            .ok()
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .filter_map(|entry| entry.metadata().ok())
+            .map(|meta| meta.len())
+            .sum::<u64>();
+        if bytes > 0 {
+            break;
+        }
+        assert!(
+            runtime.running() && Instant::now() < deadline,
+            "Transfer never produced partial data"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    if cancel {
+        runtime.request_cancel();
+    } else {
+        server.child.kill().unwrap();
+        server.child.wait().unwrap();
+    }
+    finish(&mut runtime);
+    let expected = if cancel {
+        State::Cancelled
+    } else {
+        State::Failed
+    };
+    assert_eq!(runtime.jobs().last().unwrap().state, expected);
+    assert!(interrupted.is_dir());
+    drop(runtime);
+    let mut restarted = Runtime::new(journal);
+    assert_eq!(restarted.jobs().len(), 1);
+    assert_eq!(restarted.jobs()[0].state, expected);
+    assert!(!restarted.running());
+    // Reusing even an empty partial destination must fail before touching it.
+    fs::write(interrupted.join("keep-for-review.txt"), "preserved").unwrap();
+    launch(&mut restarted, task(interrupted.clone()));
+    finish(&mut restarted);
+    assert_eq!(restarted.jobs().last().unwrap().state, State::Failed);
+    assert!(
+        restarted
+            .jobs()
+            .last()
+            .unwrap()
+            .detail
+            .contains("already exists")
+    );
+    assert_eq!(
+        fs::read_to_string(interrupted.join("keep-for-review.txt")).unwrap(),
+        "preserved"
+    );
+    let recovered_server = Server::start(root, "webdav", &[]);
+    connect(&recovered_server);
+    let recovered = root.join("fresh-download");
+    launch(&mut restarted, task(recovered.clone()));
+    finish(&mut restarted);
+    assert_eq!(
+        restarted.jobs().last().unwrap().state,
+        State::Succeeded,
+        "{}",
+        restarted.jobs().last().unwrap().detail
+    );
+    assert_eq!(fs::read(recovered.join("sample.bin")).unwrap(), data);
+    assert_eq!(
+        fs::read_to_string(interrupted.join("keep-for-review.txt")).unwrap(),
+        "preserved"
+    );
+    assert_eq!(
+        fs::read(root.join("remote/payload/sample.bin")).unwrap(),
+        data
+    );
 }

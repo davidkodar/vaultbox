@@ -2,7 +2,8 @@
 
 [Back to README](../README.md) · [User guide](USER_GUIDE.md) · [Troubleshooting](TROUBLESHOOTING.md)
 
-Vaultbox offers guided configuration through rclone. A connector appearing in the
+Vaultbox offers guided cloud configuration through rclone and local/USB backup
+destinations through restic. A connector appearing in the
 wizard means a setup path exists; it does not mean every account type or provider
 feature has passed end-to-end acceptance testing. Provider policies and the
 installed rclone version affect the available behavior.
@@ -11,15 +12,21 @@ installed rclone version affect the available behavior.
 
 | Provider | Connection path | Verified here | Still needs real-provider acceptance |
 | --- | --- | --- | --- |
+| Local / USB backup drive | Mounted directory with filesystem UUID; encrypted restic repository | Real local repository create/import, wrong-password rejection, backup/verified restore, changed-identity refusal, pinned-directory replacement and guided import tests | Physical USB removal/reconnect, desktop automount differences and filesystem-specific failures |
 | Hetzner Storage Box | SSH key and pinned host key | SFTP protocol suite; live existing-account read access over SSH/SFTP and rclone crypt; restricted-shell quota parsing and mount/service diagnostics | Guided account setup, live writes and restores, outage recovery, changed credentials and full workflow on a dedicated test account |
 | Generic SFTP | SSH key and pinned host key | Real loopback SFTP transfers; authorized and rejected keys; changed host-key rejection | Different SSH servers, encrypted keys/agents, reconnect and server-specific permissions |
-| Nextcloud / WebDAV | URL and app password | Real loopback WebDAV transfers; rejected credentials; read-only server enforcement | Nextcloud-specific behavior, HTTPS certificates, app-password expiry and reconnect |
-| Google Drive | Browser OAuth; read-only or file-management scope | Wizard authorization policy and configuration tests; installed connector availability | Browser consent, account/drive selection, permissions, file lifecycle, token renewal and restart |
-| Microsoft OneDrive | Browser OAuth | Wizard authorization policy and configuration tests; installed connector availability | Personal and work/school accounts, tenant policy, drive selection, file lifecycle and token renewal |
+| Nextcloud / WebDAV | URL and app password | Real loopback WebDAV transfers; rejected credentials; read-only server enforcement; interrupted/cancelled downloads and runtime restart | Nextcloud-specific behavior, HTTPS certificates, app-password expiry and reconnect |
+| Google Drive | Browser OAuth; read-only or file-management scope | User-confirmed basic operation; live quota check; authorization/configuration tests | Repeatable consent and permissions acceptance, account/drive variants, file lifecycle, token renewal, restart and verified restore |
+| Microsoft OneDrive | Browser OAuth | User-confirmed basic operation; authorization/configuration tests | Personal and work/school variants, tenant policy, drive selection, file lifecycle, token renewal, restart and verified restore |
 | Dropbox | Browser OAuth | Wizard authorization policy and configuration tests; installed connector availability | Consent, scopes, file lifecycle, token renewal and restart |
 | iCloud Drive | Apple Account credentials and verification via rclone | Explicit-consent and sensitive-field handling tests; encrypted local credential-store tests; installed connector availability | Actual sign-in/verification, trusted-device approval, session renewal and file lifecycle |
 | S3-compatible storage | Endpoint, region and restricted access credentials | Installed connector availability and shared local-operation safeguards | Each advertised vendor/endpoint, bucket restrictions, object operations and error behavior |
 | Backblaze B2 | Restricted application key | Installed connector availability and shared local-operation safeguards | Bucket/key restrictions, file lifecycle, credential replacement and reconnect |
+
+User confirmation records basic Google Drive and OneDrive operation, not a full
+acceptance run. Google quota checks also confirmed that diagnostic warnings are
+kept separate from JSON capacity data. These results do not certify every account
+type, operation or recovery path.
 
 The loopback and connector-catalog suites were exercised with **rclone v1.75.2**
 on Linux. SFTP pinning tests require an rclone build exposing `host_keys`.
@@ -86,6 +93,16 @@ The file lifecycle checks use Vaultbox's actual operation executor:
 - File and directory moves, Vaultbox trash and recovery work across the protocol.
 - Invalid credentials fail, and an untrusted SFTP host key is rejected.
 - Read-only WebDAV allows listing but rejects writes.
+- Throttled WebDAV downloads are interrupted after bytes reach disk, by stopping
+  the server or cancelling the job. Failed/cancelled results survive runtime
+  reload without replay. Existing destinations are refused; a reviewed new
+  destination recovers byte-for-byte identical contents after reconnection.
+
+The interruption fixtures limit low-level connector retries to keep checks bounded;
+production retry settings are unchanged. These verify local protocol and durable
+job behavior, not every cloud provider's retry or partial-file semantics. Separate
+worker-process tests kill and restart a fixture worker to check interrupted-job
+reporting and prevent duplicate backup runs.
 
 CI runs the WebDAV protocol suite with its installed distro rclone. The SFTP
 pinning and full connector-catalog suites require a recent rclone and are explicit

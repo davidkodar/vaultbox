@@ -54,6 +54,8 @@ fn add_backup_folder(folders: &mut Vec<(PathBuf, bool)>, path: PathBuf) -> Resul
 #[derive(Clone)]
 enum Action {
     AccountTypes,
+    LocalBackup(Box<crate::local_backup::Spec>),
+    ReloadExclusions,
     Refresh,
     PrepareMount,
     EditMount,
@@ -76,6 +78,8 @@ impl Action {
     fn label(&self) -> &str {
         match self {
             Self::AccountTypes => "Inspect provider capabilities",
+            Self::LocalBackup(_) => "Set up local backup drive",
+            Self::ReloadExclusions => "Reload saved exclusions",
             Self::Startup(_, enabled, _) => {
                 if *enabled {
                     "Enable login startup"
@@ -107,6 +111,8 @@ struct Request {
 }
 enum Event {
     AccountTypes(std::collections::BTreeMap<String, String>),
+    Exclusions(String),
+    LocalCreated(Profile),
     Log(String),
     StartupChanged,
     MountPrepared(crate::mount_setup::Setup),
@@ -183,6 +189,7 @@ impl Worker {
         );
         let mut cmd = self.restic(p);
         self.mount_key = crate::cloud_store::prepare(&mut cmd, &self.cancel)?;
+        let _destination = crate::local_backup::prepare(&mut cmd, &self.cancel)?;
         let mut child = cmd
             .arg("mount")
             .arg(&self.c.backup_mount)
@@ -269,6 +276,12 @@ impl Worker {
             );
         }
         match r.action {
+            Action::LocalBackup(spec) => {
+                let home = PathBuf::from(std::env::var_os("HOME").context("HOME is unset")?);
+                let profile = crate::local_backup::create(&spec, p, &home, &self.cancel)?;
+                let _ = self.tx.send(Event::LocalCreated(profile));
+                Ok(())
+            }
             Action::AccountTypes => {
                 let path = crate::provision::config_path(&self.cancel)?;
                 let types = crate::account::backend_types(&path)?;
@@ -357,6 +370,11 @@ impl Worker {
                 Ok(())
             }
             Action::Save(old, new) => save_excludes(&self.c.excludes, &old, &new),
+            Action::ReloadExclusions => {
+                let text = fs::read_to_string(&self.c.excludes)?;
+                let _ = self.tx.send(Event::Exclusions(text));
+                Ok(())
+            }
             Action::Catalog(catalog) => {
                 catalog.validate()?;
                 if *catalog.active_config() != self.c && self.c.backup_enabled {
@@ -542,7 +560,9 @@ pub(crate) struct Gui {
     history_source: usize,
     file_managers: Vec<vaultbox::file_manager::DesktopApp>,
     wizard: Option<crate::onboarding::Wizard>,
+    local_backup: Option<crate::local_backup::Wizard>,
     account_types: Option<std::collections::BTreeMap<String, String>>,
+    reconnect_pending: Option<Profile>,
     folders: Vec<(PathBuf, bool)>,
     new_folder: String,
     folder_picker: crate::file_picker::Picker,
@@ -747,7 +767,10 @@ impl Gui {
                 let closing = matches!(req.action, Action::Shutdown);
                 let record = !matches!(
                     req.action,
-                    Action::Refresh | Action::Shutdown | Action::AccountTypes
+                    Action::Refresh
+                        | Action::Shutdown
+                        | Action::AccountTypes
+                        | Action::ReloadExclusions
                 );
                 let entry = Entry {
                     time: history::now(),
@@ -864,7 +887,9 @@ impl Gui {
             history_source: 0,
             file_managers: vaultbox::file_manager::installed(),
             wizard: None,
+            local_backup: None,
             account_types: None,
+            reconnect_pending: None,
             folders,
             new_folder: String::new(),
             folder_picker: Default::default(),
@@ -1177,6 +1202,7 @@ impl Gui {
             ui.small(match self.c.capacity_source {
                 CapacitySource::Ssh => "Reported by the storage server · Shared space for files, backups and other data",
                 CapacitySource::Rclone => "Reported by the provider · Account quota may include data outside Vaultbox",
+                CapacitySource::Local => "Reported by the mounted filesystem · Space shared with other files on this drive",
             });
             if values.is_none() {
                 ui.label(if self.status_refresh.is_some() {
@@ -1275,6 +1301,18 @@ impl Gui {
         }
     }
     fn files(&mut self, ui: &mut egui::Ui) {
+        if self.c.destination_drive.is_some() {
+            Self::heading(
+                ui,
+                "Encrypted local backups",
+                "Browse saved files through Backups. The repository on disk contains encrypted restic data, not ordinary copies of your files.",
+            );
+            if ui.button("Browse saved backups").clicked() {
+                self.page = 2;
+                self.backup_section = 2;
+            }
+            return;
+        }
         let profile = self
             .catalog
             .profiles
@@ -1427,12 +1465,11 @@ impl Gui {
             for (index, label) in [(2, "Saved backups"), (1, "Plans"), (0, "Backup settings")] {
                 ui.selectable_value(&mut self.backup_section, index, label);
             }
+            if ui.button("Check my backup…").on_hover_text("Restore one small file into a private test folder and verify its saved contents").clicked() {
+                self.backup_section = 2;
+                self.workbench.start_rehearsal(&profile);
+            }
             ui.menu_button("More", |ui| {
-                if ui.button("Run a recovery rehearsal…").clicked() {
-                    self.backup_section = 2;
-                    self.workbench.start_rehearsal(&profile);
-                    ui.close_menu();
-                }
                 if ui.button("Manage recovery copies").clicked() {
                     self.backup_section = 4;
                     ui.close_menu();
@@ -1473,6 +1510,9 @@ impl Gui {
         }
 
         if self.backup_section == 2 && self.workbench.rehearsal_active() {
+            if ui.button("Back to backup summary").clicked() {
+                self.workbench.finish_rehearsal_guide();
+            }
             Self::card(ui, |ui| self.workbench.restores(ui, &profile));
             if let Some(path) = self.workbench.take_restore_folder() {
                 self.start(Action::Open(path));
@@ -1653,6 +1693,18 @@ impl Gui {
             if ui.button("Discard edits").clicked() {
                 self.excludes.clone_from(&self.original);
             }
+            if ui
+                .add_enabled(
+                    self.excludes == self.original,
+                    egui::Button::new("Reload saved patterns"),
+                )
+                .on_disabled_hover_text(
+                    "Save or discard your edits before loading external changes.",
+                )
+                .clicked()
+            {
+                self.start(Action::ReloadExclusions);
+            }
         });
         ui.separator();
         ui.heading("Change existing backup history");
@@ -1829,6 +1881,32 @@ impl Gui {
             }
         });
         ui.add_space(8.);
+        for error in self.status.errors.clone() {
+            Self::card(ui, |ui| {
+                crate::error_help::show(ui, &error, false);
+                match crate::error_help::explain(&error).destination {
+                    crate::error_help::Destination::Reconnect => {
+                        if ui.button(format!("Reconnect {}…", self.c.name)).clicked()
+                            && let Some(profile) = self
+                                .catalog
+                                .profiles
+                                .iter()
+                                .find(|p| p.id == self.catalog.active)
+                                .cloned()
+                        {
+                            self.reconnect_account(profile);
+                        }
+                    }
+                    crate::error_help::Destination::Credentials
+                        if ui.button("Unlock connection credentials").clicked() =>
+                    {
+                        self.page = 6;
+                        self.settings_section = 5;
+                    }
+                    _ => {}
+                }
+            });
+        }
         let checked = self.status.checked != 0;
         let failures =
             self.status.checks.iter().filter(|(ok, _)| !ok).count() + self.status.errors.len();
@@ -1996,7 +2074,9 @@ impl Gui {
                         SecuritySection::Connection => vec![
                             (
                                 "Connection",
-                                if self.c.capacity_source == CapacitySource::Ssh {
+                                if self.c.capacity_source == CapacitySource::Local {
+                                    "Local filesystem · drive identity protected".into()
+                                } else if self.c.capacity_source == CapacitySource::Ssh {
                                     "SSH / SFTP".into()
                                 } else {
                                     "Cloud provider".into()
@@ -2375,9 +2455,23 @@ impl Gui {
             Some(GuideAction::Import) => self.import_provider(),
             Some(GuideAction::Security) => self.page = 5,
             Some(GuideAction::Encryption) => self.page = 7,
-            Some(GuideAction::Backups) => {
-                self.page = 2;
-                self.backup_section = 0;
+            Some(GuideAction::ReviewBackup) => {
+                if profile.config.backup_enabled {
+                    self.page = 2;
+                    self.backup_section = 0;
+                    self.review_backup(&profile);
+                } else {
+                    self.page = 7;
+                }
+            }
+            Some(GuideAction::CheckBackup) => {
+                if profile.config.backup_enabled {
+                    self.page = 2;
+                    self.backup_section = 2;
+                    self.workbench.start_rehearsal(&profile);
+                } else {
+                    self.page = 7;
+                }
             }
             Some(GuideAction::Restore) => {
                 self.page = 2;
@@ -2718,6 +2812,9 @@ impl Gui {
         });
     }
     fn provider_brand(&self, profile: &Profile) -> Option<crate::provider_logo::Brand> {
+        if profile.config.destination_drive.is_some() {
+            return None;
+        }
         let remote = profile.config.quota_remote.split(':').next().unwrap_or("");
         crate::provider_logo::resolve(
             self.catalog
@@ -2733,12 +2830,71 @@ impl Gui {
         )
     }
 
+    fn recheck_after_reconnection(&mut self) {
+        self.status_cancel.store(true, Ordering::Relaxed);
+        self.status_refresh = None;
+        self.status = Status::default();
+        self.refresh_status();
+    }
+
+    fn reconnect_account(&mut self, profile: Profile) {
+        if !self
+            .catalog
+            .profiles
+            .iter()
+            .any(|p| p.id == profile.id && p.config == profile.config)
+        {
+            self.error = Some(
+                "The provider settings changed. Reopen reconnection for the current setup.".into(),
+            );
+            return;
+        }
+        if self.legacy_permit.is_some()
+            || self.pending.is_some()
+            || self.workbench.active()
+            || self.wizard.is_some()
+            || self.local_backup.is_some()
+        {
+            self.error = Some(
+                "Wait for the current operation to finish before reconnecting this account.".into(),
+            );
+            return;
+        }
+        let Some(types) = &self.account_types else {
+            self.reconnect_pending = Some(profile);
+            self.start(Action::AccountTypes);
+            return;
+        };
+        let remote = profile.config.quota_remote.split(':').next().unwrap_or("");
+        let provider = types.get(remote).and_then(|kind| {
+            crate::onboarding::PROVIDERS
+                .iter()
+                .position(|provider| provider.backend == kind && provider.oauth())
+        });
+        let Some(provider) = provider else {
+            self.error = Some("Guided reconnection is available for named Google Drive, OneDrive and Dropbox accounts. Review this provider in Manage storage accounts.".into());
+            return;
+        };
+        let mut wizard = crate::onboarding::Wizard::new(remote.into());
+        wizard.audit = Some(crate::onboarding::Audit {
+            path: self.history_path.clone(),
+            provider_id: profile.id,
+        });
+        wizard.name = profile.config.name;
+        wizard.provider = provider;
+        wizard.renewal = true;
+        self.wizard = Some(wizard);
+    }
+
     fn providers(&mut self, ui: &mut egui::Ui) {
         Self::heading(
             ui,
             "Storage providers",
             "Your storage accounts and the workflows configured for each one.",
         );
+        if ui.button("Local or USB backup drive…").clicked() {
+            self.local_backup = Some(Default::default());
+        }
         ui.label("Use guided setup to connect a new account, or import an existing setup. Encryption and restic backup provisioning are separate from connecting a storage account.");
         ui.horizontal_wrapped(|ui| {
             if ui.button("Add storage provider").clicked() {
@@ -2809,6 +2965,10 @@ impl Gui {
                         self.save_catalog(catalog);
                     }
                     ui.small("The logo identifies the service visually; it does not verify the connection. Select a logo for custom-named or imported storage.");
+                    if let Some(drive) = &p.config.destination_drive {
+                        ui.label("No cloud account is required. Manage the repository password in Backups.");
+                        ui.label(format!("Expected filesystem: {} · {}", drive.uuid, drive.target.display()));
+                    } else {
                     ui.small("Reconnect an existing account or manage its access permissions.");
                     if self.account_types.is_none() && ui.button("Check account capabilities").clicked() {
                         self.start(Action::AccountTypes);
@@ -2838,6 +2998,7 @@ impl Gui {
                     }
                     if let Some(provider) = crate::onboarding::PROVIDERS.iter().find(|provider| Some(provider.backend)==kind.map(String::as_str))
                         && let Some(url)=provider.revoke_url() {ui.hyperlink_to("Manage / revoke provider access",url);}
+                    }
                     ui.separator();
                     if p.id != self.catalog.active {
                         ui.small("Disconnecting removes this profile from Vaultbox; it does not delete remote files.");
@@ -2847,7 +3008,7 @@ impl Gui {
                     }
                 });
                 ui.collapsing("Configured locations", |ui| {
-                    ui.label(format!("Provider remote: {}", p.config.quota_remote));
+                    if p.config.destination_drive.is_none() { ui.label(format!("Provider remote: {}", p.config.quota_remote)); }
                     if p.config.vault_enabled {
                         ui.label(format!("Live files: {}", p.config.vault_remote));
                         ui.label(format!("Local mount: {}", p.config.vault_mount.display()));
@@ -2864,6 +3025,7 @@ impl Gui {
             || self.workbench.active()
             || self.editor.is_some()
             || self.wizard.is_some()
+            || self.local_backup.is_some()
             || self.provision.is_some()
             || self.mount_setup.is_some()
         {
@@ -2973,6 +3135,37 @@ impl Gui {
             self.backup_review = None;
             self.computer_recovery = None;
         }
+        if !self.quit
+            && let Some(mut wizard) = self.local_backup.take()
+        {
+            let mut keep = true;
+            match wizard.show(ctx, self.legacy_permit.is_some() || self.workbench.active()) {
+                Some(crate::local_backup::Choice::Create(spec, password)) => {
+                    if self.workbench.active() {
+                        wizard.failed("Wait for the current storage job to finish, then enter the password and retry.".into());
+                    } else {
+                        self.send(
+                            Action::LocalBackup(Box::new(spec)),
+                            password.to_string(),
+                            false,
+                        );
+                    }
+                }
+                Some(crate::local_backup::Choice::Add(profile)) => {
+                    let mut catalog = self.catalog.clone();
+                    catalog.active = profile.id.clone();
+                    catalog.profiles.push(*profile);
+                    self.save_catalog(catalog);
+                    self.page = 2;
+                    self.backup_section = 0;
+                }
+                Some(crate::local_backup::Choice::Close) => keep = false,
+                None => {}
+            }
+            if keep {
+                self.local_backup = Some(wizard);
+            }
+        }
         if let Some(mut wizard) = self.computer_recovery.take() {
             match wizard.show(ctx) {
                 Some(crate::computer_recovery::Outcome::Backup(
@@ -3012,14 +3205,14 @@ impl Gui {
             }
         }
         if let Some((profile, folders)) = self.backup_review.take() {
-            match crate::backup_review::show(ctx, &profile, &folders) {
+            match crate::backup_review::show(ctx, &profile, &folders, &self.original) {
                 Some(crate::backup_review::Choice::Start) => {
                     if self.workbench.enqueue(
                         &profile,
                         crate::jobs::Task::Backup {
                             computer: None,
                             extra_excludes: Vec::new(),
-                            expected_excludes: None,
+                            expected_excludes: Some(self.original.clone()),
                             folders,
                             tag: None,
                             wait_for_network: true,
@@ -3032,6 +3225,9 @@ impl Gui {
                 Some(crate::backup_review::Choice::Edit) => {
                     self.backup_section = 0;
                     self.backup_focus_sources = true;
+                }
+                Some(crate::backup_review::Choice::Exclusions) => {
+                    self.page = 3;
                 }
                 Some(crate::backup_review::Choice::Cancel) => {}
                 None => self.backup_review = Some((profile, folders)),
@@ -3058,6 +3254,12 @@ impl Gui {
                             ui.heading("Account connection");
                             field(ui,"Display name",&mut c.name);
                             ui.add_space(8.);
+                            if let Some(drive) = &c.destination_drive {
+                                ui.strong("Protected local backup drive");
+                                ui.label(&c.repository);
+                                ui.label(format!("{} · {}", drive.fstype, drive.target.display()));
+                                ui.small("The repository and filesystem identity are kept together. To use a new location, connect it through Local or USB drive → Connect existing backup.");
+                            } else {
                             field(ui,"Provider remote",&mut c.quota_remote);
                             ui.small("Existing rclone account, for example my-drive:. This is also the underlying account for an encrypted drive.");
                             ui.add_space(12.);
@@ -3072,10 +3274,11 @@ impl Gui {
                             }else{ui.small("Uses the provider's quota API. Providers without quota support report capacity as unavailable.");}
                             ui.add_space(12.);
                             ui.label("Passwords and OAuth tokens are not stored in this form. Use guided account setup or Renew cloud sign-in to manage authorization.");
+                            }
                         }
                         1=>{
                             ui.heading("Encrypted live drive");
-                            ui.checkbox(&mut c.vault_enabled,"Enable this workflow");
+                            ui.add_enabled_ui(c.destination_drive.is_none(), |ui| { ui.checkbox(&mut c.vault_enabled,"Enable this workflow"); });
                             ui.add_enabled_ui(c.vault_enabled,|ui| {
                                 field(ui,"Encrypted rclone remote",&mut c.vault_remote);
                                 ui.small("An existing crypt remote, for example my-vault:. Enabling this setting does not encrypt existing files.");
@@ -3088,10 +3291,10 @@ impl Gui {
                         _=>{
                             ui.heading("Versioned backups");
                             ui.label("Connect the original backup repository. Saving these settings does not create, replace or erase a repository. Re-establish cloud or SSH access in Connection first if needed.");
-                            ui.checkbox(&mut c.backup_enabled,"Enable this workflow");
+                            ui.add_enabled_ui(c.destination_drive.is_none(), |ui| { ui.checkbox(&mut c.backup_enabled,"Enable this workflow"); });
                             ui.add_enabled_ui(c.backup_enabled,|ui| {
-                                field(ui,"Existing restic repository",&mut c.repository);
-                                ui.small("For Hetzner, use a relative path such as sftp:hetzner-box:backups/restic-repo.");
+                                if c.destination_drive.is_some() { ui.label(&c.repository); }
+                                else { field(ui,"Existing restic repository",&mut c.repository); ui.small("For Hetzner, use a relative path such as sftp:hetzner-box:backups/restic-repo."); }
                                 field(ui,"Password file (optional)",&mut editor.password_file);
                                 ui.small("Leave blank to prompt when needed. Scheduled backups can use a saved desktop-keyring password or a private password file.");
                                 ui.add_space(10.);
@@ -3229,7 +3432,7 @@ if ui.button("Cancel").clicked(){self.cleanup=false;}});});
                         }
                         if ui.button("Keep Vaultbox open").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) { self.quit = false; }
                     });
-                    if self.setup_running() { ui.small("Finish or cancel account setup before quitting."); }
+                    if self.setup_running() { ui.small("Finish or close storage setup before quitting."); }
                 });
         }
     }
@@ -3270,11 +3473,14 @@ impl Gui {
             || self.workbench.has_drafts()
             || self.editor.is_some()
             || self.wizard.is_some()
+            || self.local_backup.is_some()
             || self.provision.is_some()
             || self.mount_setup.is_some()
     }
     fn setup_running(&self) -> bool {
-        self.cloud_credentials.busy() || self.wizard.as_ref().is_some_and(|wizard| wizard.busy())
+        self.cloud_credentials.busy()
+            || self.wizard.as_ref().is_some_and(|wizard| wizard.busy())
+            || (self.local_backup.is_some() && self.legacy_permit.is_some())
     }
     pub(crate) fn window_unavailable(&mut self, error: &str) {
         self.hidden = true;
@@ -3403,6 +3609,7 @@ impl Gui {
                 || self.quit
                 || self.editor.is_some()
                 || self.wizard.is_some()
+                || self.local_backup.is_some()
                 || self.provision.is_some()
                 || self.mount_setup.is_some()
                 || self.credential_guide
@@ -3446,6 +3653,12 @@ impl Gui {
                         wizard.salt.zeroize();
                     }
                 }
+                Event::LocalCreated(profile) => {
+                    if let Some(wizard) = &mut self.local_backup {
+                        wizard.clear_password();
+                        wizard.created = Some(profile);
+                    }
+                }
                 Event::MountPrepared(setup) => self.mount_setup = Some(setup),
                 Event::MountInstalled => self.mount_setup = None,
                 Event::StartupChanged => self.refresh_startup(),
@@ -3455,15 +3668,24 @@ impl Gui {
                         self.logs.pop_front();
                     }
                 }
-                Event::Warning(e) => self.error = Some(e),
+                Event::Warning(e) => {
+                    self.reconnect_pending = None;
+                    self.error = Some(e);
+                }
                 Event::History(e) => {
                     self.entries.push(e);
                     if self.entries.len() > 500 {
                         self.entries.remove(0);
                     }
                 }
-                Event::AccountTypes(types) => self.account_types = Some(types),
+                Event::AccountTypes(types) => {
+                    self.account_types = Some(types);
+                }
                 Event::Status(s) => self.status = s,
+                Event::Exclusions(text) => {
+                    self.original = text.clone();
+                    self.excludes = text;
+                }
                 Event::Catalog(catalog) => {
                     if self
                         .provision
@@ -3475,6 +3697,7 @@ impl Gui {
                     }
                     self.editor = None;
                     self.wizard = None;
+                    self.local_backup = None;
                     self.status_cancel.store(true, Ordering::Relaxed);
                     self.c = catalog.active_config().clone();
                     self.settings = catalog.settings.clone();
@@ -3512,8 +3735,12 @@ impl Gui {
                             }
                         }
                         Err(e) => {
+                            self.reconnect_pending = None;
                             self.save_pending = None;
                             self.refresh_after = false;
+                            if let Some(wizard) = &mut self.local_backup {
+                                wizard.failed(e.clone());
+                            }
                             self.error = Some(e);
                             self.notice = "Operation failed".into();
                             if self.quit {
@@ -3584,6 +3811,7 @@ impl Gui {
             || self.workbench.active()
             || self.status_refresh.is_some()
             || self.wizard.is_some()
+            || self.local_backup.is_some()
     }
     pub(crate) fn reset_theme(&mut self) {
         self.theme = Theme::new();
@@ -3637,7 +3865,8 @@ impl Gui {
             || self.quit
             || self.editor.is_some()
             || self.remove.is_some()
-            || self.wizard.is_some();
+            || self.wizard.is_some()
+            || self.local_backup.is_some();
         egui::SidePanel::left("navigation")
             .exact_width(if ctx.screen_rect().width() < 900. {
                 200.
@@ -3925,9 +4154,27 @@ impl Gui {
                         );
                     });
             });
+        if self.legacy_permit.is_none()
+            && self.account_types.is_some()
+            && let Some(profile) = self.reconnect_pending.take()
+        {
+            self.reconnect_account(profile);
+        }
         if let Some(destination) = self.workbench.take_error_destination() {
             match destination {
                 crate::error_help::Destination::Connection => self.page = 5,
+                crate::error_help::Destination::Reconnect => {
+                    self.page = 5;
+                    if let Some(profile) = self
+                        .catalog
+                        .profiles
+                        .iter()
+                        .find(|p| p.id == self.catalog.active)
+                        .cloned()
+                    {
+                        self.reconnect_account(profile);
+                    }
+                }
                 crate::error_help::Destination::Backups => {
                     self.page = 2;
                     self.backup_section = 2;
@@ -4068,6 +4315,11 @@ impl Gui {
             self.wizard = Some(wizard);
             return;
         }
+        if outcome.local {
+            wizard.cancel();
+            self.local_backup = Some(Default::default());
+            return;
+        }
         if outcome.import {
             self.import_provider();
             return;
@@ -4119,6 +4371,9 @@ impl Gui {
         if !outcome.close {
             self.wizard = Some(wizard);
         } else {
+            if wizard.renewal && wizard.phase() == crate::onboarding::Phase::Saved {
+                self.recheck_after_reconnection();
+            }
             wizard.cancel();
         }
     }

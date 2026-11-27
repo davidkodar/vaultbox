@@ -43,6 +43,10 @@ pub struct Wizard {
 }
 impl Wizard {
     pub fn new(source: Profile) -> Result<Self> {
+        ensure!(
+            source.config.destination_drive.is_none(),
+            "This drive already holds encrypted backups. Use Local or USB drive to add another local repository"
+        );
         let id = format!("vaultbox-{}", crate::jobs::id());
         let mut bytes = [0u8; 32];
         fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
@@ -125,7 +129,7 @@ fn save_password(path: &Path, password: &str) -> Result<()> {
 }
 const DEFAULT_EXCLUDES: &str =
     "node_modules\ntarget\nbuild\ndist\n.cache\n.venv\nvenv\n__pycache__\n.claude\n.codex\nTrash\n";
-fn prepare_excludes(path: &Path) -> Result<()> {
+pub(crate) fn prepare_excludes(path: &Path) -> Result<()> {
     match fs::symlink_metadata(path) {
         Ok(metadata) => {
             ensure!(

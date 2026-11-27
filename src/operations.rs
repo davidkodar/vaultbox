@@ -524,6 +524,21 @@ pub fn execute(
         !cancel.load(Ordering::Relaxed),
         "Job cancelled before starting"
     );
+    if runtime.config.destination_drive.is_some() {
+        ensure!(
+            !matches!(
+                task,
+                Task::List { .. }
+                    | Task::Upload { .. }
+                    | Task::Download { .. }
+                    | Task::Mkdir { .. }
+                    | Task::Rename { .. }
+                    | Task::Trash { .. }
+                    | Task::Analyze { .. }
+            ),
+            "Use Backups to browse or restore this encrypted local repository"
+        );
+    }
     let notify = Arc::new(notify);
     let run = |cmd: &mut Command| -> Result<()> {
         let notify = notify.clone();
@@ -705,7 +720,7 @@ pub fn execute(
             if let Some(expected) = expected_excludes {
                 ensure!(
                     fs::read_to_string(&runtime.config.excludes)? == *expected,
-                    "Exclusions changed after computer-backup review. No backup was started; prepare and review the recovery kit again."
+                    "Backup exclusions changed after review. No backup was started; review the selected folders and exclusion patterns again."
                 );
             }
             // Pin reviewed rules for the entire run: an editor changing the
@@ -1234,7 +1249,7 @@ mod tests {
         assert!(
             error
                 .to_string()
-                .contains("Exclusions changed after computer-backup review")
+                .contains("Backup exclusions changed after review")
         );
     }
 

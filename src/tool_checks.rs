@@ -58,6 +58,14 @@ pub fn inspect(config: &Config, cancel: &AtomicBool) -> Vec<(bool, String)> {
         arg: "version",
         purpose: "Provider access, file transfers and encrypted drives",
     }];
+    if config.destination_drive.is_some() {
+        tools.clear();
+        tools.push(Tool {
+            name: "findmnt",
+            arg: "--version",
+            purpose: "Local destination drive identity",
+        });
+    }
     if config.backup_enabled {
         tools.extend([
             Tool {

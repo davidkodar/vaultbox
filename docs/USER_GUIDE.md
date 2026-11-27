@@ -30,6 +30,12 @@ Choose **Browse cloud files**, **Protect my folders**, or **Use an existing setu
 Each path explains the next steps and opens the existing setup tools; it does not
 connect accounts, create repositories, or start backups automatically.
 
+**Protect my folders** highlights the next step from retained evidence for the
+selected provider: configure a repository, review the first backup, run **Check my
+backup**, then confirm the recovered file. Its recovery checklist can be copied
+without including any account configuration or passwords. Keep the completed
+checklist and required secrets securely outside this computer.
+
 The backup path includes a restore test. Opening a step is not proof that a
 connection works or that a backup is recoverable. Existing external schedules
 and services are not adopted by importing a provider.
@@ -66,7 +72,7 @@ processing and finalization states. The health card links directly to restoratio
 and plans. Password controls are under **Encrypted backups · Password and access**.
 The storage overview separates **Live files** from **Saved backups**. Ordinary provider files remain browsable without an optional encrypted vault or local mount. **Set up backups** opens the encrypted repository setup guide; connecting an account alone does not create backups. Workflow cards stack on smaller windows. Capacity identifies whether figures came from the storage server or provider quota, which may include data outside Vaultbox.
 
-Backup health presents **Last successful backup**, **Next automatic backup** and **Restore test** as three summaries, stacked on narrow windows. The next-run summary uses the same readiness checks as the scheduler: paused or blocked plans are not presented as upcoming runs. Other plans needing attention remain flagged even when one plan is ready. Expand **Coverage and schedule details** for source folders and individual plan status.
+Your backup protection presents **Last successful backup**, **Next automatic backup** and **Last verified recovery** as three summaries, stacked on narrow windows. The next-run summary uses the same readiness checks as the scheduler: paused or blocked plans are not presented as upcoming runs. Other plans needing attention remain flagged even when one plan is ready. Expand **Coverage and schedule details** for source folders and individual plan status.
 
 Saved backups distinguishes waiting for a password, queued requests, active loading and unsuccessful requests. Previously loaded recovery points remain visible during refresh. Repository-list errors and backup-folder errors have separate retry actions; retrying a folder preserves your restore selection and targets the original snapshot and path. Empty-repository and empty-folder messages appear only when the latest relevant load has not failed or been cancelled.
 
@@ -285,8 +291,9 @@ mode 0600 at `$XDG_STATE_HOME/vaultbox/jobs.json`. Another window cannot own the
 same queue. Queued/running work is marked **Interrupted** after a restart and is
 never automatically replayed. Failed, cancelled and interrupted jobs explain
 how to inspect partial results. Uploads, moves and backup cleanup offer reviewed
-read-only result inspections; local downloads and restores retain their partial
-destinations and recommend using a new destination. Only read-only jobs offer reviewed retry; changed
+read-only result inspections. Download folders and restored output may contain
+partial results; rclone may remove an unfinished downloaded file. Use a new
+destination for recovery and inspect the original output first. Only read-only jobs offer reviewed retry; changed
 provider configurations require starting a fresh operation. A journal error
 blocks new jobs rather than silently losing recovery information. The most recent 250 job records, plus any older unfinished jobs, retain provider, reviewed paths, status,
 times and error details, but no prompted passwords. Jobs run while the app is running, including with its window closed.
@@ -384,13 +391,15 @@ mutate a live backup repository.
 This is an early desktop application, not yet a production-proven backup product.
 Important remaining capabilities include SSH-key provisioning and broad real-provider/distro
 testing. Secret Service desktop-keyring integration is implemented. Guided account renewal, detailed storage scans and mount cache monitoring
-are implemented with the restrictions described below. Cloud authentication flows are driven by installed rclone connectors. They have
-not been tested with real Google, Microsoft, Apple or other cloud accounts in
-this environment. Provider support and account policies can vary.
+are implemented with the restrictions described below. Cloud authentication flows are driven by installed rclone connectors. We have
+received user confirmation of basic Google Drive and OneDrive operation. Full
+real-account lifecycle testing, including token renewal and verified restores,
+remains outstanding; Apple sign-in is not yet validated. See the
+[provider support matrix](PROVIDER_SUPPORT.md). Provider support and account policies can vary.
 
 ## Guided account setup
 
-**Add provider** offers Google Drive, Microsoft OneDrive, iCloud Drive, Hetzner
+**Add storage** offers Google Drive, Microsoft OneDrive, iCloud Drive, Hetzner
 Storage Box, SFTP, Nextcloud/WebDAV, Dropbox, S3-compatible storage and Backblaze
 B2. The wizard uses rclone's [structured configuration protocol](https://rclone.org/commands/rclone_config_create/)
 for provider-specific questions, browser OAuth, drive selection and two-factor
@@ -432,6 +441,11 @@ storage before saving. Tokens are encrypted in Vaultbox’s managed configuratio
 The optional cloud-store unlock key is separate from backup-password keyring entries.
 Disconnecting a Vaultbox profile does not revoke the provider's authorization or
 remove a shared rclone connection; use the provider's account settings to revoke access.
+
+Google Drive currently uses rclone's shared OAuth client. No Google developer
+account or personal client ID is needed. If rclone asks whether to continue using
+the shared client, choose **Yes**. Google sign-in and consent still happen in your
+browser. Availability and shared-client limits depend on Google and rclone.
 
 For iCloud, Vaultbox asks for consent before starting local credential-based
 sign-in. This connector uses the Apple Account password and two-factor verification,
@@ -878,7 +892,13 @@ Confirm the drive is connected before relying on a backup of it.
 ### Starting a manual backup
 
 **Back up now…** opens a centered **Review backup** dialog showing the provider
-and selected source folders. Choose **Start backup** to queue one backup, or
+and selected source folders. Expand **Saved exclusion patterns** to review what
+will be skipped, or choose **Edit exclusions**. Unsaved edits are not used. If the
+saved exclusion file changes after review, the job stops before invoking restic;
+use **Reload saved patterns** in the exclusions editor and review again instead
+of silently backing up a different selection. Save or discard unsaved edits before
+reloading; reloading never writes the file.
+Choose **Start backup** to queue one backup, or
 **Choose folders** to change the selection first. The folder-selection button uses
 the same review. No folders selected means Start backup is disabled. Confirmation
 brings queued/running feedback into view; password requests and errors remain
@@ -1066,12 +1086,12 @@ your terminal; installation success is not inferred from opening the terminal.
 See [Computer recovery](COMPUTER_RECOVERY.md#review-and-apply) for limits and recovery
 steps. This is component recovery, not a whole-OS rollback or automatic database merge.
 
-### Guided recovery rehearsal
+### Check my backup
 
-Choose **Backups → More → Run a recovery rehearsal**. Load saved backups, select a
+Choose **Backups → Check my backup**. Load saved backups, select a
 snapshot, and browse to a familiar regular file of at most 100 MiB. Select that one
-file and choose **Review recovery rehearsal**. Review the unique temporary folder,
-then run the exercise. The normal backup-password prompt/keyring flow is used.
+file and choose **Review backup check**. Review the unique temporary folder,
+then choose **Check this file**. The normal backup-password prompt/keyring flow is used.
 
 Before copying, Vaultbox accesses the exact snapshot, checks that the selection is
 one small regular file, and checks available destination space with 16 MiB headroom.
@@ -1087,8 +1107,10 @@ credentials. Keep an independent copy of the repository password.
 
 Open the restored folder and inspect the file yourself. Only then select **I opened
 the restored file and its contents look correct → Record my restore test**.
-Automatic verification and your confirmation remain distinct. Backup health shows
-the latest rehearsal, its snapshot and status. The latest rehearsal and latest
+Automatic verification and your confirmation remain distinct. The protection summary
+shows the last verified recovery and its snapshot. A failed newer check appears
+separately without erasing earlier successful evidence. Use **Back to backup
+summary** to return to the overview. The latest rehearsal and latest
 successful rehearsal per exact provider setup are retained beyond normal history
 trimming. Changed provider settings do not borrow evidence from the old setup.
 
@@ -1117,3 +1139,48 @@ deletion and retains its receipt until the copy files are gone. After interrupti
 refresh and review remaining cleanup; undo is unavailable once deletion starts.
 Unexpected files, links and unreadable or missing receipts are left for manual
 inspection. A crash during final empty-directory removal can leave an empty folder.
+
+### Connection problems and reconnection
+
+Connection & security explains expired sign-in, locked local credentials, network
+failures, permission problems, full storage and provider request limits separately.
+These explanations are guidance based on tool messages; Technical details remain
+available when a provider returns an unfamiliar error.
+
+For expired Google Drive, OneDrive or Dropbox authorization, choose **Reconnect
+account** from the failed operation, or the provider-specific reconnect button in
+Connection & security. Vaultbox identifies the configured backend, opens the guided
+browser sign-in and requires a read-access check before saving. Reconnect to the
+original account and drive. Only the refreshed token is replaced; provider options
+and backup plans are preserved. Closing a successfully saved reconnection starts a
+new status check and discards stale results. Read access does not prove upload
+permission or backup recoverability.
+
+When desktop job notifications are enabled, repeated recognized failures for the
+same operation and unchanged provider configuration are suppressed using retained
+job history, including after restarting Vaultbox. A successful intervening run or a
+different recognized problem allows a new alert. Unknown errors still notify.
+Every attempt remains visible in Activity; notification suppression never changes
+job status or retries a failed operation automatically.
+
+## Local and USB backup drives
+
+1. Connect and mount the drive using your desktop. Choose **Add storage → Local or USB drive…**. Vaultbox never formats or mounts a disk for you.
+2. Choose **Create encrypted backup** or **Connect existing backup**, select its mounted folder, then check the drive. A filesystem UUID is required.
+3. For a new backup, choose a new child folder and a strong encryption password. Save that password somewhere separate: it is needed after reinstalling your computer. Existing repositories require their original password.
+4. Add the verified destination, choose your source folders and run a backup. Setup uses the password once; use the existing backup-password options to remember it for subsequent jobs. Cloud credential protection is not required for local storage.
+
+Keep the drive mounted at the same location. Scheduled backups wait if the expected
+filesystem is unavailable, and each repository operation checks again before starting.
+A different disk at the same path is rejected. If you deliberately move the repository,
+connect it again as an existing backup at its new location.
+
+Use the Backups page to browse snapshots and restore files; the repository's raw
+encrypted files are not a normal file browser. Capacity reflects the whole filesystem,
+including other files on that drive. A separate physical disk protects against more
+failures than another folder on your computer's internal disk. Vaultbox rejects a
+source folder that contains its own backup repository.
+
+Wait for jobs to finish and use your desktop's safe-removal controls before unplugging.
+Physical hot-unplug behavior still needs testing on real USB hardware; the automated
+checks use real local restic repositories and simulated filesystem identities.

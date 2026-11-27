@@ -6,9 +6,15 @@ use vaultbox::catalog::Profile;
 pub enum Choice {
     Start,
     Edit,
+    Exclusions,
     Cancel,
 }
-pub fn show(ctx: &egui::Context, profile: &Profile, folders: &[PathBuf]) -> Option<Choice> {
+pub fn show(
+    ctx: &egui::Context,
+    profile: &Profile,
+    folders: &[PathBuf],
+    exclusions: &str,
+) -> Option<Choice> {
     let mut choice = None;
     crate::dialog::window(ctx, "Review backup")
         .default_width(520.)
@@ -24,6 +30,12 @@ pub fn show(ctx: &egui::Context, profile: &Profile, folders: &[PathBuf]) -> Opti
                 for folder in folders { ui.label(folder.display().to_string()); }
             });
             if folders.is_empty() { ui.colored_label(ui.visuals().warn_fg_color, "Choose at least one folder before starting."); }
+            ui.collapsing("Saved exclusion patterns", |ui| {
+                if exclusions.trim().is_empty() { ui.label("No saved exclusion patterns."); }
+                else { egui::ScrollArea::vertical().max_height(120.).show(ui, |ui| { ui.monospace(exclusions); }); }
+                ui.small("These saved patterns apply to this backup. Unsaved editor changes do not apply. If this file changes before execution, the backup stops for review.");
+                if ui.button("Edit exclusions").clicked() { choice = Some(Choice::Exclusions); }
+            });
             ui.label("Vaultbox will queue the backup and ask for the repository password if needed. Progress and any errors appear on the Backups page.");
             ui.add_space(10.);
             ui.horizontal_wrapped(|ui| {
@@ -61,7 +73,7 @@ mod tests {
                         ..Default::default()
                     },
                     |ctx| {
-                        assert!(show(ctx, &profile, &folders).is_none());
+                        assert!(show(ctx, &profile, &folders, "node_modules\n").is_none());
                     },
                 );
                 labels = output

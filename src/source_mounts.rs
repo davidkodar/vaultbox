@@ -1,6 +1,6 @@
 //! Opt-in, UUID-based source-drive protection. All probes run off the GUI thread.
 use anyhow::{Context, Result, ensure};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
@@ -12,14 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Guard {
-    pub folder: PathBuf,
-    pub target: PathBuf,
-    pub uuid: String,
-    pub fstype: String,
-    pub fsroot: String,
-}
+pub use vaultbox::DriveIdentity as Guard;
 #[derive(Deserialize)]
 struct Mount {
     target: PathBuf,

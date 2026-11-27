@@ -48,7 +48,9 @@ impl Status {
 }
 fn capture(cmd: &mut Command, cancel: &AtomicBool) -> Result<String> {
     ensure!(!cancel.load(Ordering::Relaxed), "Operation cancelled");
-    process::run(cmd, Duration::from_secs(20), cancel, |_| {})
+    // Quota JSON and other machine-readable responses must exclude stderr notices.
+    // capture still includes diagnostics when the command fails.
+    process::capture(cmd, Duration::from_secs(20), cancel)
 }
 pub fn status(c: &Config, cancel: &AtomicBool) -> Status {
     let mut s = Status {
@@ -58,6 +60,7 @@ pub fn status(c: &Config, cancel: &AtomicBool) -> Status {
     s.checks.extend(crate::tool_checks::inspect(c, cancel));
     s.tool_checks = std::mem::take(&mut s.checks);
     let capacity = match c.capacity_source {
+        CapacitySource::Local => crate::local_backup::capacity(c, cancel),
         CapacitySource::Ssh => capture(
             Command::new("ssh").args([
                 "-o",
@@ -94,6 +97,17 @@ pub fn status(c: &Config, cancel: &AtomicBool) -> Status {
     match capacity {
         Ok(c) => s.capacity = Some(c),
         Err(e) => s.errors.push(format!("Capacity: {e:#}")),
+    }
+    if let Some(drive) = &c.destination_drive {
+        s.checks.push((
+            s.capacity.is_some(),
+            format!(
+                "Local drive identity and capacity · {} · {} · UUID {}",
+                drive.fstype,
+                drive.target.display(),
+                drive.uuid
+            ),
+        ));
     }
     for (path, name, slot) in [
         (&c.vault_mount, "Live vault", &mut s.vault),
@@ -262,5 +276,37 @@ fn mount_label(m: Option<bool>) -> &'static str {
         Some(true) => "Mounted",
         Some(false) => "Not mounted",
         None => "Mount status unavailable",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quota_capture_keeps_connector_diagnostics_out_of_json() {
+        let text = capture(
+            Command::new("sh").args(["-c", "printf '{\"total\":100,\"used\":25,\"free\":75}\\n'; printf 'NOTICE: shared client warning\\n' >&2"]),
+            &AtomicBool::new(false),
+        ).unwrap();
+        let quota = parse_rclone(&text).expect("quota JSON must not include stderr diagnostics");
+        assert_eq!(quota.total, Some(100));
+        assert_eq!(quota.free, Some(75));
+    }
+
+    #[test]
+    fn quota_capture_preserves_failures_and_rejects_invalid_data() {
+        let error = capture(
+            Command::new("sh").args(["-c", "printf 'Access denied\\n' >&2; exit 3"]),
+            &AtomicBool::new(false),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("Access denied"));
+        let text = capture(
+            Command::new("sh").args(["-c", "printf '{\"used\":25}\\ninvalid-data\\n'"]),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert!(parse_rclone(&text).is_err());
     }
 }

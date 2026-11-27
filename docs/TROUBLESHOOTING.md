@@ -20,6 +20,10 @@ them before starting another attempt.
 
 | Symptom | What to check |
 | --- | --- |
+| Waiting for the local backup drive | Connect and mount the original drive at its saved location. Do not create an empty replacement folder or initialize another repository. If deliberately moving locations, connect the repository again with **Local or USB drive → Connect existing backup**. |
+| Local drive cannot be identified | Check that the folder is mounted and `findmnt` can report a filesystem UUID. The guided local destination requires a UUID; no unsafe path-only fallback is used. |
+| Local setup failed after creating a folder | Preserve the password and inspect the folder. If it contains a valid repository, use **Connect existing backup**. Existing folders are never reused by new-repository setup. |
+| Local backup rejects selected sources | The repository must not be inside a selected source folder. Choose narrower source folders or another destination. |
 | Provider cannot connect | Installed rclone backend, network access, account authorization and provider-specific prompts. Test the configured remote with rclone. |
 | SSH fails | Alias, hostname, user, port, private-key permissions and ssh-agent. Verify the host key through a trusted provider source. Never disable host-key checking to bypass the error. |
 | Hetzner repository not found | Use a relative SFTP path such as `sftp:hetzner-box:backups/restic-repo`, not a leading slash. The restricted shell is not a general-purpose shell. |

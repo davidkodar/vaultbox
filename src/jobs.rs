@@ -209,7 +209,7 @@ impl Task {
                 "Inspect the remote destination before starting another upload. Some files may already exist; existing files are skipped, so repeating the upload does not verify or repair partial results."
             }
             Self::Download { .. } => {
-                "Inspect the local destination in Operation details. Partial files are retained. Use a new destination for another download and compare the result before removing partial data."
+                "Inspect the local destination in Operation details. Completed files and partial output may remain; the transfer tool may remove an unfinished file. Use a new destination for another download and compare the result before removing partial data."
             }
             Self::Restore { .. } | Self::RehearseRestore { .. } => {
                 "The destination may contain partial, unverified restored files. Keep it for inspection and restore again into a new folder. Only a successful verified restore confirms completion."

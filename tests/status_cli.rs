@@ -8,7 +8,7 @@ fn status_exit_code_matches_failed_tool_checks_even_when_quota_succeeds() {
     fs::create_dir(&bin).unwrap();
     let tool = bin.join("rclone");
     let fixture = |version_body: &str| {
-        fs::write(&tool,format!("#!/bin/sh\ncase \"$1\" in\nabout) echo '{{\"total\":1000,\"used\":100,\"free\":900}}';;\nversion) {version_body};;\n*) exit 2;;\nesac\n")).unwrap();
+        fs::write(&tool,format!("#!/bin/sh\ncase \"$1\" in\nabout) echo '{{\"total\":1000,\"used\":100,\"free\":900}}'; echo 'NOTICE: shared client warning' >&2;;\nversion) {version_body};;\n*) exit 2;;\nesac\n")).unwrap();
         fs::set_permissions(&tool, fs::Permissions::from_mode(0o700)).unwrap();
     };
     let mut config = Config::defaults(root);
@@ -20,6 +20,7 @@ fn status_exit_code_matches_failed_tool_checks_even_when_quota_succeeds() {
     fs::write(&path, toml::to_string(&config).unwrap()).unwrap();
     let run = || {
         Command::new(env!("CARGO_BIN_EXE_vaultbox"))
+            .env_clear()
             .env("HOME", root)
             .env("XDG_STATE_HOME", root.join("state"))
             .env("PATH", &bin)

@@ -58,6 +58,19 @@ pub fn latest_rehearsal<'a>(jobs: &'a [Job], p: &Profile) -> Option<&'a Job> {
         .max_by_key(|j| j.finished.or(j.started).unwrap_or(j.created))
 }
 
+/// Successful verification remains evidence even when a later attempt fails.
+/// It covers only that selected file and snapshot, never the whole repository.
+pub fn latest_verified_recovery<'a>(jobs: &'a [Job], p: &Profile) -> Option<&'a Job> {
+    jobs.iter()
+        .filter(|j| {
+            j.provider_id == p.id
+                && j.config == p.config
+                && matches!(j.task, Task::RehearseRestore { .. })
+                && j.state == State::Succeeded
+        })
+        .max_by_key(|j| j.finished.or(j.started).unwrap_or(j.created))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -139,5 +152,34 @@ mod tests {
             tag: None,
         };
         assert!(overdue(&plan, runtime.jobs(), 200_000));
+
+        // A failed newer recovery check must not erase successful verification.
+        let job = &mut runtime.fixture().jobs[0];
+        job.task = Task::RehearseRestore {
+            snapshot: "a".repeat(64),
+            paths: vec!["/sample.txt".into()],
+            destination: dir.path().join("recovered"),
+        };
+        job.state = State::Succeeded;
+        job.finished = Some(20);
+        let mut later = job.clone();
+        later.id = "failed-recovery".into();
+        later.state = State::Failed;
+        later.finished = Some(30);
+        runtime.fixture().jobs.push(later);
+        assert_eq!(
+            latest_rehearsal(runtime.jobs(), &profile).unwrap().state,
+            State::Failed
+        );
+        assert_eq!(
+            latest_verified_recovery(runtime.jobs(), &profile)
+                .unwrap()
+                .finished,
+            Some(20)
+        );
+        assert!(latest_verified_recovery(runtime.jobs(), &changed).is_none());
+        let mut another_provider = profile.clone();
+        another_provider.id = "other-provider".into();
+        assert!(latest_verified_recovery(runtime.jobs(), &another_provider).is_none());
     }
 }

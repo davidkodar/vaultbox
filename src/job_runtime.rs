@@ -301,6 +301,9 @@ impl Runtime {
     }
     pub fn watch_sources(&mut self, mut guards: Vec<crate::source_mounts::Guard>) {
         for job in &self.journal.jobs {
+            if job.state.unfinished() {
+                guards.extend(job.config.destination_drive.clone());
+            }
             if job.state.unfinished()
                 && let Task::Backup {
                     source_mounts: Some(saved),
@@ -352,6 +355,15 @@ impl Runtime {
         {
             return;
         }
+        if let Some(drive) = job
+            .config
+            .destination_drive
+            .as_ref()
+            .filter(|_| job.task.needs_password())
+            && self.source_problem(std::slice::from_ref(drive)).is_some()
+        {
+            return;
+        }
         if waits_for_network(job) && self.network_state() == crate::network_status::State::Offline {
             return;
         }
@@ -392,6 +404,17 @@ impl Runtime {
         let unattended = crate::worker::active();
         self.worker = Some(thread::spawn(move || {
             let _policy = crate::worker::job_policy(unattended);
+            if let Some(drive) = job
+                .config
+                .destination_drive
+                .as_ref()
+                .filter(|_| job.task.needs_password())
+                && let Err(error) = crate::local_backup::pin(drive, &cancel)
+            {
+                let _ = tx.send(Message::SourceUnavailable(format!("{error:#}")));
+                wake();
+                return;
+            }
             if waits_for_network(&job) && network_probe() == crate::network_status::State::Offline {
                 let _ = tx.send(Message::NetworkOffline);
                 wake();

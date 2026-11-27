@@ -267,7 +267,7 @@ See [restic's backup documentation](https://restic.readthedocs.io/en/stable/040_
 
 ## Rehearse and manage recovery copies
 
-Use **Backups → More → Run a recovery rehearsal** to test repository access and
+Use **Backups → Check my backup** to test repository access and
 restore/verify one selected small file without applying settings. The result and
 user content confirmation are separate and tied to the specific snapshot. This
 is not a full computer recovery acceptance test.

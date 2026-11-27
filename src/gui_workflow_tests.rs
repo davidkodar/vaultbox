@@ -321,7 +321,10 @@ fn backup_success_runs_through_real_controls_and_loads_snapshots() {
             h.wait_state(crate::jobs::State::Succeeded);
             h.click("Last backup details");
             h.wait_for("fixture-snapshot");
-            h.click("Saved backups");
+            h.app.page = 9;
+            h.app.guide_goal = crate::getting_started::Goal::Backups;
+            h.click("Check my backup…");
+            h.wait_for("Check my backup");
             h.click("Load saved backups");
             h.unlock();
             h.wait_state(crate::jobs::State::Succeeded);
@@ -775,8 +778,9 @@ fn rehearsal_runs_from_guide_and_records_snapshot_scoped_evidence() {
             fs::write(root.join("staging-fixture/sample.txt"), "sample content").unwrap();
             fs::write(root.join("nodes.json"), serde_json::json!({"struct_type":"node","path":"/sample.txt","type":"file","size":14}).to_string()).unwrap();
             h.click("Backups");
-            h.click("More");
-            h.click("Run a recovery rehearsal…");
+            h.wait_for("Not tested yet");
+            h.click("Check my backup…");
+            h.wait_for("Check my backup");
             h.click("Load saved backups");
             h.unlock();
             h.wait_state(crate::jobs::State::Succeeded);
@@ -787,13 +791,13 @@ fn rehearsal_runs_from_guide_and_records_snapshot_scoped_evidence() {
             h.unlock();
             h.wait_state(crate::jobs::State::Succeeded);
             h.click("/sample.txt");
-            h.click("Review recovery rehearsal…");
+            h.click("Review backup check…");
             assert!(
                 !h.jobs()
                     .iter()
                     .any(|j| matches!(j.task, crate::jobs::Task::RehearseRestore { .. }))
             );
-            h.click("Run recovery rehearsal");
+            h.click("Check this file");
             h.unlock();
             h.wait_state(crate::jobs::State::Succeeded);
             let job = h.jobs().last().unwrap().clone();
@@ -811,6 +815,9 @@ fn rehearsal_runs_from_guide_and_records_snapshot_scoped_evidence() {
             h.click("I opened the restored file and its contents look correct");
             h.click("Record my restore test");
             assert!(h.jobs().last().unwrap().restore_confirmed.is_some());
+            h.click("Back to backup summary");
+            h.wait_for("Your backup protection");
+            h.wait_for("Last verified recovery");
             let profile = h.app.catalog.profiles[0].clone();
             let jobs = h.jobs();
             assert!(crate::backup_health::latest_rehearsal(&jobs, &profile).is_some());
@@ -1132,4 +1139,152 @@ esac
             String::from_utf8_lossy(&output.stderr)
         );
     });
+}
+
+#[test]
+fn expired_cloud_access_opens_reconnection_without_changing_the_profile() {
+    isolated(
+        "gui::workflow_tests::expired_cloud_access_opens_reconnection_without_changing_the_profile",
+        |root| {
+            let mut h = Harness::new(root, egui::vec2(1440., 1100.));
+            let profile = h.app.catalog.profiles[0].clone();
+            let remote = profile
+                .config
+                .quota_remote
+                .split(':')
+                .next()
+                .unwrap()
+                .to_owned();
+            h.app.account_types = Some([(remote.clone(), "drive".into())].into_iter().collect());
+            h.app.status.errors = vec!["Capacity: oauth2 invalid_grant".into()];
+            h.click("Connection & security");
+            h.wait_for("Cloud authorization may have expired");
+            h.click(&format!("Reconnect {}…", profile.config.name));
+            let wizard = h.app.wizard.as_ref().expect("Reconnect wizard");
+            assert!(wizard.renewal);
+            assert_eq!(wizard.remote, remote);
+            assert_eq!(
+                crate::onboarding::PROVIDERS[wizard.provider].backend,
+                "drive"
+            );
+            assert_eq!(h.app.catalog.profiles[0].config, profile.config);
+            assert!(h.jobs().is_empty());
+        },
+    );
+}
+
+#[test]
+fn reconnection_discards_inflight_status_and_preserves_configuration() {
+    isolated(
+        "gui::workflow_tests::reconnection_discards_inflight_status_and_preserves_configuration",
+        |root| {
+            let mut h = Harness::new(root, egui::vec2(1440., 1100.));
+            let original = h.app.catalog.profiles[0].clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            h.app.status_refresh = Some(rx);
+            let old_cancel = h.app.status_cancel.clone();
+            h.app.status.checked = 123;
+            h.app.status.errors = vec!["invalid_grant".into()];
+            h.app.recheck_after_reconnection();
+            assert!(old_cancel.load(std::sync::atomic::Ordering::Relaxed));
+            assert_eq!(h.app.status.checked, 0);
+            assert!(h.app.status_refresh.is_some());
+            assert!(
+                tx.send((
+                    original.id.clone(),
+                    original.config.clone(),
+                    Status::default()
+                ))
+                .is_err()
+            );
+            assert_eq!(h.app.catalog.profiles[0].config, original.config);
+            assert!(h.jobs().is_empty());
+        },
+    );
+}
+
+#[test]
+fn first_backup_guide_reviews_exclusions_and_blocks_changed_patterns() {
+    isolated(
+        "gui::workflow_tests::first_backup_guide_reviews_exclusions_and_blocks_changed_patterns",
+        |root| {
+            let mut h = Harness::new(root, egui::vec2(1440., 1100.));
+            h.app.page = 9;
+            h.app.guide_goal = crate::getting_started::Goal::Backups;
+            h.click("Review first backup…");
+            h.wait_for("Review backup");
+            h.click("Saved exclusion patterns");
+            assert!(h.jobs().is_empty());
+            fs::write(&h.app.c.excludes, "unexpected-new-rule\n").unwrap();
+            h.click("Start backup");
+            h.unlock();
+            h.wait_state(crate::jobs::State::Failed);
+            assert!(!root.join("backup-args").exists());
+            let job = h.jobs().last().unwrap().clone();
+            assert!(job.detail.contains("exclusions"), "{}", job.detail);
+            h.app.page = 3;
+            h.click("Reload saved patterns");
+            for _ in 0..200 {
+                h.frame(Vec::new());
+                if h.app.original == "unexpected-new-rule\n" {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(h.app.original, "unexpected-new-rule\n");
+            assert_eq!(h.app.excludes, h.app.original);
+        },
+    );
+}
+
+#[test]
+fn local_backup_import_uses_drive_checks_without_cloud_setup() {
+    isolated(
+        "gui::workflow_tests::local_backup_import_uses_drive_checks_without_cloud_setup",
+        |root| {
+            let mut h = Harness::new(root, egui::vec2(1440., 1100.));
+            fs::write(
+                root.join("bin/mountpoint"),
+                "#!/bin/sh\n[ \"$1\" = '-q' ] && exit 32\nexit 1\n",
+            )
+            .unwrap();
+            fs::create_dir(root.join("local-repository")).unwrap();
+            h.click("Add storage");
+            h.click("Local or USB drive…");
+            h.wait_for("Local or USB backup drive");
+            let wizard = h.app.local_backup.as_mut().unwrap();
+            wizard.existing = true;
+            wizard.name = "USB fixture".into();
+            wizard.path = root.join("local-repository").display().to_string();
+            wizard.password = "fixture-only-secret".into();
+            h.click("Check this drive");
+            h.wait_for("Drive identified");
+            h.click("Verify existing backup");
+            h.wait_for("Encrypted local backup ready");
+            h.app.quit = true;
+            h.wait_for("Close Vaultbox?");
+            assert!(h.app.local_backup.as_ref().unwrap().created.is_some());
+            h.click("Keep Vaultbox open");
+            h.wait_for("Encrypted local backup ready");
+            h.click("Add backup destination");
+            h.wait_for("USB fixture");
+            h.wait_for("Your backup protection");
+            assert_eq!(h.app.c.name, "USB fixture");
+            assert_eq!(
+                h.app.c.destination_drive.as_ref().unwrap().uuid,
+                "fixture-root"
+            );
+            assert_eq!(
+                h.app.c.repository,
+                root.join("local-repository").display().to_string()
+            );
+            assert!(!root.join("config/vaultbox/cloud.enabled").exists());
+            h.click("Files");
+            h.wait_for("Encrypted local backups");
+            assert!(
+                h.jobs().is_empty(),
+                "Raw repository browsing must not enqueue rclone file operations"
+            );
+        },
+    );
 }
