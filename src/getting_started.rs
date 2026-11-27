@@ -125,7 +125,7 @@ pub fn show(
         Goal::Files => vec![
             (
                 "1. Protect your connection secrets",
-                "Create a local encrypted credential store and save its recovery passphrase in your password manager. This passphrase is separate from your cloud account password.",
+                "Set this up once for your cloud connections. It encrypts connection tokens and secrets saved on this computer. Keep the recovery passphrase in your password manager; remembering the unlock key in your desktop keyring avoids typing it each time. Google sign-in still happens with Google.",
                 "Credential protection",
                 Action::Credentials,
             ),

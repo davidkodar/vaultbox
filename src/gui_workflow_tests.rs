@@ -997,3 +997,139 @@ fn source_drive_loss_during_backup_is_failed_not_success_or_user_cancelled() {
         },
     );
 }
+
+#[test]
+fn cloud_protection_setup_preserves_the_selected_connection() {
+    isolated(
+        "gui::workflow_tests::cloud_protection_setup_preserves_the_selected_connection",
+        |root| {
+            crate::cloud_store::configure(root.join("cloud-credentials"));
+            let mut h = Harness::new(root, egui::vec2(1100., 900.));
+            let mut wizard = crate::onboarding::Wizard::new("my-google-drive".into());
+            wizard.name = "Personal Google Drive".into();
+            h.app.wizard = Some(wizard);
+            h.click("Set up protection");
+            assert!(
+                h.app.wizard.is_some(),
+                "Required protection setup must retain the account wizard instead of discarding it"
+            );
+            h.wait_for("One-time protection, everyday convenience");
+            h.click("Back to connection");
+            assert_eq!(h.app.wizard.as_ref().unwrap().remote, "my-google-drive");
+            h.click("Set up protection");
+            h.click("Credential-store recovery passphrase");
+            h.frame(vec![egui::Event::Text(
+                "fixture recovery phrase only".into(),
+            )]);
+            h.click("Repeat your recovery passphrase");
+            h.frame(vec![egui::Event::Text(
+                "fixture recovery phrase only".into(),
+            )]);
+            h.click("I saved this recovery passphrase in a separate password manager");
+            h.click("Copy existing rclone connections into encrypted storage");
+            // Fail-closed fixture: unavailable keyring must not create plaintext fallback.
+            h.click("Enable encrypted storage");
+            assert!(
+                h.app.cloud_credentials.busy(),
+                "Real setup control must start the operation"
+            );
+            let deadline = Instant::now() + Duration::from_secs(8);
+            while h.app.cloud_credentials.busy() {
+                h.frame(vec![]);
+                assert!(Instant::now() < deadline);
+                thread::sleep(Duration::from_millis(10));
+            }
+            h.wait_for("Desktop keyring");
+            assert!(!crate::cloud_store::enabled());
+            assert!(h.app.wizard.is_some());
+            // Retry with explicit session-only access; passwords are cleared after submission.
+            h.click("Credential-store recovery passphrase");
+            h.frame(vec![egui::Event::Text(
+                "fixture recovery phrase only".into(),
+            )]);
+            h.click("Repeat your recovery passphrase");
+            h.frame(vec![egui::Event::Text(
+                "fixture recovery phrase only".into(),
+            )]);
+            h.click("Remember unlock key in the desktop keyring (recommended)");
+            h.click("Enable encrypted storage");
+            h.wait_for("Protection is ready for this session");
+            assert!(crate::cloud_store::unlocked());
+            h.click("Continue to connection");
+            h.wait_for("Continue with Google");
+            assert_eq!(h.app.wizard.as_ref().unwrap().name, "Personal Google Drive");
+            assert_eq!(
+                h.app.wizard.as_ref().unwrap().phase(),
+                crate::onboarding::Phase::Choose
+            );
+            // Visiting again within the session never asks for another passphrase.
+            h.app.credential_guide = true;
+            h.wait_for("Protection is ready");
+            let labels = Harness::labels(&h.frame(vec![]));
+            assert!(
+                !labels
+                    .iter()
+                    .any(|s| s == "Create a unique recovery passphrase · at least 16 characters")
+            );
+        },
+    );
+}
+
+#[test]
+fn cloud_wallet_unlocks_after_restart_without_recovery_input() {
+    const NAME: &str =
+        "gui::workflow_tests::cloud_wallet_unlocks_after_restart_without_recovery_input";
+    isolated(NAME, |root| {
+        crate::cloud_store::configure(root.join("cloud-credentials"));
+        if std::env::var_os("VAULTBOX_TEST_CLOUD_REOPEN").is_some() {
+            assert!(
+                !crate::cloud_store::unlocked(),
+                "New process has no session key"
+            );
+            let mut h = Harness::new(root, egui::vec2(820., 760.));
+            h.app.wizard = Some(crate::onboarding::Wizard::new("google-fixture".into()));
+            h.click("Unlock connection credentials");
+            h.wait_for("Unlocked using your desktop keyring");
+            assert!(crate::cloud_store::unlocked());
+            h.click("Continue to connection");
+            h.wait_for("Continue with Google");
+            // Deliberate locking must not be silently undone by opening the guide.
+            crate::cloud_store::lock();
+            h.click("Unlock connection credentials");
+            h.wait_for("Encrypted · locked");
+            assert!(!crate::cloud_store::unlocked());
+            h.click("Back to connection");
+            return;
+        }
+        // Fixture-only keyring, never the user's wallet.
+        fs::write(
+            root.join("bin/secret-tool"),
+            r#"#!/bin/sh
+case "$1" in
+store) /bin/cat > "$VAULTBOX_UI_ROOT/fake-wallet";;
+lookup) /bin/cat "$VAULTBOX_UI_ROOT/fake-wallet";;
+*) exit 1;;
+esac
+"#,
+        )
+        .unwrap();
+        crate::cloud_store::setup(
+            "fixture recovery phrase only",
+            true,
+            None,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", NAME, "--nocapture"])
+            .env("VAULTBOX_TEST_CLOUD_REOPEN", "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    });
+}

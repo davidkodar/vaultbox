@@ -215,12 +215,14 @@ reinstalling; each path links to the relevant tools.
 You can skip it and reopen it from the sidebar whenever you need it. The guide
 does not mark a connection or backup as verified just because you opened a page.
 
-1. Open **Settings → Credentials**, create a unique recovery passphrase, and save
-   it in a separate password manager. Choose whether to copy existing rclone
-   connections and remember the unlock key in your desktop keyring.
-2. Use **Add storage** to connect an account, or **Manage providers** to work with
-   existing profiles. The initial defaults describe a Hetzner setup; they do not
-   create an account or initialize remote storage.
+1. Use **Add storage** and choose your provider. Before the first sign-in,
+   **Set up protection** guides you through protecting locally saved connection
+   credentials without losing your selected provider.
+2. Save the new recovery passphrase in a separate password manager. Remembering
+   the unlock key in your desktop keyring is recommended, so an available wallet
+   can unlock future sessions. Continue to provider sign-in afterward. Existing
+   profiles can be managed separately; default settings do not create accounts
+   or initialize remote storage.
 3. Check **Connection & security** and resolve missing tools or credentials.
 4. Use **Files** for the connected remote. Create a separate encrypted workflow
    with **Set up encryption**, or configure an existing crypt/restic workflow.

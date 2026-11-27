@@ -97,7 +97,7 @@ fn introduction(ui: &mut egui::Ui, wizard: &mut Wizard) {
     if !crate::cloud_store::enabled() {
         ui.colored_label(
             ui.visuals().warn_fg_color,
-            "First enable encrypted storage in Settings / Credentials. New connections require it.",
+            "Before signing in, set up protection for connection credentials saved on this computer. Your selected provider stays here while you do this.",
         );
     }
     card(ui, |ui| {
@@ -285,7 +285,7 @@ pub fn show(ctx: &egui::Context, wizard: &mut Wizard, can_add: bool) -> Outcome 
                 });
                 ui.add_space(8.);
             }
-            egui::ScrollArea::vertical().id_salt("connection-content").max_height((ctx.screen_rect().height()-200.).clamp(180.,700.)).show(ui,|ui| {
+            egui::ScrollArea::vertical().id_salt("connection-content").max_height((ctx.screen_rect().height()-360.).clamp(120.,560.)).show(ui,|ui| {
                 match phase {
                     Phase::Choose=>introduction(ui,wizard),
                     Phase::Configure=>question(ui,wizard),
@@ -315,11 +315,19 @@ pub fn show(ctx: &egui::Context, wizard: &mut Wizard, can_add: bool) -> Outcome 
             });
             ui.separator();
             ui.horizontal_wrapped(|ui| {
-                if (!crate::cloud_store::enabled() || crate::cloud_store::waiting()) && ui.button("Credential protection settings").clicked(){result.protection=true;}
+
                 let provider=PROVIDERS[wizard.provider];
+                if phase != Phase::Choose && crate::cloud_store::waiting() && !wizard.busy() && ui.button("Unlock connection credentials").clicked(){result.protection=true;}
                 if phase==Phase::Choose {
-                    let label=if provider.oauth(){format!("Continue with {}",match provider.backend {"drive"=>"Google","onedrive"=>"Microsoft",_=>"Dropbox"})}else{"Continue setup".into()};
-                    if ui.add_enabled(crate::cloud_store::enabled() && (provider.backend!="iclouddrive" || wizard.icloud_consent),egui::Button::new(RichText::new(label).strong()).min_size(egui::vec2(180.,36.))).clicked() && let Err(error)=wizard.begin(){wizard.error=Some(format!("{error:#}"));}
+                    let needs_setup = !crate::cloud_store::enabled();
+                    let needs_unlock = !needs_setup && !crate::cloud_store::unlocked();
+                    let label = if needs_setup { "Set up protection".into() } else if needs_unlock { "Unlock connection credentials".into() } else if provider.oauth(){format!("Continue with {}",match provider.backend {"drive"=>"Google","onedrive"=>"Microsoft",_=>"Dropbox"})}else{"Continue setup".into()};
+                    let allowed = needs_setup || needs_unlock || provider.backend!="iclouddrive" || wizard.icloud_consent;
+                    if ui.add_enabled(allowed,egui::Button::new(RichText::new(label).strong()).min_size(egui::vec2(180.,36.))).clicked() {
+                        if needs_setup || needs_unlock {result.protection=true;}
+                        else if let Err(error)=wizard.begin(){wizard.error=Some(format!("{error:#}"));}
+                    }
+                    if !allowed { ui.label("Review and accept the iCloud sign-in method above to continue."); }
                     if !wizard.renewal && ui.button("Import existing").clicked(){result.import=true;}
                 }
                 if ui.add_enabled(!wizard.saving(),egui::Button::new(if phase==Phase::Saved { if wizard.renewal { "Done" } else { "Close without adding" } }else{"Cancel setup"})).clicked(){result.close=true;}
@@ -334,6 +342,38 @@ pub fn show(ctx: &egui::Context, wizard: &mut Wizard, can_add: bool) -> Outcome 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn first_connection_action_stays_visible_without_scrolling() {
+        for size in [egui::vec2(1100., 940.), egui::vec2(800., 700.)] {
+            let ctx = egui::Context::default();
+            let mut wizard = Wizard::new("test-connection".into());
+            let mut visible = false;
+            for _ in 0..5 {
+                let output = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        show(ctx, &mut wizard, true);
+                    },
+                );
+                visible = output.shapes.iter().any(|shape| {
+                    if let egui::epaint::Shape::Text(text) = &shape.shape {
+                        let bounds = egui::Rect::from_min_size(text.pos, text.galley.size());
+                        text.galley.text() == "Set up protection"
+                            && shape.clip_rect.contains_rect(bounds)
+                            && egui::Rect::from_min_size(egui::Pos2::ZERO, size)
+                                .contains_rect(bounds)
+                    } else {
+                        false
+                    }
+                });
+            }
+            assert!(visible, "The setup action must be visible at {size:?}");
+        }
+    }
+
     #[test]
     fn provider_choices_render_at_desktop_and_compact_sizes() {
         for size in [egui::vec2(1200., 900.), egui::vec2(800., 700.)] {

@@ -396,7 +396,12 @@ B2. The wizard uses rclone's [structured configuration protocol](https://rclone.
 for provider-specific questions, browser OAuth, drive selection and two-factor
 prompts. Availability depends on the installed rclone backend/version.
 
-First enable **Settings → Credentials**. Account setup is staged in an encrypted
+Before the first sign-in, choose **Set up protection** in the connection wizard.
+The guided step keeps your selected provider and explains the recovery passphrase
+and desktop-keyring option. Continue back to the connection when protection is ready.
+Existing locked stores offer **Unlock connection credentials** instead of a disabled
+sign-in button. Getting started also opens this guide; Settings → Credentials remains
+available for ongoing management. Account setup is staged in an encrypted
 configuration inside a mode-0700 temporary directory. Rclone's configuration
 API is exposed only on a private mode-0600 Unix socket, never a TCP listener.
 Credentials and continuation state are sent in HTTP request bodies over that
@@ -761,7 +766,8 @@ non-UTF-8 bytes instead of silently changing backup sources.
 
 ## Protect cloud credentials
 
-Open **Settings → Credentials** and create a unique recovery passphrase (at least
+Use the guided **Set up protection** step when adding your first cloud account,
+or open **Settings → Credentials**. Create a unique recovery passphrase (at least
 16 characters; a long randomly generated passphrase is preferable). Save it in
 another password manager and confirm your recovery copy. This is a new local
 unlock secret, not your Apple Account password or restic backup password.
@@ -772,9 +778,14 @@ so their references remain intact. The copy is encrypted and verified before it
 becomes active. Keep `rclone.conf` and `store.json` from the displayed credential
 folder together in backups; keep the recovery passphrase separately.
 
-**Remember unlock key in the desktop keyring** enables future automatic unlocks
+**Remember unlock key in the desktop keyring (recommended)** is selected for new
+setup and enables future automatic unlocks
 when the desktop wallet is available. Otherwise, enter the recovery passphrase
-once per Vaultbox session. If a wallet is unavailable, setup fails rather than
+once per Vaultbox session, not for every file action or account. Closing the window
+into the background keeps the session unlocked. Your desktop may ask to unlock
+its wallet; manual locking, losing the saved key or reinstalling can require the
+recovery passphrase again. Opening the guide does not undo a deliberate lock.
+If a wallet is unavailable, setup fails rather than
 saving weaker credentials; retry without remembering to use session-only access.
 **Lock cloud credentials** clears Vaultbox's cached key and holds cloud jobs.
 Use **Unlock cloud credentials** to resume. Independent mounts already running

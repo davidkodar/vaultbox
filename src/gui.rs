@@ -526,6 +526,7 @@ pub(crate) struct Gui {
     backup_focus_sources: bool,
     settings_section: usize,
     cloud_credentials: crate::cloud_store_ui::Panel,
+    credential_guide: bool,
     activity_section: usize,
     show_output: bool,
     security_detail: Option<SecuritySection>,
@@ -847,6 +848,7 @@ impl Gui {
             backup_focus_sources: false,
             settings_section: 0,
             cloud_credentials: Default::default(),
+            credential_guide: false,
             activity_section: 0,
             show_output: false,
             security_detail: None,
@@ -2366,8 +2368,8 @@ impl Gui {
                 }
             }
             Some(GuideAction::Credentials) => {
-                self.page = 6;
-                self.settings_section = 5;
+                self.cloud_credentials.prepare_guided(ui.ctx());
+                self.credential_guide = true;
             }
             Some(GuideAction::Connect) => self.new_provider(),
             Some(GuideAction::Import) => self.import_provider(),
@@ -3263,7 +3265,8 @@ fn mount_label(m: Option<bool>) -> &'static str {
 }
 impl Gui {
     fn has_open_setup(&self) -> bool {
-        (self.backup_review.is_some() || self.computer_recovery.is_some())
+        self.credential_guide
+            || (self.backup_review.is_some() || self.computer_recovery.is_some())
             || self.workbench.has_drafts()
             || self.editor.is_some()
             || self.wizard.is_some()
@@ -3402,6 +3405,7 @@ impl Gui {
                 || self.wizard.is_some()
                 || self.provision.is_some()
                 || self.mount_setup.is_some()
+                || self.credential_guide
                 || self.cloud_credentials.busy(),
         );
         self.workbench
@@ -3413,6 +3417,7 @@ impl Gui {
                 || self.pending.is_some()
                 || (self.backup_review.is_some() || self.computer_recovery.is_some())
                 || self.quit
+                || self.credential_guide
                 || self.cloud_credentials.busy(),
         );
         self.entries.extend(self.workbench.completed());
@@ -3996,15 +4001,71 @@ pub fn startup_error(message: String) -> Result<()> {
 }
 
 impl Gui {
+    fn credential_guide_ui(&mut self, ctx: &egui::Context) {
+        let idle = !self.workbench.running()
+            && self.legacy_permit.is_none()
+            && !self.wizard.as_ref().is_some_and(|w| w.busy());
+        crate::dialog::window(ctx, "Protect your cloud connections")
+            .default_width(640.)
+            .show(ctx, |ui| {
+                if let Some(wizard) = &self.wizard {
+                    ui.strong(format!("Connecting {}", wizard.name));
+                    ui.label(
+                        "Your provider and account details are kept while you complete this step.",
+                    );
+                    ui.add_space(8.);
+                }
+                self.cloud_credentials.show_guided(ui, idle);
+                ui.separator();
+                let ready = crate::cloud_store::unlocked() && !self.cloud_credentials.busy();
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .add_enabled(
+                            ready,
+                            egui::Button::new(if self.wizard.is_some() {
+                                "Continue to connection"
+                            } else {
+                                "Connect storage"
+                            }),
+                        )
+                        .clicked()
+                    {
+                        self.credential_guide = false;
+                        if self.wizard.is_none() {
+                            self.new_provider();
+                        }
+                    }
+                    if ui
+                        .add_enabled(
+                            !self.cloud_credentials.busy(),
+                            egui::Button::new(if self.wizard.is_some() {
+                                "Back to connection"
+                            } else {
+                                "Back to getting started"
+                            }),
+                        )
+                        .clicked()
+                    {
+                        self.credential_guide = false;
+                        self.cloud_credentials.clear_input();
+                    }
+                });
+            });
+    }
+
     fn wizard_ui(&mut self, ctx: &egui::Context) {
+        if self.credential_guide {
+            self.credential_guide_ui(ctx);
+            return;
+        }
         let Some(mut wizard) = self.wizard.take() else {
             return;
         };
         let outcome = crate::connection_ui::show(ctx, &mut wizard, self.legacy_permit.is_none());
         if outcome.protection {
-            wizard.cancel();
-            self.page = 6;
-            self.settings_section = 5;
+            self.cloud_credentials.prepare_guided(ctx);
+            self.credential_guide = true;
+            self.wizard = Some(wizard);
             return;
         }
         if outcome.import {
@@ -4057,6 +4118,8 @@ impl Gui {
         }
         if !outcome.close {
             self.wizard = Some(wizard);
+        } else {
+            wizard.cancel();
         }
     }
 }
