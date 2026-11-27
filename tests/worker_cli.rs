@@ -1,0 +1,334 @@
+//! Real worker processes with isolated HOME/runtime and fail-closed fake tools.
+use serde_json::{Value, json};
+use std::{
+    fs,
+    io::{Read, Write},
+    os::unix::{fs::PermissionsExt, net::UnixStream},
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    time::{Duration, Instant},
+};
+use vaultbox::Config;
+
+struct ChildGuard(Child);
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if self.0.try_wait().ok().flatten().is_some() {
+            return;
+        }
+        unsafe {
+            libc::kill(self.0.id() as i32, libc::SIGTERM);
+        }
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while self.0.try_wait().ok().flatten().is_none() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+struct Fixture {
+    dir: tempfile::TempDir,
+    config: PathBuf,
+}
+impl Fixture {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for name in ["bin", "runtime", "state/vaultbox", "source", "config"] {
+            fs::create_dir_all(root.join(name)).unwrap();
+        }
+        fs::set_permissions(root.join("runtime"), fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(root.join("password"), "fixture-secret\n").unwrap();
+        fs::set_permissions(root.join("password"), fs::Permissions::from_mode(0o600)).unwrap();
+        fs::write(root.join("excludes"), "").unwrap();
+        let mut config = Config::defaults(root);
+        config.vault_enabled = false;
+        config.name = "Fixture storage".into();
+        config.repository = root.join("repository").display().to_string();
+        config.password_file = Some(root.join("password"));
+        config.excludes = root.join("excludes");
+        config.folders = vec![root.join("source")];
+        let path = root.join("profile.toml");
+        fs::write(&path, toml::to_string(&config).unwrap()).unwrap();
+        fs::write(root.join("state/vaultbox/plans.json"), serde_json::to_vec(&json!({"version":1,"items":[{
+            "id":"fixture-plan","name":"Daily fixture","provider_id":"provider-1","config":config,"folders":[root.join("source")],
+            "interval_hours":24,"enabled":true,"next_due":1,"retention":{"last":5,"daily":7,"weekly":4,"monthly":12}
+        }]})).unwrap()).unwrap();
+        let restic = r#"#!/bin/sh
+case " $* " in
+ *" backup "*)
+  [ "$RESTIC_PASSWORD" = 'fixture-secret' ] || exit 12
+  [ -z "$RESTIC_PASSWORD_COMMAND" ] || exit 92
+  printf 'run\n' >> "$HOME/runs"
+  printf '%s\n' "$@" > "$HOME/arguments"
+  echo '{"message_type":"status","bytes_done":50,"total_bytes":100,"files_done":1,"total_files":2,"current_files":["source/file"]}'
+  printf 'started' > "$HOME/started"
+  n=0
+  while [ ! -f "$HOME/finish" ]; do n=$((n+1)); [ "$n" -lt 1500 ] || exit 93; /bin/sleep 0.01; done
+  echo '{"message_type":"summary","snapshot_id":"fixture-snapshot","total_files_processed":2,"total_bytes_processed":100}'
+  exit 0;;
+ *) exit 94;;
+esac
+"#;
+        fs::write(root.join("bin/restic"), restic).unwrap();
+        fs::set_permissions(root.join("bin/restic"), fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(
+            root.join("bin/secret-tool"),
+            "#!/bin/sh\nprintf unexpected > \"$HOME/keyring-used\"\nexit 1\n",
+        )
+        .unwrap();
+        fs::set_permissions(
+            root.join("bin/secret-tool"),
+            fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+        Self { dir, config: path }
+    }
+    fn root(&self) -> &Path {
+        self.dir.path()
+    }
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_vaultbox"));
+        command
+            .env_clear()
+            .env("HOME", self.root())
+            .env("PATH", self.root().join("bin"))
+            .env("XDG_RUNTIME_DIR", self.root().join("runtime"))
+            .env("XDG_STATE_HOME", self.root().join("state"))
+            .env("XDG_CONFIG_HOME", self.root().join("config"))
+            .env("RESTIC_PASSWORD", "inherited-must-not-win")
+            .env("RESTIC_PASSWORD_COMMAND", "must-not-execute")
+            .arg("--config")
+            .arg(&self.config)
+            .args(args);
+        command
+    }
+    fn start(&self) -> ChildGuard {
+        ChildGuard(
+            self.command(&["worker", "run"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::from(
+                    fs::File::create(self.root().join("worker.log")).unwrap(),
+                ))
+                .spawn()
+                .unwrap(),
+        )
+    }
+    fn status(&self) -> Option<Value> {
+        let out = self
+            .command(&["worker", "status", "--json"])
+            .output()
+            .unwrap();
+        out.status
+            .success()
+            .then(|| serde_json::from_slice(&out.stdout).unwrap())
+    }
+    fn wait(&self, predicate: impl Fn(&Value) -> bool) -> Value {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            if let Some(status) = self.status()
+                && predicate(&status)
+            {
+                return status;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "Worker did not reach expected state: {}",
+                fs::read_to_string(self.root().join("worker.log")).unwrap_or_default()
+            );
+            std::thread::sleep(Duration::from_millis(30));
+        }
+    }
+    fn control(&self, command: &str) {
+        let out = self.command(&["worker", command]).output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    fn stopped(&self, child: &mut ChildGuard) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(status) = child.0.try_wait().unwrap() {
+                assert!(status.success());
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!self.root().join("runtime/vaultbox-worker.sock").exists());
+    }
+}
+
+#[test]
+fn headless_worker_owns_queue_streams_progress_and_drains_without_duplicate_runs() {
+    let fixture = Fixture::new();
+    let mut worker = fixture.start();
+    let status = fixture
+        .wait(|s| s["jobs"][0]["state"] == "Running" && s["jobs"][0]["progress"]["bytes"] == 50);
+    assert!(
+        !serde_json::to_string(&status)
+            .unwrap()
+            .contains("fixture-secret")
+    );
+    assert!(
+        !fixture
+            .command(&["worker", "run"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    // A disconnected/malformed client cannot stop a backup or take its queue lock.
+    let mut stream =
+        UnixStream::connect(fixture.root().join("runtime/vaultbox-worker.sock")).unwrap();
+    stream.write_all(&100u32.to_be_bytes()).unwrap();
+    drop(stream);
+    fixture.control("pause");
+    fixture.wait(|s| s["paused"] == true);
+    fixture.control("resume");
+    fixture.wait(|s| s["paused"] == false);
+    fixture.control("stop");
+    fixture.wait(|s| s["stopping"] == true && s["jobs"][0]["state"] == "Running");
+    fs::write(fixture.root().join("finish"), "done").unwrap();
+    fixture.stopped(&mut worker);
+    let journal = fs::read_to_string(fixture.root().join("state/vaultbox/jobs.json")).unwrap();
+    assert!(!journal.contains("fixture-secret"));
+    let journal: Value = serde_json::from_str(&journal).unwrap();
+    assert_eq!(journal["jobs"][0]["state"], "Succeeded");
+    assert_eq!(
+        fs::read_to_string(fixture.root().join("runs")).unwrap(),
+        "run\n"
+    );
+    assert!(!fixture.root().join("keyring-used").exists());
+    // Restart owns the same journal and does not replay the completed run.
+    let mut again = fixture.start();
+    fixture.wait(|s| s["jobs"][0]["state"] == "Succeeded");
+    fixture.control("stop");
+    fixture.stopped(&mut again);
+    assert_eq!(
+        fs::read_to_string(fixture.root().join("runs")).unwrap(),
+        "run\n"
+    );
+}
+
+#[test]
+fn insecure_password_file_holds_due_time_and_wrong_instance_cannot_mutate_worker() {
+    let fixture = Fixture::new();
+    fs::set_permissions(
+        fixture.root().join("password"),
+        fs::Permissions::from_mode(0o644),
+    )
+    .unwrap();
+    let mut worker = fixture.start();
+    fixture.wait(|s| {
+        s["plans"][0]["detail"]
+            .as_str()
+            .is_some_and(|s| s.contains("0600"))
+    });
+    assert!(!fixture.root().join("started").exists());
+    let plans: Value = serde_json::from_slice(
+        &fs::read(fixture.root().join("state/vaultbox/plans.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(plans["items"][0]["next_due"], 1);
+    let mut stream =
+        UnixStream::connect(fixture.root().join("runtime/vaultbox-worker.sock")).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let message = serde_json::to_vec(&json!({"version":1,"config":fixture.config,"instance":"stale-instance","command":{"Pause":true}})).unwrap();
+    stream
+        .write_all(&(message.len() as u32).to_be_bytes())
+        .unwrap();
+    stream.write_all(&message).unwrap();
+    let mut header = [0; 4];
+    stream.read_exact(&mut header).unwrap();
+    let mut bytes = vec![0; u32::from_be_bytes(header) as usize];
+    stream.read_exact(&mut bytes).unwrap();
+    let reply: Value = serde_json::from_slice(&bytes).unwrap();
+    assert!(reply["error"].is_string());
+    assert_eq!(reply["snapshot"]["paused"], false);
+    fixture.control("stop");
+    fixture.stopped(&mut worker);
+}
+
+#[test]
+fn explicit_cancellation_records_result_before_worker_exit() {
+    let fixture = Fixture::new();
+    let mut worker = fixture.start();
+    fixture.wait(|s| s["jobs"][0]["state"] == "Running");
+    fixture.control("cancel-and-stop");
+    fixture.stopped(&mut worker);
+    let journal: Value =
+        serde_json::from_slice(&fs::read(fixture.root().join("state/vaultbox/jobs.json")).unwrap())
+            .unwrap();
+    assert_eq!(journal["jobs"][0]["state"], "Cancelled");
+    assert!(journal["jobs"][0]["finished"].is_number());
+}
+
+#[test]
+fn termination_signal_cancels_and_persists_before_exit() {
+    let fixture = Fixture::new();
+    let mut worker = fixture.start();
+    fixture.wait(|s| s["jobs"][0]["state"] == "Running");
+    unsafe {
+        libc::kill(worker.0.id() as i32, libc::SIGTERM);
+    }
+    fixture.stopped(&mut worker);
+    let journal: Value =
+        serde_json::from_slice(&fs::read(fixture.root().join("state/vaultbox/jobs.json")).unwrap())
+            .unwrap();
+    assert_eq!(journal["jobs"][0]["state"], "Cancelled");
+}
+
+#[test]
+fn interrupted_run_is_not_replayed_and_logout_support_is_not_assumed() {
+    let fixture = Fixture::new();
+    let mut worker = fixture.start();
+    fixture.wait(|s| s["jobs"][0]["state"] == "Running");
+    // Kill only this fixture's worker. Let the fake storage command exit so it
+    // cannot outlive the test. Its result remains unknown to the next owner.
+    worker.0.kill().unwrap();
+    worker.0.wait().unwrap();
+    fs::write(fixture.root().join("finish"), "done").unwrap();
+    let mut restarted = fixture.start();
+    fixture.wait(|s| {
+        s["jobs"][0]["state"] == "Interrupted"
+            && s["plans"][0]["detail"]
+                .as_str()
+                .is_some_and(|s| s.contains("interrupted"))
+    });
+    assert_eq!(
+        fs::read_to_string(fixture.root().join("runs")).unwrap(),
+        "run\n"
+    );
+    fixture.control("stop");
+    fixture.stopped(&mut restarted);
+}
+
+#[test]
+fn sftp_worker_forces_batch_authentication_and_verified_host_keys() {
+    let fixture = Fixture::new();
+    let mut config: Config = toml::from_str(&fs::read_to_string(&fixture.config).unwrap()).unwrap();
+    config.repository = "sftp:fixture-host:relative/repository".into();
+    fs::write(&fixture.config, toml::to_string(&config).unwrap()).unwrap();
+    let path = fixture.root().join("state/vaultbox/plans.json");
+    let mut plans: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    plans["items"][0]["config"] = serde_json::to_value(config).unwrap();
+    plans["items"][0]["wait_for_network"] = json!(false);
+    fs::write(path, serde_json::to_vec(&plans).unwrap()).unwrap();
+    let mut worker = fixture.start();
+    fixture.wait(|s| s["jobs"][0]["state"] == "Running" && s["jobs"][0]["progress"]["bytes"] == 50);
+    let arguments = fs::read_to_string(fixture.root().join("arguments")).unwrap();
+    assert!(
+        arguments
+            .contains("sftp.args=-oBatchMode=yes -oStrictHostKeyChecking=yes -oConnectTimeout=10")
+    );
+    assert!(!arguments.contains("fixture-secret"));
+    assert!(arguments.contains("sftp:fixture-host:relative/repository"));
+    fixture.control("cancel-and-stop");
+    fixture.stopped(&mut worker);
+}

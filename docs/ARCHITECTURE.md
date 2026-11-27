@@ -23,6 +23,21 @@ Vaultbox does not implement its own encryption or backup format.
 | Desktop | `background.rs`, `startup.rs`, `file_picker.rs`, `file_manager.rs` | Tray/control socket, login startup, portals and file-manager launch |
 | Supporting data | `history.rs`, `capacity.rs`, `tool_checks.rs` | Action history, exact byte counters and executable checks |
 
+## Optional headless execution
+
+`worker.rs` is a second adapter for `job_runtime.rs` and shared schedule dispatch.
+It owns the existing application and journal locks, loads enabled plans, checks
+explicit unattended eligibility, and runs backups without initializing a display
+or wallet. `worker_protocol.rs` carries bounded, same-UID authenticated status and
+lifecycle messages over a private Unix socket. Credentials never cross that seam.
+`worker_ui.rs` is a non-owning monitoring client; it never loads a journal as an
+execution owner or runs storage commands. Its socket polling is off the UI thread.
+
+This preview deliberately blocks the full desktop while the worker owns execution.
+Legacy setup/maintenance actions have not yet migrated to the remote queue, so
+allowing them to run in parallel would defeat the single-owner invariant. See
+[Headless worker](HEADLESS_WORKER.md) for credential limits and lifecycle semantics.
+
 ## Execution and persistence
 
 The native event loop remains alive with no window when background mode is enabled.

@@ -99,3 +99,19 @@ must establish a new session; Vaultbox therefore retains it inside the encrypted
 configuration rather than promising password-free reconnects. Removing a Vaultbox
 profile does not revoke provider access. Existing externally managed rclone
 configurations are not automatically upgraded by installing Vaultbox.
+
+## Headless worker preview
+
+The optional worker currently supports local/SFTP backup plans with explicitly
+configured private password files. It does not export keyring entries or unlock
+encrypted cloud credentials. Files are checked for ownership, private permissions,
+regular-file type, size and a single nonempty line; symlinks are rejected. Private
+password files remain plaintext and readable by same-user malware/root. Passwords
+are passed in process memory/environments, never worker IPC or argv.
+
+Worker control uses a private Unix socket with same-UID peer checks in both directions,
+version/configuration/instance checks, bounded messages and I/O timeouts. It is not a
+security boundary against another process running as the same user. The worker holds
+the existing application and journal locks; the monitoring window cannot mutate
+storage. No systemd service or logout persistence is enabled automatically. See
+[worker limits](docs/HEADLESS_WORKER.md).

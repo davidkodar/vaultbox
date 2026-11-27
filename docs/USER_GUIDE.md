@@ -247,6 +247,12 @@ uploads complete before stopping its mount service.
 
 ## Background operation and tray
 
+The normal desktop workflow below remains the default. An optional
+[headless worker preview](HEADLESS_WORKER.md) can run saved local/SFTP plans with
+explicit private password files and a separate live monitoring window. It installs
+no service and enables no after-logout behavior automatically. Stop that worker
+before returning to the full app for configuration, browsing or maintenance.
+
 By default, closing the window keeps Vaultbox running: scheduled backups,
 transfers and the queue retain their process and state. The native Wayland/X11
 event loop stays alive without a window. Reopening from the launcher reuses the

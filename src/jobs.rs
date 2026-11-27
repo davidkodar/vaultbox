@@ -314,7 +314,7 @@ impl Job {
         self.state == State::Interrupted && !self.recovery_reviewed && !self.task.read_only()
     }
 }
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Progress {
     pub phase: Option<String>,
     pub bytes: u64,

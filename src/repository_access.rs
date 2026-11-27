@@ -105,6 +105,7 @@ pub fn command(config: &Config, password: &str) -> Command {
         config.password_file = None;
     }
     let mut command = config.restic();
+    crate::worker::constrain(&mut command, &config);
     if !password.is_empty() {
         command
             .env_remove("RESTIC_PASSWORD_FILE")

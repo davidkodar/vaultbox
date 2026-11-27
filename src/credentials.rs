@@ -41,6 +41,14 @@ pub struct Credentials {
     path: PathBuf,
 }
 impl Credentials {
+    /// Headless execution must never load remembered desktop-wallet references.
+    pub fn ephemeral() -> Self {
+        Self {
+            state: Arc::new(Mutex::new(State::default())),
+            path: PathBuf::new(),
+        }
+    }
+
     pub fn new(path: PathBuf) -> Self {
         let mut state = State::default();
         match std::fs::read_to_string(&path) {

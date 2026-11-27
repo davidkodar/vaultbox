@@ -196,19 +196,42 @@ pub fn dispatch_due(
             continue;
         }
         let profile = profile.expect("Ready requires matching provider");
-        // The durable queued job is the dispatch intent. Never advance the plan
-        // until that intent exists. A crash between these writes leaves a visible
-        // interrupted job and the existing recovery hold prevents automatic replay.
-        if !jobs.enqueue_source(profile, plan.task(), true) {
-            return Ok(()); // Journal failure blocks further dispatch.
-        }
-        plans.items[index].advance(now);
-        if let Err(error) = plans.save(path) {
-            plans.items[index].next_due = plan.next_due;
-            return Err(error).context("Backup queued, but its next due time could not be saved. Reload plans before scheduling resumes");
+        if !dispatch_plan(plans, index, path, profile, jobs, now)? {
+            break;
         }
     }
     Ok(())
+}
+
+/// Commit one already-reviewed due plan through the shared durable dispatch protocol.
+pub fn dispatch_plan(
+    plans: &mut Plans,
+    index: usize,
+    path: &Path,
+    profile: &Profile,
+    jobs: &mut Runtime,
+    now: u64,
+) -> Result<bool> {
+    let plan = plans
+        .items
+        .get(index)
+        .context("Backup plan disappeared")?
+        .clone();
+    anyhow::ensure!(
+        plan.provider_id == profile.id && plan.config == profile.config,
+        "Provider changed before dispatch"
+    );
+    // Persist queue intent first. A crash before the due-time write leaves an
+    // interrupted job and recovery hold, never an automatically replayed backup.
+    if !jobs.enqueue_source(profile, plan.task(), true) {
+        return Ok(false);
+    }
+    plans.items[index].advance(now);
+    if let Err(error) = plans.save(path) {
+        plans.items[index].next_due = plan.next_due;
+        return Err(error).context("Backup queued, but its next due time could not be saved. Reload plans before scheduling resumes");
+    }
+    Ok(true)
 }
 
 #[cfg(test)]

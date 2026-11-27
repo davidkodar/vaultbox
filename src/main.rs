@@ -54,6 +54,9 @@ mod tool_checks;
 mod update_status;
 mod user_directories;
 mod workbench;
+mod worker;
+mod worker_protocol;
+mod worker_ui;
 use anyhow::{Context, Result, bail, ensure};
 use std::{
     env, fs,
@@ -383,13 +386,72 @@ fn main() -> Result<()> {
     }
     if args.first().is_some_and(|s| s == "--help" || s == "help") {
         println!(
-            "vaultbox [--config PATH] [open | tui | status [--json] | config-example | backup PATH...]\nNo command opens the native GUI. Paths in config must be absolute."
+            "vaultbox [--config PATH] [open | tui | status [--json] | config-example | backup PATH...]\nNo command opens the native GUI. Paths in config must be absolute.\nOptional worker preview: worker run | status [--json] | pause | resume | stop | cancel-and-stop"
         );
         return Ok(());
     }
     if args.first().is_some_and(|s| s == "config-example") {
         print!("{}", toml::to_string_pretty(&Config::defaults(&home))?);
         return Ok(());
+    }
+    config_path = std::path::absolute(&config_path)?;
+    let worker_run =
+        args.first().is_some_and(|s| s == "worker") && args.get(1).is_some_and(|s| s == "run");
+    if args.first().is_some_and(|s| s == "worker") && !worker_run {
+        let subcommand = args.get(1).map(String::as_str).unwrap_or("status");
+        ensure!(
+            args.len() <= 2 || (subcommand == "status" && args.len() == 3 && args[2] == "--json"),
+            "Usage: worker run | status [--json] | pause | resume | stop | cancel-and-stop"
+        );
+        let command = match subcommand {
+            "status" => worker_protocol::Command::Status,
+            "pause" => worker_protocol::Command::Pause(true),
+            "resume" => worker_protocol::Command::Pause(false),
+            "stop" => worker_protocol::Command::Stop {
+                cancel_running: false,
+            },
+            "cancel-and-stop" => worker_protocol::Command::Stop {
+                cancel_running: true,
+            },
+            _ => bail!("Unknown worker command"),
+        };
+        let initial =
+            worker_protocol::request(&config_path, worker_protocol::Command::Status, None)?;
+        let snapshot = if matches!(command, worker_protocol::Command::Status) {
+            initial
+        } else {
+            worker_protocol::request(&config_path, command, Some(&initial.instance))?
+        };
+        if args.get(2).is_some_and(|s| s == "--json") {
+            println!("{}", serde_json::to_string_pretty(&snapshot)?);
+        } else {
+            println!(
+                "Worker: {}",
+                if snapshot.stopping {
+                    "finishing and stopping"
+                } else if snapshot.paused {
+                    "schedules paused"
+                } else {
+                    "running"
+                }
+            );
+            if let Some(error) = snapshot.error {
+                println!("Needs attention: {error}");
+            }
+            for plan in snapshot.plans {
+                println!(
+                    "{} / {}: {}\n  {}",
+                    plan.provider, plan.name, plan.state, plan.detail
+                );
+            }
+            for job in snapshot.jobs.iter().take(10) {
+                println!("{} / {}: {}", job.provider, job.id, job.state.label());
+            }
+        }
+        return Ok(());
+    }
+    if worker_run {
+        ensure!(args.len() == 2, "Usage: vaultbox worker run");
     }
     if let Some(command @ ("quit" | "pause" | "resume" | "hide")) = args.first().map(String::as_str)
     {
@@ -425,6 +487,17 @@ fn main() -> Result<()> {
             if background_mode {
                 return Ok(());
             }
+            if let Ok(snapshot) =
+                worker_protocol::request(&config_path, worker_protocol::Command::Status, None)
+            {
+                let settings = vaultbox::catalog::Catalog::load(
+                    &config_path.with_extension("app.toml"),
+                    config.clone(),
+                )
+                .map(|(catalog, _)| catalog.settings)
+                .unwrap_or_default();
+                return worker_ui::launch(snapshot, settings);
+            }
             let command = format!("open {}", args.get(1).map(String::as_str).unwrap_or(""));
             for _ in 0..15 {
                 if background::forward(&command).is_ok() {
@@ -439,6 +512,9 @@ fn main() -> Result<()> {
         return Err(anyhow::anyhow!(
             "Another Vaultbox instance may be active: {e}"
         ));
+    }
+    if worker_run {
+        return worker::run(&home, config_path);
     }
     if wants_gui || background_mode {
         return gui::launch(

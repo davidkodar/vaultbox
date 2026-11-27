@@ -168,6 +168,10 @@ not the entire backup. See [Computer recovery](docs/COMPUTER_RECOVERY.md).
 - Atomic local installation with a previous-executable rollback and a restart-needed
   notice when the installed executable changes; active jobs are not stopped.
 - CLI/TUI access, including status reporting and backups through the shared job runtime.
+- Optional [headless worker preview](docs/HEADLESS_WORKER.md) for saved local/SFTP
+  backup plans using explicit private password files, with live GUI monitoring,
+  pause/resume and safe stop/cancel controls. No service or logout persistence is
+  enabled automatically; the normal desktop workflow remains the default.
 
 **Status:** an early desktop application, not a production-proven backup product.
 Local workflows have integration and native GUI coverage. Real Google/Microsoft/Apple
