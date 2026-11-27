@@ -749,6 +749,22 @@ fn recovered_settings_compare_apply_and_undo_through_real_controls() {
             assert!(plan.transaction().join("manifest.json").is_file());
             h.click("Refresh recovery copies");
             h.wait_for("Undone · copies retained");
+            // Refresh retains the previous inventory while its worker runs.
+            // Seeing an old row does not mean the review controls are enabled.
+            let deadline = Instant::now() + Duration::from_secs(8);
+            loop {
+                let labels = Harness::labels(&h.frame(vec![]));
+                if !h.app.workbench.active()
+                    && !labels.iter().any(|s| s.contains("Reading local receipts"))
+                {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "Recovery-copy refresh did not finish"
+                );
+                thread::sleep(Duration::from_millis(10));
+            }
             h.click("Review deleting copies…");
             h.click("Delete undo copies");
             assert!(
@@ -1046,8 +1062,12 @@ fn cloud_protection_setup_preserves_the_selected_connection() {
                 assert!(Instant::now() < deadline);
                 thread::sleep(Duration::from_millis(10));
             }
-            h.wait_for("Desktop keyring");
+            // The helper can exit before or after stdin is written, producing
+            // different valid diagnostics. Assert the rendered failure guidance
+            // and fail-closed state instead of one timing-dependent message.
+            h.wait_for("Vaultbox never falls back to unencrypted storage.");
             assert!(!crate::cloud_store::enabled());
+            assert!(!crate::cloud_store::unlocked());
             assert!(h.app.wizard.is_some());
             // Retry with explicit session-only access; passwords are cleared after submission.
             h.click("Credential-store recovery passphrase");
