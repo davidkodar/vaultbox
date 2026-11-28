@@ -5,6 +5,9 @@ use std::{os::unix::fs::PermissionsExt, path::Path, process::Command};
 
 const RESTIC: &str = r#"#!/bin/sh
 case " $* " in
+  *" diff "*)
+    [ "$RESTIC_PASSWORD" = 'fixture-only-secret' ] || exit 12
+    /bin/cat "$VAULTBOX_UI_ROOT/diff.json"; exit 0;;
   *" restore "*)
     [ "$RESTIC_PASSWORD" = 'fixture-only-secret' ] || exit 12
     while [ "$#" -gt 0 ]; do
@@ -1398,6 +1401,51 @@ esac
                 thread::sleep(Duration::from_millis(10));
             }
             assert!(h.app.status.capacity.is_some());
+        },
+    );
+}
+
+#[test]
+fn snapshot_comparison_selects_removed_file_from_original_snapshot() {
+    isolated(
+        "gui::workflow_tests::snapshot_comparison_selects_removed_file_from_original_snapshot",
+        |root| {
+            let mut h = Harness::new(root, egui::vec2(1440., 1200.));
+            let before = "a".repeat(64);
+            let after = "b".repeat(64);
+            fs::write(root.join("snapshots.json"), serde_json::json!([
+            {"id": &before, "time":"2026-01-01T12:00:00Z","hostname":"fixture-computer","paths":["/Documents"]},
+            {"id": &after, "time":"2026-01-02T12:00:00Z","hostname":"fixture-computer","paths":["/Documents"]}
+        ]).to_string()).unwrap();
+            fs::write(root.join("diff.json"), format!("{}\n{}\n",
+            serde_json::json!({"message_type":"change","path":"/Documents/lost [draft].txt","modifier":"-"}),
+            serde_json::json!({"message_type":"statistics","source_snapshot":before,"target_snapshot":after})
+        )).unwrap();
+            fs::write(root.join("nodes.json"), serde_json::json!({"struct_type":"node","path":"/Documents/lost [draft].txt","type":"file","size":12}).to_string()).unwrap();
+            h.click("Backups");
+            h.click("Load saved backups");
+            h.unlock();
+            h.wait_for("fixture-computer");
+            h.click("What changed between backups?");
+            h.click("Compare snapshots");
+            h.unlock();
+            h.wait_for("1 removed");
+            h.wait_for("/Documents/lost [draft].txt");
+            h.click("Select From snapshot");
+            h.unlock();
+            h.wait_state(crate::jobs::State::Succeeded);
+            let jobs = h.jobs();
+            assert!(jobs.iter().any(|j| matches!(&j.task, crate::jobs::Task::CompareSnapshots { before: a, after: b } if a == &before && b == &after)));
+            assert!(
+                matches!(&jobs.last().unwrap().task, crate::jobs::Task::SnapshotFiles { snapshot, directory } if snapshot == &before && directory == "/Documents")
+            );
+            assert!(
+                !jobs
+                    .iter()
+                    .any(|j| matches!(j.task, crate::jobs::Task::Restore { .. })),
+                "Selecting a version must not start a restore without review"
+            );
+            assert!(!root.join("backup-args").exists());
         },
     );
 }

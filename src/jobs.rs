@@ -94,6 +94,10 @@ pub enum Task {
         destination: String,
         is_dir: bool,
     },
+    CompareSnapshots {
+        before: String,
+        after: String,
+    },
     Snapshots,
     FindBackup {
         query: String,
@@ -131,6 +135,7 @@ impl Task {
             Self::Mkdir { .. } => "Create folder",
             Self::Rename { .. } => "Move or rename",
             Self::Trash { .. } => "Move to Vaultbox trash",
+            Self::CompareSnapshots { .. } => "Compare snapshots",
             Self::Snapshots => "Load snapshots",
             Self::FindBackup { .. } => "Find backed-up files",
             Self::SnapshotFiles { .. } => "Browse snapshot",
@@ -161,6 +166,7 @@ impl Task {
                 | Self::Backup { .. }
                 | Self::Check { .. }
                 | Self::RetentionPreview { .. }
+                | Self::CompareSnapshots { .. }
                 | Self::Snapshots
                 | Self::FindBackup { .. }
                 | Self::SnapshotFiles { .. }
@@ -176,6 +182,7 @@ impl Task {
                 | Self::Check { .. }
                 | Self::Analyze { .. }
                 | Self::List { .. }
+                | Self::CompareSnapshots { .. }
                 | Self::Snapshots
                 | Self::FindBackup { .. }
                 | Self::SnapshotFiles { .. }
@@ -189,6 +196,7 @@ impl Task {
                 | Self::Check { .. }
                 | Self::Analyze { .. }
                 | Self::List { .. }
+                | Self::CompareSnapshots { .. }
                 | Self::Snapshots
                 | Self::FindBackup { .. }
                 | Self::SnapshotFiles { .. }

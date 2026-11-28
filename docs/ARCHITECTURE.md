@@ -162,3 +162,10 @@ with simulated filesystem identities. Checks requiring a systemd user manager an
 the remaining ignored integrations need separate local runs; see
 [Contributing](../CONTRIBUTING.md). CI does not substitute for physical USB, cloud
 sign-in or desktop integration testing on supported distributions.
+
+Snapshot comparison is a read-only, password-aware `CompareSnapshots` job in the
+shared runtime. `snapshot_compare.rs` validates restic JSON-lines results (including
+the terminal summary's exact snapshot IDs), bounds retained rows, and owns picker
+and result state. Workbench only adopts results for the current provider/config and
+selected pair. Selecting a result reuses the snapshot browser and existing reviewed
+restore path. Failed/cancelled requests never become an empty successful comparison.

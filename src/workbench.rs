@@ -294,6 +294,7 @@ struct Browser {
     order: FileOrder,
     visible: Vec<usize>,
     view_key: Option<(String, FileOrder)>,
+    comparison: crate::snapshot_compare::View,
     snapshots: Vec<Snapshot>,
     snapshot_filter: String,
     find_query: String,
@@ -1370,6 +1371,12 @@ impl Workbench {
                                 self.browser.snapshots = snapshots;
                                 self.browser.snapshots_loaded = true;
                                 self.browser.snapshot_view_key = None;
+                            }
+                            Output::Comparison(result)
+                                if job.provider_id == self.browser.provider
+                                    && self.browser.config.as_ref() == Some(&job.config) =>
+                            {
+                                self.browser.comparison.accept(result);
                             }
                             Output::Snapshots(items)
                                 if job.provider_id == self.browser.provider
@@ -2660,6 +2667,41 @@ wait_for_network: true,
         });
     }
 
+    fn compare_snapshots(&mut self, ui: &mut egui::Ui, p: &Profile) {
+        ui.collapsing("What changed between backups?", |ui| {
+            let job = self.runtime.jobs().iter().rev().find(|j| j.provider_id == p.id
+                && j.config == p.config && matches!(j.task, Task::CompareSnapshots { .. })).cloned();
+            let pending = job.as_ref().is_some_and(|j| j.state.unfinished());
+            if let Some(job) = &job {
+                if pending {
+                    ui.label(if job.state == State::Running { "Comparing snapshots…" } else { "Comparison queued or waiting for access. See Activity." });
+                    if ui.button("Cancel comparison").clicked() { self.cancel_job(&job.id); }
+                } else if matches!(job.state, State::Failed | State::Cancelled | State::Interrupted) {
+                    ui.colored_label(ui.visuals().warn_fg_color, "Comparison did not complete. Review Activity or try again. This does not mean there are no changes.");
+                }
+            }
+            let action = self.browser.comparison.show(ui, &self.browser.snapshots, pending);
+            match action {
+                Some(crate::snapshot_compare::Action::Compare { before, after }) => {
+                    if self.enqueue(p, Task::CompareSnapshots { before, after }) {
+                        self.browser.comparison.result = None;
+                    }
+                }
+                Some(crate::snapshot_compare::Action::Select { snapshot, path }) => {
+                    self.browser.snapshot = snapshot.clone();
+                    self.browser.restore_entire = false;
+                    self.browser.selected_paths = vec![path.clone()];
+                    self.browser.snapshot_loaded = false;
+                    self.browser.snapshot_items.clear();
+                    let directory = PathBuf::from(&path).parent().and_then(|p| p.to_str()).unwrap_or("/").to_owned();
+                    self.browser.snapshot_directory = directory.clone();
+                    self.enqueue(p, Task::SnapshotFiles { snapshot, directory });
+                }
+                None => {}
+            }
+        });
+    }
+
     pub fn browse_computer_backups(&mut self, p: &Profile) {
         self.provider(p);
         self.browser.computer_only = true;
@@ -2742,6 +2784,7 @@ wait_for_network: true,
                 ui.label("No computer setup backups were identified in the loaded list. This does not mean your files are missing: check All backups for older or CLI backups, or reconnect another repository.");
             }
         }
+        self.compare_snapshots(ui, p);
         self.restore_test(ui, p);
         ui.weak("Recovery points stored in this repository, including backups made with the restic CLI.");
         ui.collapsing("About browsing and restoring", |ui| {
@@ -4025,6 +4068,13 @@ fn task_summary(ui: &mut egui::Ui, task: &Task) {
         ui.add_space(6.);
     };
     match task {
+        Task::CompareSnapshots { before, after } => {
+            row(ui, "From snapshot", before);
+            row(ui, "To snapshot", after);
+            ui.label(
+                "Read-only comparison of files, folders and metadata. Results remain in memory.",
+            );
+        }
         Task::OpenPackageInstaller { manager, package } => {
             row(ui, "Package manager", manager);
             row(ui, "Package", package);

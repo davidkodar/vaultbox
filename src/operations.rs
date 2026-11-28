@@ -221,6 +221,7 @@ pub enum Output {
         directory: String,
         items: Vec<FileItem>,
     },
+    Comparison(crate::snapshot_compare::Comparison),
     Snapshots(Vec<Snapshot>),
     SnapshotFiles {
         snapshot: String,
@@ -1012,6 +1013,25 @@ pub fn execute(
                 total,
                 snapshots,
             })
+        }
+        Task::CompareSnapshots { before, after } => {
+            ensure!(runtime.config.backup_enabled, "Backups are not configured");
+            validate_snapshot(before)?;
+            validate_snapshot(after)?;
+            ensure!(
+                before.len() == 64 && after.len() == 64 && before != after,
+                "Choose two different full snapshot IDs for comparison"
+            );
+            let text = process::capture(
+                runtime
+                    .restic()
+                    .args(["diff", "--json", "--metadata", before, after]),
+                Duration::from_secs(86400),
+                cancel,
+            )?;
+            Ok(Output::Comparison(
+                crate::snapshot_compare::Comparison::parse(&text, before, after)?,
+            ))
         }
         Task::Snapshots => {
             ensure!(runtime.config.backup_enabled, "Backups are not configured");

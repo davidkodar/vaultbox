@@ -112,6 +112,9 @@ Click any screenshot to view it at full size.
 - Create a reviewed plan from an ordinary existing snapshot, including CLI-created
   backups. Source folders and scheduling are reviewed rather than silently importing
   external cron jobs or systemd timers.
+- **What changed between backups:** compare two snapshots for added, removed, content,
+  metadata and type changes. Filter paths and select either version for reviewed
+  restore; comparison runs read-only in the background without mounting.
 - Filename search across backup snapshots, with literal text matching, version/date
   selection and reviewed restores. Search results remain in memory; no persistent
   filename index is created.

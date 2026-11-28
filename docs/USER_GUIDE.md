@@ -1184,3 +1184,37 @@ source folder that contains its own backup repository.
 Wait for jobs to finish and use your desktop's safe-removal controls before unplugging.
 Physical hot-unplug behavior still needs testing on real USB hardware; the automated
 checks use real local restic repositories and simulated filesystem identities.
+
+## Compare what changed between backups
+
+Open **Backups → Saved backups**, load the repository snapshots, then expand
+**What changed between backups?** Select **From** and **To** snapshots and choose
+**Compare snapshots**. Dates, computer names and IDs identify each choice; the
+source folders appear on hover. By default, the newest loaded snapshot is compared
+with an earlier one from the same computer and source folders when available.
+
+The comparison runs in the background using `restic diff --json --metadata`.
+It needs the repository password, using the existing session/keyring/password-file
+handling. Activity shows queued, waiting, running and failed states and offers
+cancellation. No mount is required and neither snapshot is changed.
+
+Counts include files, directories and other entries. Results distinguish additions,
+removals, content changes, metadata-only changes and type changes. Removed means
+absent from the To snapshot: different source selections or exclusions can also
+explain absence. Different computers or source folders produce a visible warning.
+Restic's suspicious-content flag is shown as **Needs investigation**, not proof of
+successful integrity verification. Comparison does not replace a repository check.
+
+Filter by path or change type. **Select From snapshot** selects the earlier side
+of the comparison; **Select To snapshot** selects the other side. Either continues
+through the existing snapshot browser and reviewed restore to a new destination.
+A removed entry is selectable only from From; an added entry only from To. Selecting
+a version does not itself restore or overwrite anything. You may deliberately
+reverse the selected snapshots; change direction follows From to To.
+
+Up to 10,000 changed entries remain in memory, while counts cover all parsed entries.
+A visible notice identifies truncated lists; filters apply only to retained rows.
+The subprocess output also has a 32 MiB bound: an oversized or incomplete response
+fails explicitly instead of claiming there were no changes. Results are not saved
+as a filename index. Activity retains the selected snapshot IDs and summary counts;
+compare again after restarting to reload detailed paths.

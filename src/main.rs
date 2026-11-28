@@ -46,6 +46,7 @@ mod retention;
 mod scheduling;
 mod security;
 mod service_status;
+mod snapshot_compare;
 mod source_mounts;
 mod startup;
 mod status;

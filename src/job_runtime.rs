@@ -625,6 +625,12 @@ impl Runtime {
                             job.state = State::Succeeded;
                             match &output {
                                 Output::Completed(detail) => job.detail = detail.clone(),
+                                Output::Comparison(result) => {
+                                    job.detail = format!(
+                                        "Comparison complete: {} added, {} removed, {} changed entries. Detailed paths remain in memory; reopen What changed between backups to compare again after restart.",
+                                        result.added, result.removed, result.changed
+                                    );
+                                }
                                 Output::Retention(preview) => {
                                     job.detail = format!("Preview only. {}", preview.description());
                                     job.retention = Some(preview.clone());
