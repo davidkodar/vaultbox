@@ -1,6 +1,7 @@
 mod account;
 mod activity_ui;
 mod background;
+mod backup_browser;
 mod backup_health;
 mod backup_review;
 mod build_info;

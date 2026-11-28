@@ -14,6 +14,7 @@ Vaultbox does not implement its own encryption or backup format.
 | Repository access | `repository_access.rs`, `credentials.rs` | Authentication protocol, password precedence, session scope and keyring storage |
 | Diagnostics | `status.rs` | Read-only collection and categorized checks shared by GUI and CLI |
 | Terminal jobs | `terminal.rs` | Adapter to the shared durable runtime, with signal cancellation |
+| Backup selection | `backup_browser.rs` | Snapshot/folder transitions, restore scope and request identity for rejecting stale results |
 | Path editing | `path_edit.rs` | Lossless text conversion and representation checks |
 | Processes | `storage_process.rs`, `process.rs` | Shared secure launch and child resource lifetime; process groups, bounded output, cancellation, timeouts and password redaction |
 | Providers | `catalog.rs`, `onboarding.rs`, `account.rs`, `rclone_document.rs` | Profiles, private staged rclone setup and supported token renewal |
@@ -217,3 +218,20 @@ the terminal summary's exact snapshot IDs), bounds retained rows, and owns picke
 and result state. Workbench only adopts results for the current provider/config and
 selected pair. Selecting a result reuses the snapshot browser and existing reviewed
 restore path. Failed/cancelled requests never become an empty successful comparison.
+
+## Backup-browser selection
+
+`backup_browser::Selection` owns the selected snapshot, confirmed folder contents
+and restore scope. Rendering reads its state; snapshot browsing, filename-search
+results and comparison results use the same transition methods. Navigation is
+recorded only after its job is accepted, so a rejected enqueue preserves the
+current selection. Moving between folders preserves selected paths; changing
+snapshots clears them and the whole-snapshot flag.
+
+Folder completion must match the exact job ID, snapshot and requested directory.
+Until then, previously confirmed contents remain visible as such. Snapshot lists,
+filename searches and comparisons also track request IDs, preventing older results
+from replacing newer ones. Provider/configuration changes reconstruct the owner;
+session locking resets it and clears loaded backup metadata. Returning to the same
+provider cannot make a pre-reset request current again. Filtering loaded snapshots
+does not silently change the selected recovery point.

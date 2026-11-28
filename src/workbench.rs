@@ -295,6 +295,7 @@ struct Browser {
     visible: Vec<usize>,
     view_key: Option<(String, FileOrder)>,
     comparison: crate::snapshot_compare::View,
+    backup: crate::backup_browser::Selection,
     snapshots: Vec<Snapshot>,
     snapshot_filter: String,
     find_query: String,
@@ -306,16 +307,10 @@ struct Browser {
     snapshot_visible: Vec<usize>,
     focus_snapshots: bool,
     snapshots_loaded: bool,
-    snapshot_loaded: bool,
-    restore_entire: bool,
     restore_test: bool,
     focus_rehearsal: bool,
     restore_checked: Option<String>,
     open_restore_folder: Option<PathBuf>,
-    snapshot: String,
-    snapshot_directory: String,
-    snapshot_items: Vec<SnapshotItem>,
-    selected_paths: Vec<String>,
 }
 struct Review {
     profile: Profile,
@@ -837,8 +832,13 @@ impl Workbench {
                 self.credentials.lock(repo);
                 self.browser.snapshots.clear();
                 self.browser.snapshots_loaded = false;
-                self.browser.snapshot.clear();
-                self.browser.snapshot_items.clear();
+                self.browser.backup.reset();
+                self.browser.snapshot_view_key = None;
+                self.browser.snapshot_visible.clear();
+                self.browser.find_matches.clear();
+                self.browser.find_result_query = None;
+                self.browser.find_total = 0;
+                self.browser.comparison = Default::default();
             }
             if ui
                 .add_enabled(
@@ -1156,8 +1156,44 @@ impl Workbench {
     }
     fn enqueue_source(&mut self, p: &Profile, task: Task, automatic: bool) -> bool {
         let accepted = self.runtime.enqueue_source(p, task, automatic);
+        if accepted
+            && self.browser.provider == p.id
+            && self.browser.config.as_ref() == Some(&p.config)
+            && let Some(job) = self.runtime.jobs().last()
+        {
+            match &job.task {
+                Task::SnapshotFiles {
+                    snapshot,
+                    directory,
+                } => self
+                    .browser
+                    .backup
+                    .request_folder(&job.id, snapshot, directory),
+                Task::Snapshots => self.browser.backup.request_catalog(&job.id, false),
+                Task::FindBackup { .. } => self.browser.backup.request_catalog(&job.id, true),
+                Task::CompareSnapshots { .. } => self.browser.backup.request_comparison(&job.id),
+                _ => {}
+            }
+        }
         self.runtime_error();
         accepted
+    }
+    fn browse_snapshot(
+        &mut self,
+        p: &Profile,
+        snapshot: String,
+        directory: String,
+        paths: Vec<String>,
+    ) {
+        if self.enqueue(
+            p,
+            Task::SnapshotFiles {
+                snapshot,
+                directory,
+            },
+        ) {
+            self.browser.backup.select_paths(paths);
+        }
     }
     fn refresh_after_file_job(&mut self, job: &Job) {
         if job.provider_id != self.browser.provider
@@ -1244,7 +1280,7 @@ impl Workbench {
                 anyhow::ensure!(
                     profile.id == self.browser.provider
                         && self.browser.config.as_ref() == Some(&profile.config)
-                        && snapshot == &self.browser.snapshot,
+                        && snapshot == &self.browser.backup.view().snapshot,
                     "The provider or snapshot changed. Choose the destination again"
                 );
                 format!("restored-{}", snapshot.chars().take(8).collect::<String>())
@@ -1399,24 +1435,29 @@ impl Workbench {
                                 total,
                                 snapshots,
                             } if job.provider_id == self.browser.provider
-                                && self.browser.config.as_ref() == Some(&job.config) =>
+                                && self.browser.config.as_ref() == Some(&job.config)
+                                && self.browser.backup.accepts_search(&job.id) =>
                             {
                                 self.browser.find_result_query = Some(query);
                                 self.browser.find_matches = matches;
                                 self.browser.find_total = total;
-                                self.browser.snapshots = snapshots;
-                                self.browser.snapshots_loaded = true;
-                                self.browser.snapshot_view_key = None;
+                                if self.browser.backup.accepts_catalog(&job.id) {
+                                    self.browser.snapshots = snapshots;
+                                    self.browser.snapshots_loaded = true;
+                                    self.browser.snapshot_view_key = None;
+                                }
                             }
                             Output::Comparison(result)
                                 if job.provider_id == self.browser.provider
-                                    && self.browser.config.as_ref() == Some(&job.config) =>
+                                    && self.browser.config.as_ref() == Some(&job.config)
+                                    && self.browser.backup.accepts_comparison(&job.id) =>
                             {
                                 self.browser.comparison.accept(result);
                             }
                             Output::Snapshots(items)
                                 if job.provider_id == self.browser.provider
-                                    && self.browser.config.as_ref() == Some(&job.config) =>
+                                    && self.browser.config.as_ref() == Some(&job.config)
+                                    && self.browser.backup.accepts_catalog(&job.id) =>
                             {
                                 self.browser.snapshots = items;
                                 self.browser.snapshot_view_key = None;
@@ -1428,12 +1469,11 @@ impl Workbench {
                                 directory,
                                 items,
                             } if job.provider_id == self.browser.provider
-                                && self.browser.config.as_ref() == Some(&job.config)
-                                && self.browser.snapshot == snapshot =>
+                                && self.browser.config.as_ref() == Some(&job.config) =>
                             {
-                                self.browser.snapshot_loaded = true;
-                                self.browser.snapshot_directory = directory;
-                                self.browser.snapshot_items = items;
+                                self.browser
+                                    .backup
+                                    .accept_folder(&job.id, &snapshot, &directory, items);
                             }
                             _ => {}
                         }
@@ -1516,7 +1556,6 @@ impl Workbench {
             self.browser = Browser {
                 provider: p.id.clone(),
                 config: Some(p.config.clone()),
-                snapshot_directory: "/".into(),
                 ..Default::default()
             };
             self.input.clear();
@@ -2570,8 +2609,8 @@ wait_for_network: true,
         self.browser.restore_test = true;
         self.browser.focus_rehearsal = true;
         self.browser.computer_only = false;
-        self.browser.restore_entire = false;
-        self.browser.selected_paths.clear();
+        self.browser.backup.entire(false);
+        self.browser.backup.clear_paths();
         self.browser.focus_snapshots = false;
     }
     pub fn recovery_copies(&mut self, ui: &mut egui::Ui, p: &Profile) {
@@ -2703,14 +2742,8 @@ wait_for_network: true,
                 }
             });
             if let Some(found) = selected {
-                self.browser.snapshot = found.snapshot.clone();
-                self.browser.restore_entire = false;
-                self.browser.selected_paths = vec![found.item.path.clone()];
-                self.browser.snapshot_loaded = false;
-                self.browser.snapshot_items.clear();
                 let directory = PathBuf::from(&found.item.path).parent().and_then(|p| p.to_str()).unwrap_or("/").to_owned();
-                self.browser.snapshot_directory = directory.clone();
-                self.enqueue(p, Task::SnapshotFiles { snapshot: found.snapshot, directory });
+                self.browse_snapshot(p, found.snapshot, directory, vec![found.item.path]);
             }
         });
     }
@@ -2736,14 +2769,8 @@ wait_for_network: true,
                     }
                 }
                 Some(crate::snapshot_compare::Action::Select { snapshot, path }) => {
-                    self.browser.snapshot = snapshot.clone();
-                    self.browser.restore_entire = false;
-                    self.browser.selected_paths = vec![path.clone()];
-                    self.browser.snapshot_loaded = false;
-                    self.browser.snapshot_items.clear();
                     let directory = PathBuf::from(&path).parent().and_then(|p| p.to_str()).unwrap_or("/").to_owned();
-                    self.browser.snapshot_directory = directory.clone();
-                    self.enqueue(p, Task::SnapshotFiles { snapshot, directory });
+                    self.browse_snapshot(p, snapshot, directory, vec![path]);
                 }
                 None => {}
             }
@@ -2870,7 +2897,7 @@ wait_for_network: true,
             .cloned();
         let failed_folder = self.runtime.jobs().iter().rev().find(|job| {
             job.provider_id == p.id && job.config == p.config
-                && matches!(&job.task, Task::SnapshotFiles { snapshot, .. } if snapshot == &self.browser.snapshot)
+                && matches!(&job.task, Task::SnapshotFiles { snapshot, .. } if snapshot == &self.browser.backup.view().snapshot)
         }).filter(|job| matches!(job.state, State::Failed | State::Cancelled | State::Interrupted)).cloned();
         if self.runtime.blocked() {
             ui.colored_label(ui.visuals().error_fg_color, "Backup browsing is unavailable. Resolve the job-journal error in Activity before continuing.");
@@ -3062,7 +3089,7 @@ wait_for_network: true,
                                 s.short_id
                             ),
                             crate::design::Icon::Backup,
-                            self.browser.snapshot == s.id,
+                            self.browser.backup.view().snapshot == s.id,
                         )
                         .on_hover_text(s.paths.join("\n"))
                         .clicked()
@@ -3087,21 +3114,9 @@ wait_for_network: true,
             ui.scroll_to_rect(snapshot_list.inner_rect, Some(egui::Align::Min));
         }
         if let Some(snapshot) = browse {
-            self.browser.snapshot = snapshot.clone();
-            self.browser.snapshot_directory = "/".into();
-            self.browser.snapshot_loaded = false;
-            self.browser.restore_entire = false;
-            self.browser.selected_paths.clear();
-            self.browser.snapshot_items.clear();
-            self.enqueue(
-                p,
-                Task::SnapshotFiles {
-                    snapshot,
-                    directory: "/".into(),
-                },
-            );
+            self.browse_snapshot(p, snapshot, "/".into(), vec![]);
         }
-        if self.browser.snapshot.is_empty() {
+        if self.browser.backup.view().snapshot.is_empty() {
             return;
         }
         let snapshot_available = !self.browser.snapshots_loaded
@@ -3109,14 +3124,14 @@ wait_for_network: true,
                 .browser
                 .snapshots
                 .iter()
-                .any(|s| s.id == self.browser.snapshot);
+                .any(|s| s.id == self.browser.backup.view().snapshot);
         ui.separator();
         ui.strong("Selected backup");
         if let Some(snapshot) = self
             .browser
             .snapshots
             .iter()
-            .find(|s| s.id == self.browser.snapshot)
+            .find(|s| s.id == self.browser.backup.view().snapshot)
         {
             ui.add(
                 egui::Label::new(format!(
@@ -3137,8 +3152,8 @@ wait_for_network: true,
                 ui.colored_label(ui.visuals().warn_fg_color, "Your selected backup is hidden by the current view or search. The restore selection has not changed.");
             }
         } else {
-            ui.add(egui::Label::new(&self.browser.snapshot).truncate())
-                .on_hover_text(&self.browser.snapshot);
+            ui.add(egui::Label::new(&self.browser.backup.view().snapshot).truncate())
+                .on_hover_text(&self.browser.backup.view().snapshot);
         }
         if !snapshot_available {
             ui.colored_label(ui.visuals().warn_fg_color, "The selected backup is no longer in the refreshed list. Select an available backup before restoring.");
@@ -3147,7 +3162,7 @@ wait_for_network: true,
             .browser
             .snapshots
             .iter()
-            .any(|s| s.id == self.browser.snapshot && s.computer_setup());
+            .any(|s| s.id == self.browser.backup.view().snapshot && s.computer_setup());
         if setup_snapshot {
             ui.label("Computer setup backup · Restore RECOVERY.md and inventory.json with the selected settings. The inventory records apps at the time the kit was prepared.");
             ui.weak("Run Protect this computer again for a fresh inventory. A generic recurring plan would reuse the old kit and would not preserve this backup's extra exclusions.");
@@ -3162,7 +3177,7 @@ wait_for_network: true,
                 .browser
                 .snapshots
                 .iter()
-                .find(|s| s.id == self.browser.snapshot)
+                .find(|s| s.id == self.browser.backup.view().snapshot)
         {
             let plan = crate::plans::Plan {
                 computer: None,
@@ -3196,15 +3211,23 @@ wait_for_network: true,
         ui.horizontal_wrapped(|ui| {
             ui.add_enabled_ui(pending.is_none() && snapshot_available, |ui| {
                 if ui
-                    .selectable_label(self.browser.snapshot_directory == "/", "Snapshot root")
+                    .selectable_label(
+                        self.browser.backup.view().snapshot_directory == "/",
+                        "Snapshot root",
+                    )
                     .clicked()
                 {
                     browse_directory = Some("/".to_owned());
                 }
-                for (label, path) in snapshot_breadcrumbs(&self.browser.snapshot_directory) {
+                for (label, path) in
+                    snapshot_breadcrumbs(&self.browser.backup.view().snapshot_directory)
+                {
                     ui.weak("/");
                     if ui
-                        .selectable_label(path == self.browser.snapshot_directory, label)
+                        .selectable_label(
+                            path == self.browser.backup.view().snapshot_directory,
+                            label,
+                        )
                         .on_hover_text(&path)
                         .clicked()
                     {
@@ -3216,17 +3239,18 @@ wait_for_network: true,
                 .add_enabled(
                     pending.is_none()
                         && snapshot_available
-                        && self.browser.snapshot_directory != "/",
+                        && self.browser.backup.view().snapshot_directory != "/",
                     egui::Button::new("Parent"),
                 )
                 .clicked()
             {
-                let directory = std::path::Path::new(&self.browser.snapshot_directory)
-                    .parent()
-                    .and_then(|p| p.to_str())
-                    .filter(|p| !p.is_empty())
-                    .unwrap_or("/")
-                    .to_owned();
+                let directory =
+                    std::path::Path::new(&self.browser.backup.view().snapshot_directory)
+                        .parent()
+                        .and_then(|p| p.to_str())
+                        .filter(|p| !p.is_empty())
+                        .unwrap_or("/")
+                        .to_owned();
                 browse_directory = Some(directory);
             }
         });
@@ -3234,31 +3258,40 @@ wait_for_network: true,
             self.enqueue(
                 p,
                 Task::SnapshotFiles {
-                    snapshot: self.browser.snapshot.clone(),
+                    snapshot: self.browser.backup.view().snapshot.clone(),
                     directory,
                 },
             );
         }
-        ui.checkbox(
-            &mut self.browser.restore_entire,
-            "Restore the entire snapshot",
-        );
+        let mut entire = self.browser.backup.view().restore_entire;
+        if ui
+            .checkbox(&mut entire, "Restore the entire snapshot")
+            .changed()
+        {
+            self.browser.backup.entire(entire);
+        }
         let mut open = None;
+        let mut selection_change = None;
         egui::ScrollArea::vertical()
             .id_salt("restore-files")
             .max_height(200.)
             .show_rows(
                 ui,
                 ui.spacing().interact_size.y,
-                self.browser.snapshot_items.len(),
+                self.browser.backup.view().snapshot_items.len(),
                 |ui, range| {
-                    if pending.is_some() || self.browser.restore_entire {
+                    if pending.is_some() || self.browser.backup.view().restore_entire {
                         ui.disable();
                     }
-                    for item in &self.browser.snapshot_items[range] {
+                    for item in &self.browser.backup.view().snapshot_items[range] {
                         ui.horizontal(|ui| {
                             ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
-                            let mut selected = self.browser.selected_paths.contains(&item.path);
+                            let mut selected = self
+                                .browser
+                                .backup
+                                .view()
+                                .selected_paths
+                                .contains(&item.path);
                             let path_width = (ui.available_width() - 180.).max(80.);
                             let row_height = ui.spacing().interact_size.y;
                             if file_cell(
@@ -3269,11 +3302,7 @@ wait_for_network: true,
                             .on_hover_text(&item.path)
                             .changed()
                             {
-                                if selected {
-                                    self.browser.selected_paths.push(item.path.clone());
-                                } else {
-                                    self.browser.selected_paths.retain(|p| p != &item.path);
-                                }
+                                selection_change = Some((item.path.clone(), selected));
                             }
                             ui.small(snapshot_item_description(item, self.binary_units));
                             if item.kind == "dir" && ui.small_button("Browse").clicked() {
@@ -3283,25 +3312,28 @@ wait_for_network: true,
                     }
                 },
             );
+        if let Some((path, selected)) = selection_change {
+            self.browser.backup.toggle_path(&path, selected);
+        }
         if let Some(directory) = open {
             self.enqueue(
                 p,
                 Task::SnapshotFiles {
-                    snapshot: self.browser.snapshot.clone(),
+                    snapshot: self.browser.backup.view().snapshot.clone(),
                     directory,
                 },
             );
         }
-        if self.browser.snapshot_loaded
+        if self.browser.backup.view().snapshot_loaded
             && (failed_folder.is_some()
                 || pending
                     .as_ref()
                     .is_some_and(|j| matches!(j.task, Task::SnapshotFiles { .. })))
         {
-            ui.weak(format!("Showing previously loaded contents of {}. The latest request has not confirmed these contents.", self.browser.snapshot_directory));
+            ui.weak(format!("Showing previously loaded contents of {}. The latest request has not confirmed these contents.", self.browser.backup.view().snapshot_directory));
         }
-        if self.browser.snapshot_loaded
-            && self.browser.snapshot_items.is_empty()
+        if self.browser.backup.view().snapshot_loaded
+            && self.browser.backup.view().snapshot_items.is_empty()
             && pending.is_none()
             && failed_folder.is_none()
             && !self.runtime.blocked()
@@ -3309,30 +3341,32 @@ wait_for_network: true,
             ui.label("This snapshot folder is empty.");
         }
         ui.horizontal_wrapped(|ui| {
-            ui.label(if self.browser.restore_entire {
+            ui.label(if self.browser.backup.view().restore_entire {
                 "The entire snapshot will be restored.".into()
             } else {
                 format!(
                     "{} selected paths across this snapshot",
-                    self.browser.selected_paths.len()
+                    self.browser.backup.view().selected_paths.len()
                 )
             });
             if ui
                 .add_enabled(
-                    !self.browser.selected_paths.is_empty(),
+                    !self.browser.backup.view().selected_paths.is_empty(),
                     egui::Button::new("Clear selection"),
                 )
                 .clicked()
             {
-                self.browser.selected_paths.clear();
+                self.browser.backup.clear_paths();
             }
         });
-        if !self.browser.selected_paths.is_empty() && !self.browser.restore_entire {
+        if !self.browser.backup.view().selected_paths.is_empty()
+            && !self.browser.backup.view().restore_entire
+        {
             ui.collapsing("Review selected paths", |ui| {
                 ui.small("Selections are kept when you browse other folders. Removing a path here changes only the planned restore, not your backup.");
                 let mut remove = None;
                 egui::ScrollArea::vertical().id_salt("restore-selection-review").max_height(160.).show(ui, |ui| {
-                    for path in &self.browser.selected_paths {
+                    for path in &self.browser.backup.view().selected_paths {
                         ui.push_id(path, |ui| {
                             ui.horizontal(|ui| {
                                 if ui.small_button("Remove").on_hover_text(format!("Remove {path} from the restore selection")).clicked() { remove = Some(path.clone()); }
@@ -3341,18 +3375,28 @@ wait_for_network: true,
                         });
                     }
                 });
-                if let Some(path) = remove { self.browser.selected_paths.retain(|selected| *selected != path); }
+                if let Some(path) = remove { self.browser.backup.toggle_path(&path, false); }
                 ui.small("If a selected parent folder remains, its contents are still included.");
             });
         }
         if self.browser.restore_test {
-            let eligible = !self.browser.restore_entire
-                && self.browser.selected_paths.len() == 1
-                && self.browser.snapshot_items.iter().any(|item| {
-                    self.browser.selected_paths.contains(&item.path)
-                        && item.kind == "file"
-                        && item.size <= crate::rehearsal::MAX_BYTES
-                });
+            let eligible = !self.browser.backup.view().restore_entire
+                && self.browser.backup.view().selected_paths.len() == 1
+                && self
+                    .browser
+                    .backup
+                    .view()
+                    .snapshot_items
+                    .iter()
+                    .any(|item| {
+                        self.browser
+                            .backup
+                            .view()
+                            .selected_paths
+                            .contains(&item.path)
+                            && item.kind == "file"
+                            && item.size <= crate::rehearsal::MAX_BYTES
+                    });
             ui.label("Rehearsal: select one regular file up to 100 MiB in this folder. The temporary copy is retained for inspection; you can delete its test folder afterward.");
             if ui
                 .add_enabled(
@@ -3364,8 +3408,8 @@ wait_for_network: true,
                 self.review(
                     p,
                     Task::RehearseRestore {
-                        snapshot: self.browser.snapshot.clone(),
-                        paths: self.browser.selected_paths.clone(),
+                        snapshot: self.browser.backup.view().snapshot.clone(),
+                        paths: self.browser.backup.view().selected_paths.clone(),
                         destination: std::env::temp_dir()
                             .join(format!("vaultbox-rehearsal-{}", jobs::id())),
                     },
@@ -3390,7 +3434,7 @@ wait_for_network: true,
             self.destination_target = Some((
                 p.clone(),
                 Task::Restore {
-                    snapshot: self.browser.snapshot.clone(),
+                    snapshot: self.browser.backup.view().snapshot.clone(),
                     paths: vec![],
                     destination: PathBuf::new(),
                 },
@@ -3401,7 +3445,8 @@ wait_for_network: true,
         if self.destination_picker.busy() {
             ui.label("Choose or cancel in the desktop destination picker.");
         }
-        let selected = self.browser.restore_entire || !self.browser.selected_paths.is_empty();
+        let selected = self.browser.backup.view().restore_entire
+            || !self.browser.backup.view().selected_paths.is_empty();
         if ui
             .add_enabled(
                 pending.is_none()
@@ -3416,11 +3461,11 @@ wait_for_network: true,
             self.review(
                 p,
                 Task::Restore {
-                    snapshot: self.browser.snapshot.clone(),
-                    paths: if self.browser.restore_entire {
+                    snapshot: self.browser.backup.view().snapshot.clone(),
+                    paths: if self.browser.backup.view().restore_entire {
                         vec![]
                     } else {
-                        self.browser.selected_paths.clone()
+                        self.browser.backup.view().selected_paths.clone()
                     },
                     destination: PathBuf::from(&self.destination),
                 },
@@ -4381,8 +4426,8 @@ mod tests {
         misleading.tags = vec![format!("{}-other", crate::computer_recovery::SNAPSHOT_TAG)];
         w.browser.snapshots = vec![ordinary, setup.clone(), misleading];
         w.browser.snapshots_loaded = true;
-        w.browser.snapshot = setup.id.clone();
-        w.browser.selected_paths = vec!["/home/test/.config".into()];
+        w.browser.backup.fixture().snapshot = setup.id.clone();
+        w.browser.backup.fixture().selected_paths = vec!["/home/test/.config".into()];
         w.browser.snapshot_filter = "unrelated search".into();
         w.browse_computer_backups(&p);
         let ctx = egui::Context::default();
@@ -4399,8 +4444,11 @@ mod tests {
         assert!(w.runtime.jobs().is_empty());
         click_restore_label(&mut w, &p, &ctx, "All backups");
         assert_eq!(w.browser.snapshot_visible, vec![0, 1, 2]);
-        assert_eq!(w.browser.snapshot, setup.id);
-        assert_eq!(w.browser.selected_paths, vec!["/home/test/.config"]);
+        assert_eq!(w.browser.backup.fixture().snapshot, setup.id);
+        assert_eq!(
+            w.browser.backup.fixture().selected_paths,
+            vec!["/home/test/.config"]
+        );
         assert!(w.runtime.jobs().is_empty());
         let mut changed = p.clone();
         changed.config.repository.push_str("-different");
@@ -4437,7 +4485,7 @@ mod tests {
             paths: vec!["/Documents".into()],
         }];
         w.browser.snapshots_loaded = true;
-        w.browser.selected_paths = vec!["/old/selection".into()];
+        w.browser.backup.fixture().selected_paths = vec!["/old/selection".into()];
         let ctx = egui::Context::default();
         for _ in 0..3 {
             restore_frame(&mut w, &p, &ctx, vec![]);
@@ -4447,12 +4495,12 @@ mod tests {
             restore_frame(&mut w, &p, &ctx, vec![]);
         }
         click_restore_label(&mut w, &p, &ctx, "Select for restore");
-        assert_eq!(w.browser.snapshot, snapshot);
+        assert_eq!(w.browser.backup.fixture().snapshot, snapshot);
         assert_eq!(
-            w.browser.selected_paths,
+            w.browser.backup.fixture().selected_paths,
             vec!["/Documents/report[final].txt"]
         );
-        assert!(!w.browser.restore_entire);
+        assert!(!w.browser.backup.fixture().restore_entire);
         assert!(
             matches!(&w.runtime.jobs()[0].task, Task::SnapshotFiles { snapshot: id, directory } if *id == snapshot && directory == "/Documents")
         );
@@ -4708,7 +4756,7 @@ mod tests {
         w.provider(&p);
         w.browser.snapshots_loaded = true;
         w.browser.snapshot_filter = "old search".into();
-        w.browser.selected_paths = vec!["/Documents/keep.txt".into()];
+        w.browser.backup.fixture().selected_paths = vec!["/Documents/keep.txt".into()];
         let ctx = egui::Context::default();
         let key = |key, modifiers| egui::Event::Key {
             key,
@@ -4741,7 +4789,10 @@ mod tests {
             vec![key(egui::Key::Escape, egui::Modifiers::NONE)],
         );
         assert!(w.browser.snapshot_filter.is_empty());
-        assert_eq!(w.browser.selected_paths, vec!["/Documents/keep.txt"]);
+        assert_eq!(
+            w.browser.backup.fixture().selected_paths,
+            vec!["/Documents/keep.txt"]
+        );
         assert!(w.runtime.jobs().is_empty());
         w.browser.snapshot_filter = "keep disabled".into();
         let _ = ctx.run(
@@ -4769,10 +4820,10 @@ mod tests {
         };
         w.provider(&p);
         w.browser.snapshots_loaded = true;
-        w.browser.snapshot = "fixture-snapshot".into();
-        w.browser.snapshot_loaded = true;
-        w.browser.snapshot_directory = "/Documents".into();
-        w.browser.selected_paths = vec!["/Documents/keep.txt".into()];
+        w.browser.backup.fixture().snapshot = "fixture-snapshot".into();
+        w.browser.backup.fixture().snapshot_loaded = true;
+        w.browser.backup.fixture().snapshot_directory = "/Documents".into();
+        w.browser.backup.fixture().selected_paths = vec!["/Documents/keep.txt".into()];
         w.enqueue(&p, Task::Snapshots);
         w.runtime.fixture().jobs.last_mut().unwrap().state = State::Failed;
         w.enqueue(
@@ -4802,7 +4853,10 @@ mod tests {
                     .iter()
                     .any(|s| s.starts_with("No saved backups in this repository"))
             );
-            assert_eq!(w.browser.selected_paths, vec!["/Documents/keep.txt"]);
+            assert_eq!(
+                w.browser.backup.fixture().selected_paths,
+                vec!["/Documents/keep.txt"]
+            );
         }
         for _ in 0..3 {
             restore_frame(&mut w, &p, &ctx, vec![]);
@@ -4812,8 +4866,11 @@ mod tests {
         assert!(
             matches!(&w.runtime.jobs().last().unwrap().task, Task::SnapshotFiles { snapshot, directory } if snapshot == "fixture-snapshot" && directory == "/Pictures/Årsbilder [1]")
         );
-        assert_eq!(w.browser.snapshot_directory, "/Documents");
-        assert_eq!(w.browser.selected_paths, vec!["/Documents/keep.txt"]);
+        assert_eq!(w.browser.backup.fixture().snapshot_directory, "/Documents");
+        assert_eq!(
+            w.browser.backup.fixture().selected_paths,
+            vec!["/Documents/keep.txt"]
+        );
         w.password_job = Some(w.runtime.jobs().last().unwrap().id.clone());
         let output = restore_frame(&mut w, &p, &ctx, vec![]);
         assert!(output.shapes.iter().any(|s| matches!(&s.shape, egui::epaint::Shape::Text(t) if t.galley.text() == "Waiting for your backup password")));
@@ -5271,7 +5328,7 @@ mod tests {
         assert!(w.credentials.available(&p.config.repository));
         assert_eq!(w.browser.snapshots.len(), 1);
         let snapshot = w.browser.snapshots[0].id.clone();
-        w.browser.snapshot = snapshot.clone();
+        w.browser.backup.fixture().snapshot = snapshot.clone();
         w.enqueue(
             &p,
             Task::SnapshotFiles {
@@ -5286,7 +5343,7 @@ mod tests {
         );
         wait(&mut w);
         assert_eq!(w.runtime.fixture().jobs[2].state, State::Succeeded);
-        assert_eq!(w.browser.snapshot_items.len(), 1);
+        assert_eq!(w.browser.backup.fixture().snapshot_items.len(), 1);
         assert!(!p.config.backup_mount.exists());
         let journal = std::fs::read_to_string(path).unwrap();
         assert!(!journal.contains("fixture-password"));
@@ -5960,8 +6017,9 @@ mod tests {
         w.provider(&p);
         w.browser.snapshots = snapshots;
         w.browser.snapshots_loaded = true;
-        w.browser.snapshot = "a".repeat(64);
-        w.browser.selected_paths = vec!["/home/test/Årsbilder/photo [1].jpg".into()];
+        w.browser.backup.fixture().snapshot = "a".repeat(64);
+        w.browser.backup.fixture().selected_paths =
+            vec!["/home/test/Årsbilder/photo [1].jpg".into()];
         w.browser.snapshot_filter = "Desktop".into();
         w.destination = temp.path().join("restore").display().to_string();
         let ctx = egui::Context::default();
@@ -5969,16 +6027,16 @@ mod tests {
         let output = restore_frame(&mut w, &p, &ctx, vec![]);
         assert_eq!(w.browser.snapshot_visible, vec![1]);
         assert!(output.shapes.iter().any(|shape| matches!(&shape.shape, egui::epaint::Shape::Text(t) if t.galley.text().contains("selected backup is hidden"))));
-        assert_eq!(w.browser.snapshot, "a".repeat(64));
+        assert_eq!(w.browser.backup.fixture().snapshot, "a".repeat(64));
         assert_eq!(
-            w.browser.selected_paths,
+            w.browser.backup.fixture().selected_paths,
             vec!["/home/test/Årsbilder/photo [1].jpg"]
         );
-        assert!(!w.browser.restore_entire);
+        assert!(!w.browser.backup.fixture().restore_entire);
         assert!(w.runtime.jobs().is_empty());
         click_restore_label(&mut w, &p, &ctx, "Clear backup search");
         assert_eq!(w.browser.snapshot_visible, vec![0, 1]);
-        assert_eq!(w.browser.snapshot, "a".repeat(64));
+        assert_eq!(w.browser.backup.fixture().snapshot, "a".repeat(64));
         assert!(w.runtime.jobs().is_empty());
         let refreshed = vec![w.browser.snapshots[1].clone()];
         w.enqueue(&p, Task::Snapshots);
@@ -5998,7 +6056,7 @@ mod tests {
             "Refresh invalidates cached search indices"
         );
         assert_eq!(
-            w.browser.snapshot,
+            w.browser.backup.fixture().snapshot,
             "a".repeat(64),
             "Refresh must not silently choose another backup"
         );
@@ -6033,12 +6091,12 @@ mod tests {
             config: vaultbox::Config::defaults(dir.path()),
         };
         w.provider(&p);
-        w.browser.snapshot = "a".repeat(64);
-        w.browser.snapshot_directory = "/Documents/Årsbilder [1]".into();
-        w.browser.snapshot_loaded = true;
-        w.browser.selected_paths =
+        w.browser.backup.fixture().snapshot = "a".repeat(64);
+        w.browser.backup.fixture().snapshot_directory = "/Documents/Årsbilder [1]".into();
+        w.browser.backup.fixture().snapshot_loaded = true;
+        w.browser.backup.fixture().selected_paths =
             vec!["/Pictures/old [1].jpg".into(), "/Documents/keep.txt".into()];
-        w.browser.snapshot_items = vec![SnapshotItem {
+        w.browser.backup.fixture().snapshot_items = vec![SnapshotItem {
             path: "/Documents/Årsbilder [1]".into(),
             kind: "dir".into(),
             size: 0,
@@ -6062,8 +6120,11 @@ mod tests {
         );
         click_restore_label(&mut w, &p, &ctx, "Review selected paths");
         click_restore_label(&mut w, &p, &ctx, "Remove");
-        assert_eq!(w.browser.selected_paths, vec!["/Documents/keep.txt"]);
-        assert!(!w.browser.restore_entire);
+        assert_eq!(
+            w.browser.backup.fixture().selected_paths,
+            vec!["/Documents/keep.txt"]
+        );
+        assert!(!w.browser.backup.fixture().restore_entire);
         assert!(
             w.runtime.jobs().is_empty(),
             "Editing selection must not change storage"
@@ -6073,10 +6134,14 @@ mod tests {
             matches!(&w.runtime.jobs()[0].task, Task::SnapshotFiles { snapshot, directory } if snapshot == &"a".repeat(64) && directory == "/Documents")
         );
         assert_eq!(
-            w.browser.snapshot_directory, "/Documents/Årsbilder [1]",
+            w.browser.backup.fixture().snapshot_directory,
+            "/Documents/Årsbilder [1]",
             "Wait for successful navigation"
         );
-        assert_eq!(w.browser.selected_paths, vec!["/Documents/keep.txt"]);
+        assert_eq!(
+            w.browser.backup.fixture().selected_paths,
+            vec!["/Documents/keep.txt"]
+        );
         click_restore_label(&mut w, &p, &ctx, "Snapshot root");
         assert_eq!(
             w.runtime.jobs().len(),
@@ -6094,9 +6159,9 @@ mod tests {
             config: vaultbox::Config::defaults(dir.path()),
         };
         w.provider(&p);
-        w.browser.snapshot = "a".repeat(64);
-        w.browser.snapshot_loaded = true;
-        w.browser.snapshot_items = vec![SnapshotItem {
+        w.browser.backup.fixture().snapshot = "a".repeat(64);
+        w.browser.backup.fixture().snapshot_loaded = true;
+        w.browser.backup.fixture().snapshot_items = vec![SnapshotItem {
             path: "/Documents/file [1].txt".into(),
             kind: "file".into(),
             size: 12,
@@ -6109,7 +6174,7 @@ mod tests {
             "Empty scope must not become an entire restore"
         );
         click_restore_label(&mut w, &p, &ctx, "Restore the entire snapshot");
-        assert!(w.browser.restore_entire);
+        assert!(w.browser.backup.fixture().restore_entire);
         click_restore_label(&mut w, &p, &ctx, "Review restore…");
         assert!(
             matches!(&w.review.as_ref().unwrap().task, Task::Restore { paths, .. } if paths.is_empty())
@@ -6193,9 +6258,9 @@ mod tests {
             config: vaultbox::Config::defaults(d.path()),
         };
         w.provider(&p);
-        w.browser.snapshot = "a".repeat(64);
+        w.browser.backup.fixture().snapshot = "a".repeat(64);
         let restore = Task::Restore {
-            snapshot: w.browser.snapshot.clone(),
+            snapshot: w.browser.backup.fixture().snapshot.clone(),
             paths: vec![],
             destination: PathBuf::new(),
         };
@@ -6214,7 +6279,7 @@ mod tests {
             w.apply_destination_pick(&p, &restore, d.path().into())
                 .is_err()
         );
-        w.browser.snapshot = "b".repeat(64);
+        w.browser.backup.fixture().snapshot = "b".repeat(64);
         assert!(
             w.apply_destination_pick(&p, &restore, d.path().into())
                 .is_err()
@@ -6290,6 +6355,29 @@ mod tests {
     }
 
     #[test]
+    fn rejected_snapshot_navigation_keeps_the_current_restore_selection() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("jobs.json");
+        std::fs::write(&path, "damaged").unwrap();
+        let mut w = Workbench::new(path);
+        let profile = Profile {
+            id: "fixture".into(),
+            config: vaultbox::Config::defaults(root.path()),
+        };
+        w.provider(&profile);
+        w.browser.backup.fixture().snapshot = "original".into();
+        w.browser.backup.select_paths(vec!["/keep".into()]);
+        w.browse_snapshot(
+            &profile,
+            "replacement".into(),
+            "/".into(),
+            vec!["/other".into()],
+        );
+        assert_eq!(w.browser.backup.view().snapshot, "original");
+        assert_eq!(w.browser.backup.view().selected_paths, ["/keep"]);
+    }
+
+    #[test]
     fn stale_snapshot_result_cannot_replace_current_selection() {
         let dir = tempfile::tempdir().unwrap();
         let mut workbench = Workbench::new(dir.path().join("jobs.json"));
@@ -6298,17 +6386,22 @@ mod tests {
             config: vaultbox::Config::defaults(dir.path()),
         };
         workbench.provider(&profile);
-        workbench.browser.snapshot = "new-snapshot".into();
-        workbench.browser.selected_paths = vec!["/keep-selection".into()];
         for snapshot in ["old-snapshot", "new-snapshot"] {
-            workbench.enqueue(
+            assert!(workbench.enqueue(
                 &profile,
                 Task::SnapshotFiles {
                     snapshot: snapshot.into(),
                     directory: "/".into(),
-                },
-            );
-            let job = workbench.runtime.fixture().jobs.last_mut().unwrap();
+                }
+            ));
+        }
+        workbench
+            .browser
+            .backup
+            .select_paths(vec!["/keep-selection".into()]);
+        settle_manual_queue(&mut workbench);
+        for (index, snapshot) in ["old-snapshot", "new-snapshot"].into_iter().enumerate() {
+            let job = &mut workbench.runtime.fixture().jobs[index];
             job.state = State::Running;
             let id = job.id.clone();
             workbench.runtime.test_running(Some(id));
@@ -6325,14 +6418,17 @@ mod tests {
             })))
             .unwrap();
             settle_completion(&mut workbench);
-            assert_eq!(workbench.browser.snapshot, "new-snapshot");
-            assert_eq!(workbench.browser.selected_paths, vec!["/keep-selection"]);
+            assert_eq!(workbench.browser.backup.fixture().snapshot, "new-snapshot");
             assert_eq!(
-                workbench.browser.snapshot_loaded,
+                workbench.browser.backup.fixture().selected_paths,
+                vec!["/keep-selection"]
+            );
+            assert_eq!(
+                workbench.browser.backup.fixture().snapshot_loaded,
                 snapshot == "new-snapshot"
             );
         }
-        assert_eq!(workbench.browser.snapshot_items.len(), 1);
+        assert_eq!(workbench.browser.backup.fixture().snapshot_items.len(), 1);
     }
 
     #[test]
