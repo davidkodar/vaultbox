@@ -555,7 +555,7 @@ mod tests {
             crate::credentials::Retention::Once,
             || {},
         );
-        assert!(jobs.jobs()[0].detail.is_empty());
+        assert_eq!(jobs.jobs()[0].detail, "Saving operation before starting…");
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
         while jobs.running() {
             assert!(std::time::Instant::now() < deadline);

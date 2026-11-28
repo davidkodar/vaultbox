@@ -143,6 +143,14 @@ The keyring helper uses nonblocking pipes and bounded cancellation, including wh
 its wallet is waiting for user input. Tool output pipes also have bounded draining
 when a detached helper retains a descriptor.
 
+Job start writes its journal snapshot on the execution worker before credential
+resolution or storage commands. Execution admission stays occupied during that
+write; competing journal mutations are rejected until polling adopts the saved
+snapshot. A failed start write blocks new jobs and reports an interrupted operation.
+Cancellation during the write prevents storage work after the write completes.
+Enqueue, preflight holds, cancellation of queued jobs, recovery acknowledgement,
+restore confirmation and plan advancement still use synchronous persistence.
+
 Job completion writes the journal and Activity on a persistence worker. Execution
 admission remains occupied until that worker reports durable completion; new
 queue mutations wait until this brief commit finishes. Runtime teardown cancels

@@ -17,6 +17,8 @@ use std::{
 use vaultbox::catalog::Profile;
 use zeroize::Zeroizing;
 pub(crate) enum Message {
+    StartSaved(Journal),
+    StartFailed(String),
     Update(Update),
     CredentialWarning(String),
     CloudLocked,
@@ -43,7 +45,11 @@ struct Commit {
     persisted: bool,
     warnings: Vec<String>,
 }
+type JournalStore = Arc<dyn Fn(&mut Journal, &std::path::Path) -> anyhow::Result<()> + Send + Sync>;
+
 pub struct Runtime {
+    journal_store: JournalStore,
+    starting: bool,
     journal: Journal,
     source_monitor: crate::source_mounts::Monitor,
     plan_monitor: crate::plan_monitor::Monitor,
@@ -126,6 +132,8 @@ impl Runtime {
             plan_monitor: Default::default(),
             network_monitor: Default::default(),
             journal,
+            journal_store: Arc::new(Journal::save),
+            starting: false,
             path,
             blocked,
             error,
@@ -175,6 +183,9 @@ impl Runtime {
             self.request_cancel();
             return;
         }
+        if self.starting {
+            return;
+        }
         if let Some(job) = self
             .journal
             .jobs
@@ -199,7 +210,7 @@ impl Runtime {
         self.save()
     }
     fn save(&mut self) -> bool {
-        if let Err(e) = self.journal.save(&self.path) {
+        if let Err(e) = (self.journal_store)(&mut self.journal, &self.path) {
             self.error = Some(format!(
                 "Cannot save job journal: {e:#}. New jobs are stopped."
             ));
@@ -210,9 +221,8 @@ impl Runtime {
         }
     }
     pub fn enqueue_source(&mut self, p: &Profile, task: Task, automatic: bool) -> bool {
-        if self.finishing.is_some() {
-            self.error =
-                Some("The previous job is saving its result. Retry when it has finished.".into());
+        if self.starting || self.finishing.is_some() {
+            self.error = Some("A job is saving its state. Retry when saving has finished.".into());
             return false;
         }
         if self.blocked {
@@ -284,7 +294,7 @@ impl Runtime {
     }
 
     pub fn acknowledge_recovery(&mut self, id: &str) {
-        if self.finishing.is_some() {
+        if self.starting || self.finishing.is_some() {
             return;
         }
         if let Some(index) = self
@@ -378,12 +388,11 @@ impl Runtime {
         self.journal.jobs[index].finished = None;
         // Saving can trim older completed jobs and change vector indices.
         let job = self.journal.jobs[index].clone();
-        if !self.save() {
-            self.journal.jobs[index].state = State::Interrupted;
-            self.journal.jobs[index].detail =
-                "Operation was not started because its journal entry could not be saved.".into();
-            return;
-        }
+        let mut journal = self.journal.clone();
+        let path = self.path.clone();
+        let store = self.journal_store.clone();
+        self.starting = true;
+        self.journal.jobs[index].detail = "Saving operation before starting…".into();
         self.permit = Some(permit);
         self.running = Some(job.id.clone());
         self.cancel.store(false, Ordering::Relaxed);
@@ -403,6 +412,26 @@ impl Runtime {
         let network_probe = self.network_monitor.probe();
         let unattended = crate::worker::active();
         self.worker = Some(thread::spawn(move || {
+            // Admission remains held while this worker performs the durable
+            // write. No credential lookup or storage command may precede it.
+            if let Err(error) = store(&mut journal, &path) {
+                let _ = tx.send(Message::StartFailed(format!(
+                    "Cannot save job journal: {error:#}. Operation was not started; new jobs are stopped."
+                )));
+                wake();
+                return;
+            }
+            if tx.send(Message::StartSaved(journal)).is_err() {
+                return;
+            }
+            wake();
+            if cancel.load(Ordering::Relaxed) {
+                let _ = tx.send(Message::Done(Err(
+                    "Cancelled before the operation started.".into(),
+                )));
+                wake();
+                return;
+            }
             let _policy = crate::worker::job_policy(unattended);
             if let Some(drive) = job
                 .config
@@ -526,6 +555,7 @@ impl Runtime {
                                 matches!(
                                     m,
                                     Message::Done(_)
+                                        | Message::StartFailed(_)
                                         | Message::SourceLost(_)
                                         | Message::CloudLocked
                                         | Message::SourceUnavailable(_)
@@ -533,7 +563,16 @@ impl Runtime {
                                 )
                             })
                         {
-                            messages.push(Message::Done(Err("The job worker stopped unexpectedly. Inspect partial output before trying again.".into())));
+                            let reason = "The job worker stopped unexpectedly. Inspect partial output before trying again.".to_string();
+                            if self.starting
+                                && !messages
+                                    .iter()
+                                    .any(|message| matches!(message, Message::StartSaved(_)))
+                            {
+                                messages.push(Message::StartFailed(reason));
+                            } else {
+                                messages.push(Message::Done(Err(reason)));
+                            }
                         }
                         break;
                     }
@@ -551,6 +590,22 @@ impl Runtime {
                 continue;
             };
             match message {
+                Message::StartSaved(journal) => {
+                    // No journal mutation was admitted while this snapshot was
+                    // in flight. Adopt retention changes before later updates.
+                    self.journal = journal;
+                    self.starting = false;
+                }
+                Message::StartFailed(reason) => {
+                    self.starting = false;
+                    self.blocked = true;
+                    self.journal.jobs[index].state = State::Interrupted;
+                    self.journal.jobs[index].detail = reason.clone();
+                    self.running = None;
+                    self.permit = None;
+                    self.rx = None;
+                    events.push(Event::Warning(reason));
+                }
                 Message::CredentialWarning(error) => events.push(Event::Warning(error)),
                 Message::Update(Update::Log(line)) => events.push(Event::Log(line)),
                 Message::Update(Update::Progress(progress)) => {
@@ -780,6 +835,86 @@ impl Drop for Runtime {
 mod tests {
     use super::*;
     use crate::credentials::{Credentials, Retention};
+    #[test]
+    fn durable_start_keeps_poll_responsive_and_blocks_storage_until_saved() {
+        use std::sync::Mutex;
+        use std::time::Duration;
+        let d = tempfile::tempdir().unwrap();
+        let remote = d.path().join("remote");
+        std::fs::create_dir(&remote).unwrap();
+        let mut config = vaultbox::Config::defaults(d.path());
+        config.vault_enabled = false;
+        config.quota_remote = format!(":local:{}", remote.display());
+        let profile = Profile {
+            id: "fixture".into(),
+            config,
+        };
+        let path = d.path().join("jobs.json");
+        let mut runtime = Runtime::new(path.clone());
+        assert!(runtime.enqueue_source(
+            &profile,
+            Task::Mkdir {
+                path: "created".into()
+            },
+            false
+        ));
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let release_rx = Mutex::new(release_rx);
+        runtime.journal_store = Arc::new(move |journal, path| {
+            if journal.jobs.iter().any(|job| job.state == State::Running) {
+                let _ = entered_tx.send(());
+                let _ = release_rx.lock().unwrap().recv();
+            }
+            journal.save(path)
+        });
+        // A watchdog releases the held adapter even on failure, avoiding a hung test.
+        let (returned_tx, returned_rx) = mpsc::channel();
+        let watchdog = thread::spawn(move || {
+            entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let responsive = returned_rx.recv_timeout(Duration::from_secs(2)).is_ok();
+            release_tx.send(()).unwrap();
+            responsive
+        });
+        let id = runtime.jobs()[0].id.clone();
+        runtime.launch(
+            &id,
+            String::new(),
+            &Credentials::new(d.path().join("credentials.json")),
+            Retention::Once,
+            || {},
+        );
+        runtime.poll();
+        assert!(!remote.join("created").exists());
+        assert!(
+            runtime
+                .execution()
+                .acquire(Arc::new(AtomicBool::new(false)), false)
+                .is_none()
+        );
+        // Neither a second queue write nor recovery acknowledgement may overwrite
+        // the snapshot owned by the pending durable start.
+        assert!(!runtime.enqueue_source(&profile, Task::Snapshots, false));
+        runtime.request_cancel();
+        let _ = returned_tx.send(());
+        assert!(
+            watchdog.join().unwrap(),
+            "launch/poll waited on durable storage"
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while runtime.running() {
+            runtime.poll();
+            assert!(std::time::Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(runtime.jobs()[0].state, State::Cancelled);
+        assert!(!remote.join("created").exists());
+        assert_eq!(
+            Journal::load(&path).unwrap().jobs[0].state,
+            State::Cancelled
+        );
+    }
+
     #[test]
     fn restore_confirmation_requires_success_scope_and_durable_save() {
         let d = tempfile::tempdir().unwrap();
@@ -1075,6 +1210,18 @@ mod tests {
                     .is_none()
             );
             if fail_completion {
+                // Wait for start persistence without consuming completion.
+                let Message::StartSaved(journal) = runtime
+                    .rx
+                    .as_ref()
+                    .unwrap()
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .unwrap()
+                else {
+                    panic!("Storage worker must report durable start before operation output");
+                };
+                runtime.journal = journal;
+                runtime.starting = false;
                 std::fs::remove_file(&path).unwrap();
                 std::fs::create_dir(&path).unwrap();
             }
@@ -1122,11 +1269,22 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let path = d.path().join("jobs.json");
         let mut runtime = Runtime::new(path.clone());
+        let remote = d.path().join("remote");
+        std::fs::create_dir(&remote).unwrap();
+        let mut config = vaultbox::Config::defaults(d.path());
+        config.vault_enabled = false;
+        config.quota_remote = format!(":local:{}", remote.display());
         let profile = Profile {
             id: "fixture".into(),
-            config: vaultbox::Config::defaults(d.path()),
+            config,
         };
-        assert!(runtime.enqueue_source(&profile, Task::Snapshots, false));
+        assert!(runtime.enqueue_source(
+            &profile,
+            Task::Mkdir {
+                path: "must-not-exist".into()
+            },
+            false
+        ));
         std::fs::remove_file(&path).unwrap();
         std::fs::create_dir(&path).unwrap();
         let id = runtime.jobs()[0].id.clone();
@@ -1137,10 +1295,19 @@ mod tests {
             Retention::Once,
             || {},
         );
-        assert!(!runtime.running());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut warnings = Vec::new();
+        while runtime.running() {
+            warnings.extend(runtime.poll());
+            assert!(std::time::Instant::now() < deadline);
+            thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(!remote.join("must-not-exist").exists());
         assert!(runtime.blocked());
         assert_eq!(runtime.jobs()[0].state, State::Interrupted);
-        assert!(runtime.take_error().unwrap().contains("Cannot save"));
+        assert!(warnings.iter().any(
+            |event| matches!(event, Event::Warning(reason) if reason.contains("Cannot save"))
+        ));
         assert!(
             runtime
                 .execution()

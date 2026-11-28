@@ -5320,6 +5320,12 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         std::fs::create_dir(&path).unwrap();
         w.launch(0, "fixture-password".into(), &egui::Context::default());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while w.runtime.running() {
+            w.tick(&egui::Context::default(), true);
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         assert!(w.runtime.blocked());
         assert!(!w.runtime.running());
         assert!(
@@ -5359,7 +5365,17 @@ mod tests {
         }
         w.runtime.fixture().jobs.push(selected.clone());
         w.launch(260, String::new(), &egui::Context::default());
-        assert_eq!(w.runtime.fixture().jobs.len(), 250);
+        let Message::StartSaved(committed) = w
+            .runtime
+            .test_receiver()
+            .unwrap()
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap()
+        else {
+            panic!("Expected durable start before command output");
+        };
+        assert_eq!(committed.jobs.len(), 250);
+        assert_eq!(committed.jobs.last().unwrap().id, selected.id);
         assert_eq!(w.runtime.running_id(), Some(selected.id.as_str()));
         assert_eq!(w.runtime.fixture().jobs.last().unwrap().id, selected.id);
         let saved: crate::jobs::Journal =
