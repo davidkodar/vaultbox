@@ -315,7 +315,9 @@ fn termination_signal_cancels_and_persists_before_exit() {
 fn interrupted_run_is_not_replayed_and_logout_support_is_not_assumed() {
     let fixture = Fixture::new();
     let mut worker = fixture.start();
-    fixture.wait(|s| s["jobs"][0]["state"] == "Running");
+    // Running is durable before spawn. Observe tool progress before killing the
+    // owner so this case exercises an interrupted command, not preflight.
+    fixture.wait(|s| s["jobs"][0]["state"] == "Running" && s["jobs"][0]["progress"]["bytes"] == 50);
     // Kill only this fixture's worker. Let the fake storage command exit so it
     // cannot outlive the test. Its result remains unknown to the next owner.
     worker.0.kill().unwrap();
