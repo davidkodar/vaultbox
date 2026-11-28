@@ -50,6 +50,7 @@ mod snapshot_compare;
 mod source_mounts;
 mod startup;
 mod status;
+mod storage_process;
 mod terminal;
 mod theme;
 mod tool_checks;
@@ -64,7 +65,7 @@ use std::{
     env, fs,
     io::{self, Write},
     path::{Path, PathBuf},
-    process::{Child, Command},
+    process::Command,
     thread,
     time::{Duration, Instant},
 };
@@ -79,8 +80,7 @@ fn ask(prompt: &str) -> Result<String> {
 }
 struct App {
     config: Config,
-    mount: Option<Child>,
-    mount_key: Option<cloud_store::KeyPipe>,
+    mount: Option<storage_process::Child>,
     profile_id: String,
     jobs_path: PathBuf,
 }
@@ -125,14 +125,9 @@ impl App {
         );
         println!("Enter the restic password if prompted. Waiting up to 120 seconds for FUSE...");
         let mut command = self.config.restic();
-        self.mount_key =
-            cloud_store::prepare(&mut command, &std::sync::atomic::AtomicBool::new(false))?;
-        let _destination =
-            local_backup::prepare(&mut command, &std::sync::atomic::AtomicBool::new(false))?;
-        let mut child = command
-            .arg("mount")
-            .arg(&self.config.backup_mount)
-            .spawn()?;
+        command.arg("mount").arg(&self.config.backup_mount);
+        let mut child =
+            storage_process::spawn(&mut command, &std::sync::atomic::AtomicBool::new(false))?;
         let deadline = Instant::now() + Duration::from_secs(120);
         loop {
             if let Some(status) = child.try_wait()? {
@@ -478,7 +473,6 @@ fn main() -> Result<()> {
         return App {
             config: catalog.active_config().clone(),
             mount: None,
-            mount_key: None,
             profile_id: catalog.active.clone(),
             jobs_path: terminal::jobs_path(&home),
         }
@@ -572,7 +566,6 @@ fn main() -> Result<()> {
     let mut app = App {
         config: active,
         mount: None,
-        mount_key: None,
         profile_id: catalog.active.clone(),
         jobs_path: terminal::jobs_path(&home),
     };

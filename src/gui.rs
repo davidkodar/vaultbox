@@ -11,7 +11,7 @@ use std::{
     fs,
     io::{BufRead, BufReader},
     path::PathBuf,
-    process::{Child, Command, Stdio},
+    process::{Command, Stdio},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -132,8 +132,7 @@ struct Worker {
     path: PathBuf,
     revision: Option<String>,
     history: PathBuf,
-    mount: Option<Child>,
-    mount_key: Option<crate::cloud_store::KeyPipe>,
+    mount: Option<crate::storage_process::Child>,
     tx: SyncSender<Event>,
     cancel: Arc<AtomicBool>,
 }
@@ -188,18 +187,15 @@ impl Worker {
             "Snapshot mount folder is not empty; choose an empty directory"
         );
         let mut cmd = self.restic(p);
-        self.mount_key = crate::cloud_store::prepare(&mut cmd, &self.cancel)?;
-        let _destination = crate::local_backup::prepare(&mut cmd, &self.cancel)?;
-        let mut child = cmd
-            .arg("mount")
+        cmd.arg("mount")
             .arg(&self.c.backup_mount)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
+            .stderr(Stdio::piped());
+        let mut child = crate::storage_process::spawn(&mut cmd, &self.cancel)?;
         for reader in [
-            Box::new(child.stdout.take().unwrap()) as Box<dyn std::io::Read + Send>,
-            Box::new(child.stderr.take().unwrap()),
+            Box::new(child.take_stdout().unwrap()) as Box<dyn std::io::Read + Send>,
+            Box::new(child.take_stderr().unwrap()),
         ] {
             let tx = self.tx.clone();
             let secret = Zeroizing::new(p.to_owned());
@@ -758,7 +754,6 @@ impl Gui {
             revision,
             history: history_path.clone(),
             mount: None,
-            mount_key: None,
             tx: events.clone(),
             cancel: cancel.clone(),
         };
@@ -4462,7 +4457,6 @@ mod tests {
             revision: None,
             history: dir.join("history"),
             mount: None,
-            mount_key: None,
             tx,
             cancel: Arc::new(AtomicBool::new(false)),
         }

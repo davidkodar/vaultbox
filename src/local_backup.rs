@@ -482,11 +482,35 @@ mod tests {
         fs::write(root.join("mount.json"), report("expected-drive")).unwrap();
         let mut command = crate::repository_access::command(&profile.config, password);
         command.args(["snapshots", "--json"]);
-        let _pinned = prepare(&mut command, &cancel).unwrap();
+        // Delay repository access until after the shared launcher has pinned cwd.
+        // This exercises the same child owner used by jobs and long-lived mounts.
+        let real_restic = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+            .map(|path| path.join("restic"))
+            .find(|path| path.is_file())
+            .unwrap();
+        let helper_dir = root.join("delayed-tool");
+        fs::create_dir(&helper_dir).unwrap();
+        let helper = helper_dir.join("restic");
+        fs::write(&helper, "#!/bin/sh\nwhile [ ! -f \"$RELEASE\" ]; do /bin/sleep 0.01; done\nexec \"$REAL_RESTIC\" \"$@\"\n").unwrap();
+        fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
+        let path = std::env::join_paths(
+            std::iter::once(helper_dir)
+                .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+        )
+        .unwrap();
+        command
+            .env("PATH", path)
+            .env("REAL_RESTIC", real_restic)
+            .env("RELEASE", root.join("release-tool"))
+            .stdout(std::process::Stdio::piped());
+        let mut child = crate::storage_process::spawn(&mut command, &cancel).unwrap();
         let moved = drive_root.join("moved-original");
         fs::rename(&profile.config.repository, &moved).unwrap();
         fs::create_dir(&profile.config.repository).unwrap();
-        let text = crate::process::capture(&mut command, Duration::from_secs(10), &cancel).unwrap();
+        fs::write(root.join("release-tool"), "").unwrap();
+        let mut text = String::new();
+        std::io::Read::read_to_string(&mut child.take_stdout().unwrap(), &mut text).unwrap();
+        assert!(child.wait().unwrap().success());
         let snapshots: Vec<serde_json::Value> = serde_json::from_str(&text).unwrap();
         assert_eq!(
             snapshots.len(),

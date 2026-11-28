@@ -113,22 +113,18 @@ fn execute(
         !cancel.load(Ordering::Relaxed),
         "Operation cancelled before starting"
     );
-    let _destination = crate::local_backup::prepare(cmd, cancel)?;
-    let _cloud_key = crate::cloud_store::prepare(cmd, cancel)?;
     let program = cmd.get_program().to_string_lossy().into_owned();
     let secret = diagnostic_password(cmd, std::env::var_os("RESTIC_PASSWORD"));
     cmd.process_group(0)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = cmd.spawn().with_context(|| {
-        format!("Cannot start {program}. Check that it is installed and executable.")
-    })?;
+    let mut child = crate::storage_process::spawn(cmd, cancel)?;
     let output = Arc::new(output);
     let finished = Arc::new(AtomicBool::new(false));
     let out = reader(
         Pipe {
-            inner: child.stdout.take().unwrap(),
+            inner: child.take_stdout().unwrap(),
             finished: finished.clone(),
             draining: None,
         },
@@ -139,7 +135,7 @@ fn execute(
     );
     let err = reader(
         Pipe {
-            inner: child.stderr.take().unwrap(),
+            inner: child.take_stderr().unwrap(),
             finished: finished.clone(),
             draining: None,
         },

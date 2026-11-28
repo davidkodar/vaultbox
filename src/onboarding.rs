@@ -6,7 +6,7 @@ use std::{
     io::{Read, Write},
     os::unix::{fs::PermissionsExt, net::UnixStream, process::CommandExt},
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::{Command, Stdio},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -639,10 +639,9 @@ struct Session {
     _dir: tempfile::TempDir,
     config: PathBuf,
     socket: PathBuf,
-    child: Child,
+    child: crate::storage_process::Child,
     cancel: Arc<AtomicBool>,
     stopped: bool,
-    _key_channel: Option<crate::cloud_store::KeyPipe>,
 }
 impl Session {
     fn new(cancel: Arc<AtomicBool>) -> Result<Self> {
@@ -678,11 +677,9 @@ impl Session {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
-        let key_channel = crate::cloud_store::prepare(&mut command, &cancel)?;
-        let mut child = command
-            .spawn()
+        let mut child = crate::storage_process::spawn(&mut command, &cancel)
             .context("Cannot start the rclone setup engine")?;
-        let stderr = child.stderr.take().unwrap();
+        let stderr = child.take_stderr().unwrap();
         thread::spawn(move || {
             use std::io::{BufRead, BufReader};
             // Never forward general rclone output: it can contain credentials.
@@ -709,7 +706,6 @@ impl Session {
             child,
             cancel,
             stopped: false,
-            _key_channel: key_channel,
         };
         let until = Instant::now() + Duration::from_secs(5);
         while !s.socket.exists() {

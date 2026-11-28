@@ -15,7 +15,7 @@ Vaultbox does not implement its own encryption or backup format.
 | Diagnostics | `status.rs` | Read-only collection and categorized checks shared by GUI and CLI |
 | Terminal jobs | `terminal.rs` | Adapter to the shared durable runtime, with signal cancellation |
 | Path editing | `path_edit.rs` | Lossless text conversion and representation checks |
-| Processes | `process.rs` | Process groups, bounded output, cancellation, timeouts and prompted-password redaction |
+| Processes | `storage_process.rs`, `process.rs` | Shared secure launch and child resource lifetime; process groups, bounded output, cancellation, timeouts and password redaction |
 | Providers | `catalog.rs`, `onboarding.rs`, `account.rs`, `rclone_document.rs` | Profiles, private staged rclone setup and supported token renewal |
 | Encryption | `provision.rs`, `security.rs` | New crypt/restic workflows, recovery acknowledgment and configuration checks |
 | Backups | `plans.rs`, `scheduling.rs`, `retention.rs` | Saved plans, shared readiness/dispatch, stable tags and exact-ID retention decisions |
@@ -94,8 +94,16 @@ path. Scheduling and queued execution wait for that identity; process execution
 checks again. `local_backup::prepare` opens and verifies the directory and sets
 the restic child working directory through `fchdir`; repository access uses `.`.
 The open directory anchors access across a visible path replacement. Unprepared
-guarded commands point at an invalid repository and fail closed. Direct FUSE
-mount launches use the same preparation step.
+guarded commands point at an invalid repository and fail closed. Jobs, GUI/terminal FUSE mounts and provider sign-in sessions all launch through
+`storage_process::spawn`. It checks cancellation, prepares the destination before
+cloud credentials, checks cancellation again, and returns a child owner retaining
+both resources. Failed launches release their resources; dropping a live child
+kills and reaps it before releasing its credential channel. Adapters retain their
+own I/O, timeout and graceful shutdown policies. Cloud keys use sealed descriptor
+channels; this does not change restic's existing password transport or policy.
+Tool builders still encode repository/configuration selection in command arguments
+and guard metadata, interpreted by the launch helpers. Build a fresh command for
+each launch because preparation may install a descriptor-dependent pre-exec hook.
 
 New setup uses a new child directory and refuses existing folders; import verifies
 access to an existing repository. Local profiles are backup-only and reject raw
