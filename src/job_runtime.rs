@@ -29,6 +29,12 @@ pub(crate) enum Message {
 }
 pub enum Event {
     ScheduleSaved(crate::plans::Plans),
+    PlanEdited {
+        plans: crate::plans::Plans,
+        entry: Box<history::Entry>,
+        warning: Option<String>,
+    },
+    PlanEditFailed(String),
     Log(String),
     Warning(String),
     Finished {
@@ -46,10 +52,18 @@ struct Commit {
     persisted: bool,
     warnings: Vec<String>,
 }
-struct DispatchCommit {
-    journal: Option<Journal>,
-    plans: Option<crate::plans::Plans>,
-    error: Option<String>,
+enum DispatchCommit {
+    Scheduled {
+        journal: Option<Journal>,
+        plans: Option<crate::plans::Plans>,
+        error: Option<String>,
+    },
+    Edited(Result<PlanCommit, String>),
+}
+struct PlanCommit {
+    plans: crate::plans::Plans,
+    entry: history::Entry,
+    warning: Option<String>,
 }
 
 enum Review {
@@ -74,7 +88,11 @@ impl Review {
 
 type JournalStore = Arc<dyn Fn(&mut Journal, &std::path::Path) -> anyhow::Result<()> + Send + Sync>;
 
+type PlanStore =
+    Arc<dyn Fn(&mut crate::plans::Plans, &std::path::Path) -> anyhow::Result<()> + Send + Sync>;
+
 pub struct Runtime {
+    plan_store: PlanStore,
     journal_store: JournalStore,
     starting: bool,
     state_save: Option<Receiver<Result<Journal, String>>>,
@@ -187,6 +205,7 @@ impl Runtime {
             plan_monitor: Default::default(),
             network_monitor: Default::default(),
             journal,
+            plan_store: Arc::new(crate::plans::Plans::save),
             journal_store: Arc::new(Journal::save),
             starting: false,
             state_save: None,
@@ -459,6 +478,7 @@ impl Runtime {
         journal.jobs.push(queued_job(profile, task, true));
         let path = self.path.clone();
         let store = self.journal_store.clone();
+        let plan_store = self.plan_store.clone();
         let (tx, rx) = mpsc::channel();
         self.dispatching = Some(rx);
         self.permit = Some(permit);
@@ -466,20 +486,20 @@ impl Runtime {
             // The ordering is a recovery contract: never advance the schedule
             // unless an interrupted job can be discovered after a crash.
             let result = match store(&mut journal, &path) {
-                Err(error) => DispatchCommit {
+                Err(error) => DispatchCommit::Scheduled {
                     journal: None,
                     plans: None,
                     error: Some(format!(
                         "Cannot save scheduled job: {error:#}. New jobs are stopped; the schedule was not advanced."
                     )),
                 },
-                Ok(()) => match plans.save(&plans_path) {
-                    Ok(()) => DispatchCommit {
+                Ok(()) => match plan_store(&mut plans, &plans_path) {
+                    Ok(()) => DispatchCommit::Scheduled {
                         journal: Some(journal),
                         plans: Some(plans),
                         error: None,
                     },
-                    Err(error) => DispatchCommit {
+                    Err(error) => DispatchCommit::Scheduled {
                         journal: Some(journal),
                         plans: None,
                         error: Some(format!(
@@ -487,6 +507,41 @@ impl Runtime {
                         )),
                     },
                 },
+            };
+            let _ = tx.send(result);
+        }));
+        true
+    }
+
+    /// Accepted edits stay invisible until the durable save completes.
+    pub fn edit_plans(&mut self, mut plans: crate::plans::Plans, entry: history::Entry) -> bool {
+        if self.blocked || self.running() || self.finishing.is_some() {
+            return false;
+        }
+        let Some(permit) = self.execution.acquire(self.cancel.clone(), false) else {
+            return false;
+        };
+        let path = self.path.with_file_name("plans.json");
+        let history_path = self.path.with_file_name("history.jsonl");
+        let store = self.plan_store.clone();
+        let (tx, rx) = mpsc::channel();
+        self.dispatching = Some(rx);
+        self.permit = Some(permit);
+        self.dispatch_worker = Some(thread::spawn(move || {
+            let result = match store(&mut plans, &path) {
+                Ok(()) => {
+                    let warning = history::append(&history_path, &entry)
+                        .err()
+                        .map(|e| format!("Plan saved, but Activity could not be saved: {e:#}"));
+                    DispatchCommit::Edited(Ok(PlanCommit {
+                        plans,
+                        entry,
+                        warning,
+                    }))
+                }
+                Err(e) => {
+                    DispatchCommit::Edited(Err(format!("Plan changes were not saved: {e:#}")))
+                }
             };
             let _ = tx.send(result);
         }));
@@ -835,23 +890,42 @@ impl Runtime {
                 Ok(commit) => {
                     self.dispatching = None;
                     self.permit = None;
-                    if let Some(journal) = commit.journal {
-                        self.journal = journal;
+                    match commit {
+                        DispatchCommit::Edited(result) => {
+                            self.apply_deferred_cancellations();
+                            return vec![match result {
+                                Ok(commit) => Event::PlanEdited {
+                                    plans: commit.plans,
+                                    entry: Box::new(commit.entry),
+                                    warning: commit.warning,
+                                },
+                                Err(error) => Event::PlanEditFailed(error),
+                            }];
+                        }
+                        DispatchCommit::Scheduled {
+                            journal,
+                            plans,
+                            error,
+                        } => {
+                            if let Some(journal) = journal {
+                                self.journal = journal;
+                            }
+                            if let Some(error) = error {
+                                self.blocked = true;
+                                self.error = Some(error.clone());
+                                return vec![Event::Warning(error)];
+                            }
+                            self.apply_deferred_cancellations();
+                            return plans.into_iter().map(Event::ScheduleSaved).collect();
+                        }
                     }
-                    if let Some(error) = commit.error {
-                        self.blocked = true;
-                        self.error = Some(error.clone());
-                        return vec![Event::Warning(error)];
-                    }
-                    self.apply_deferred_cancellations();
-                    return commit.plans.into_iter().map(Event::ScheduleSaved).collect();
                 }
                 Err(mpsc::TryRecvError::Empty) => return vec![],
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.dispatching = None;
                     self.permit = None;
                     self.blocked = true;
-                    return vec![Event::Warning("Scheduled persistence stopped unexpectedly. Jobs are blocked; restart to review interrupted work.".into())];
+                    return vec![Event::Warning("Plan persistence stopped unexpectedly. Jobs are blocked; restart to review interrupted work.".into())];
                 }
             }
         }
@@ -1169,6 +1243,128 @@ impl Drop for Runtime {
 mod tests {
     use super::*;
     use crate::credentials::{Credentials, Retention};
+    #[test]
+    fn manual_plan_save_holds_admission_and_shutdown_without_blocking_poll() {
+        use std::sync::Mutex;
+        use std::time::{Duration, Instant};
+        for fail in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let mut runtime = Runtime::new(root.path().join("jobs.json"));
+            let plans = crate::plans::Plans::load(&root.path().join("plans.json")).unwrap();
+            let entry = history::Entry {
+                time: 1,
+                provider_id: "test".into(),
+                provider_name: "Test".into(),
+                action: "Edit plan".into(),
+                source: "Manual".into(),
+                outcome: "Succeeded".into(),
+                seconds: 0.,
+                detail: "Test".into(),
+            };
+            let (entered_tx, entered_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel();
+            let release_rx = Mutex::new(release_rx);
+            runtime.plan_store = Arc::new(move |plans, path| {
+                entered_tx.send(()).unwrap();
+                release_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap();
+                if fail {
+                    anyhow::bail!("injected plan save failure");
+                }
+                plans.save(path)
+            });
+            let started = Instant::now();
+            assert!(runtime.edit_plans(plans.clone(), entry.clone()));
+            assert!(started.elapsed() < Duration::from_secs(1));
+            entered_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+            assert!(runtime.running());
+            assert!(!runtime.edit_plans(plans, entry));
+            assert!(runtime.poll().is_empty());
+            assert!(!root.path().join("plans.json").exists());
+            assert!(!root.path().join("history.jsonl").exists());
+            let execution = runtime.execution();
+            execution.stop();
+            assert!(!execution.ready_to_close());
+            release_tx.send(()).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let events = loop {
+                let events = runtime.poll();
+                if !events.is_empty() {
+                    break events;
+                }
+                assert!(Instant::now() < deadline);
+                thread::sleep(Duration::from_millis(5));
+            };
+            assert!(execution.ready_to_close());
+            assert!(!runtime.running());
+            if fail {
+                assert!(
+                    matches!(&events[0], Event::PlanEditFailed(error) if error.contains("injected"))
+                );
+                assert!(!root.path().join("history.jsonl").exists());
+            } else {
+                assert!(matches!(
+                    &events[0],
+                    Event::PlanEdited { warning: None, .. }
+                ));
+                assert!(
+                    crate::plans::Plans::load(&root.path().join("plans.json"))
+                        .unwrap()
+                        .revision
+                        .is_some()
+                );
+                assert_eq!(
+                    history::load(&root.path().join("history.jsonl"))
+                        .unwrap()
+                        .len(),
+                    1
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn manual_plan_history_failure_preserves_the_durable_plan() {
+        let root = tempfile::tempdir().unwrap();
+        let mut runtime = Runtime::new(root.path().join("jobs.json"));
+        std::fs::create_dir(root.path().join("history.jsonl")).unwrap();
+        let plans = crate::plans::Plans::load(&root.path().join("plans.json")).unwrap();
+        let entry = history::Entry {
+            time: 1,
+            provider_id: "test".into(),
+            provider_name: "Test".into(),
+            action: "Edit plan".into(),
+            source: "Manual".into(),
+            outcome: "Succeeded".into(),
+            seconds: 0.,
+            detail: "Test".into(),
+        };
+        assert!(runtime.edit_plans(plans, entry));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let events = runtime.poll();
+            if !events.is_empty() {
+                assert!(
+                    matches!(&events[0], Event::PlanEdited { warning: Some(warning), .. } if warning.contains("Plan saved, but Activity"))
+                );
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline);
+            thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(!runtime.blocked());
+        assert!(!runtime.running());
+        assert!(
+            crate::plans::Plans::load(&root.path().join("plans.json"))
+                .unwrap()
+                .revision
+                .is_some()
+        );
+    }
+
     fn queue_profile(root: &std::path::Path) -> Profile {
         Profile {
             id: "queue-fixture".into(),

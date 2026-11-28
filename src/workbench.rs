@@ -378,6 +378,7 @@ pub struct Workbench {
     plan_name: String,
     plan_new: bool,
     plan_edit: Option<crate::plans::Plan>,
+    pending_plan_edit: Option<(String, crate::plans::Plan)>,
     plan_remove: Option<crate::plans::Plan>,
     plan_folders: String,
     source_capture: Option<SourceCapture>,
@@ -410,6 +411,7 @@ impl Workbench {
             plan_name: String::new(),
             plan_new: false,
             plan_edit: None,
+            pending_plan_edit: None,
             plan_remove: None,
             plan_folders: String::new(),
             source_capture: None,
@@ -1335,6 +1337,33 @@ impl Workbench {
         for event in self.runtime.poll() {
             match event {
                 crate::job_runtime::Event::ScheduleSaved(plans) => self.plans = plans,
+                crate::job_runtime::Event::PlanEdited {
+                    plans,
+                    entry,
+                    warning,
+                } => {
+                    self.plans = plans;
+                    self.pending_plan_edit = None;
+                    self.completed.push(*entry);
+                    if let Some(warning) = warning {
+                        self.error = Some(warning);
+                    }
+                }
+                crate::job_runtime::Event::PlanEditFailed(error) => {
+                    self.plans_error = Some(format!(
+                        "Scheduling paused after a plan-save failure: {error}"
+                    ));
+                    self.error = Some(error);
+                    if let Some((action, plan)) = self.pending_plan_edit.take() {
+                        if action == "Remove backup plan" {
+                            self.plan_remove = Some(plan);
+                        } else {
+                            self.plan_new = action == "Create backup plan";
+                            self.plan_folders = plan_folder_text(&plan.folders).unwrap_or_default();
+                            self.plan_edit = Some(plan);
+                        }
+                    }
+                }
                 crate::job_runtime::Event::Warning(error) => self.error = Some(error),
                 crate::job_runtime::Event::Log(line) => {
                     self.logs.push_back(line);
@@ -2148,25 +2177,20 @@ impl Workbench {
     }
     fn commit_plans(
         &mut self,
-        mut next: crate::plans::Plans,
+        next: crate::plans::Plans,
         action: &str,
         plan: &crate::plans::Plan,
     ) -> bool {
         if self.runtime.dispatch_pending() {
-            self.error = Some("A scheduled backup is being saved. Wait for it to finish before saving plan changes.".into());
+            self.error = Some(
+                "Backup plans are being saved. Wait for it to finish before saving plan changes."
+                    .into(),
+            );
             return false;
         }
         if self.runtime.blocked() || self.plans_error.is_some() {
             return false;
         }
-        if let Err(e) = next.save(&self.path.with_file_name("plans.json")) {
-            self.error = Some(format!("Plan changes were not saved: {e:#}"));
-            self.plans_error = Some(format!(
-                "Scheduling paused after a plan-save failure: {e:#}"
-            ));
-            return false;
-        }
-        self.plans = next;
         let entry = history::Entry {
             time: history::now(),
             provider_id: plan.provider_id.clone(),
@@ -2183,12 +2207,12 @@ impl Workbench {
                 plan.folders.len()
             ),
         };
-        if let Err(e) = history::append(&self.path.with_file_name("history.jsonl"), &entry) {
-            self.error = Some(format!(
-                "Plan saved, but Activity could not be saved: {e:#}"
-            ));
+        if !self.runtime.edit_plans(next, entry) {
+            self.error =
+                Some("Wait for the current operation to finish before saving plan changes.".into());
+            return false;
         }
-        self.completed.push(entry);
+        self.pending_plan_edit = Some((action.into(), plan.clone()));
         true
     }
     fn plan_readiness(
@@ -2239,8 +2263,7 @@ impl Workbench {
     }
     pub fn review_computer_plan(&mut self, plan: crate::plans::Plan) {
         if self.runtime.dispatch_pending() {
-            self.error =
-                Some("Wait for the scheduled backup to be saved before editing plans.".into());
+            self.error = Some("Wait for backup plans to be saved before editing plans.".into());
             return;
         }
         match plan_folder_text(&plan.folders) {
@@ -2256,9 +2279,7 @@ impl Workbench {
         if self.runtime.dispatch_pending() {
             ui.heading("Backup plans");
             ui.spinner();
-            ui.label(
-                "Saving scheduled backup… Plan controls will be available when saving finishes.",
-            );
+            ui.label("Saving backup plans… Plan controls will be available when saving finishes.");
             return;
         }
         if self.recovery_blocks(p) {
@@ -6874,6 +6895,7 @@ mod tests {
             "Create backup plan",
             &plan
         ));
+        settle_dispatch(&mut w);
         let original = std::fs::read(d.path().join("plans.json")).unwrap();
         let mut draft = plan.clone();
         draft.name = "Renamed".into();
@@ -6906,6 +6928,7 @@ mod tests {
             "Valid Save must close the editor: {:?}",
             w.error
         );
+        settle_dispatch(&mut w);
         let saved = crate::plans::Plans::load(&d.path().join("plans.json")).unwrap();
         assert_eq!(saved.items[0].name, "Renamed");
         assert_eq!(saved.items[0].interval_hours, 48);
@@ -6931,9 +6954,11 @@ mod tests {
         click_dialog(&mut w, &profile, "Remove plan");
         assert!(w.plan_remove.is_some());
         assert_eq!(w.plans.items.len(), 1);
+        settle_manual_queue(&mut w);
         w.runtime.fixture().jobs.last_mut().unwrap().state = State::Cancelled;
         click_dialog(&mut w, &profile, "Remove plan");
         assert!(w.plan_remove.is_none());
+        settle_dispatch(&mut w);
         assert!(
             crate::plans::Plans::load(&d.path().join("plans.json"))
                 .unwrap()
@@ -6970,12 +6995,14 @@ mod tests {
             revision: None,
         };
         assert!(w.commit_plans(next, "Create backup plan", &plan));
+        settle_dispatch(&mut w);
         let mut changed = plan.clone();
         changed.name = "Renamed".into();
         changed.interval_hours = 48;
         let mut next = w.plans.clone();
         next.items[0] = changed.clone();
         assert!(w.commit_plans(next, "Update backup plan", &changed));
+        settle_dispatch(&mut w);
         assert_eq!(w.plans.items[0].tag(), plan.tag());
         let path = d.path().join("plans.json");
         let saved = std::fs::read(&path).unwrap();
@@ -6983,7 +7010,10 @@ mod tests {
         std::fs::create_dir(&path).unwrap();
         let mut next = w.plans.clone();
         next.items[0].name = "Not saved".into();
-        assert!(!w.commit_plans(next, "Update backup plan", &changed));
+        assert!(w.commit_plans(next, "Update backup plan", &changed));
+        settle_dispatch(&mut w);
+        assert!(w.plans_error.is_some());
+        assert_eq!(w.plan_edit.as_ref().unwrap().name, changed.name);
         assert_eq!(w.plans.items[0].name, "Renamed");
         assert_eq!(w.completed.len(), 2);
         std::fs::remove_dir(&path).unwrap();
@@ -6995,6 +7025,7 @@ mod tests {
         let mut next = w.plans.clone();
         next.items.clear();
         assert!(w.commit_plans(next, "Remove backup plan", &changed));
+        settle_dispatch(&mut w);
         assert!(w.plans.items.is_empty());
         assert_eq!(std::fs::read_to_string(snapshot).unwrap(), "keep");
         assert_eq!(

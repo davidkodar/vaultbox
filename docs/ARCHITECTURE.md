@@ -174,7 +174,14 @@ interrupted and blocks further jobs. Cancellation takes precedence over all thre
 preflight holds (network, source drive and cloud unlock). Review flags are applied
 to the saved snapshot, not the visible journal: recovery holds and unconfirmed
 restore indicators remain until polling adopts the durable result. Failures retain
-the last acknowledged state. Manual plan edits still use synchronous persistence.
+the last acknowledged state.
+
+Manual plan edits and their Activity entries also persist on the runtime worker.
+Execution admission, scheduling and shutdown wait for acknowledgement. The UI
+adopts the new plans only after a successful save. Failed saves retain the previous
+plans, pause scheduling and restore the draft for review; external-edit revision
+checks still prevent overwriting another writer. An Activity failure after a
+successful plan save is reported separately and does not undo the saved plan.
 
 Job completion writes the journal and Activity on a persistence worker. Execution
 admission remains occupied until that worker reports durable completion; new

@@ -891,6 +891,7 @@ fn recurring_computer_plan_requires_review_and_saves_a_recipe_not_a_stale_kit() 
                 "Draft is not an enabled or persisted schedule"
             );
             h.click("Save plan");
+            h.wait_idle();
             let plans = crate::plans::Plans::load(&path).unwrap();
             assert_eq!(plans.items.len(), 1);
             let plan = &plans.items[0];

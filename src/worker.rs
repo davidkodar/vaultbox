@@ -221,6 +221,11 @@ impl Worker {
         for event in self.runtime.poll() {
             match event {
                 Event::ScheduleSaved(plans) => self.plans = plans,
+                Event::PlanEdited { plans, warning, .. } => {
+                    self.plans = plans;
+                    self.error = warning;
+                }
+                Event::PlanEditFailed(error) => self.error = Some(error),
                 Event::Warning(error) => self.error = Some(error),
                 Event::Finished { job, persisted, .. } => {
                     if !persisted {
