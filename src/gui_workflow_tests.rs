@@ -1237,18 +1237,44 @@ fn first_backup_guide_reviews_exclusions_and_blocks_changed_patterns() {
             assert!(h.jobs().is_empty());
             fs::write(&h.app.c.excludes, "unexpected-new-rule\n").unwrap();
             h.click("Start backup");
+            // Hold Activity persistence after the journal is saved, exposing the
+            // gap between an on-disk terminal state and UI completion delivery.
+            use std::os::fd::AsRawFd;
+            let lock = fs::File::create(root.join("state/vaultbox/history.history-lock")).unwrap();
+            assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) }, 0);
             h.unlock();
             h.wait_state(crate::jobs::State::Failed);
             assert!(!root.join("backup-args").exists());
             let job = h.jobs().last().unwrap().clone();
             assert!(job.detail.contains("exclusions"), "{}", job.detail);
+            assert!(
+                h.app.workbench.active(),
+                "completion must still own admission"
+            );
+            drop(lock);
+            // The saved journal can lead the GUI: wait for completion delivery
+            // and admission release before interacting with the next action.
+            let deadline = Instant::now() + Duration::from_secs(8);
+            while h.app.workbench.active() {
+                h.frame(Vec::new());
+                assert!(
+                    Instant::now() < deadline,
+                    "UI did not finish processing completion"
+                );
+                thread::sleep(Duration::from_millis(10));
+            }
             h.app.page = 3;
             h.click("Reload saved patterns");
-            for _ in 0..200 {
+            let deadline = Instant::now() + Duration::from_secs(8);
+            loop {
                 h.frame(Vec::new());
                 if h.app.original == "unexpected-new-rule\n" {
                     break;
                 }
+                assert!(
+                    Instant::now() < deadline,
+                    "Reload did not deliver saved patterns"
+                );
                 thread::sleep(Duration::from_millis(10));
             }
             assert_eq!(h.app.original, "unexpected-new-rule\n");
