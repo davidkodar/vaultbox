@@ -28,6 +28,7 @@ pub(crate) enum Message {
     SourceLost(String),
 }
 pub enum Event {
+    ScheduleSaved(crate::plans::Plans),
     Log(String),
     Warning(String),
     Finished {
@@ -45,11 +46,19 @@ struct Commit {
     persisted: bool,
     warnings: Vec<String>,
 }
+struct DispatchCommit {
+    journal: Option<Journal>,
+    plans: Option<crate::plans::Plans>,
+    error: Option<String>,
+}
+
 type JournalStore = Arc<dyn Fn(&mut Journal, &std::path::Path) -> anyhow::Result<()> + Send + Sync>;
 
 pub struct Runtime {
     journal_store: JournalStore,
     starting: bool,
+    dispatching: Option<Receiver<DispatchCommit>>,
+    dispatch_worker: Option<thread::JoinHandle<()>>,
     journal: Journal,
     source_monitor: crate::source_mounts::Monitor,
     plan_monitor: crate::plan_monitor::Monitor,
@@ -88,6 +97,26 @@ pub fn uses_cloud(job: &Job) -> bool {
             | Task::OpenRecoveredFirefox { .. }
     ) && (!job.task.needs_password() || job.config.repository.starts_with("rclone:"))
 }
+fn queued_job(p: &Profile, task: Task, automatic: bool) -> Job {
+    Job {
+        id: jobs::id(),
+        provider_id: p.id.clone(),
+        provider_name: p.config.name.clone(),
+        config: p.config.clone(),
+        task,
+        state: State::Queued,
+        created: history::now(),
+        started: None,
+        finished: None,
+        detail: String::new(),
+        progress: None,
+        automatic,
+        recovery_reviewed: false,
+        restore_confirmed: None,
+        retention: None,
+    }
+}
+
 impl Runtime {
     pub fn new(path: PathBuf) -> Self {
         let loaded = Journal::load(&path);
@@ -134,6 +163,8 @@ impl Runtime {
             journal,
             journal_store: Arc::new(Journal::save),
             starting: false,
+            dispatching: None,
+            dispatch_worker: None,
             path,
             blocked,
             error,
@@ -161,7 +192,10 @@ impl Runtime {
         self.blocked
     }
     pub fn running(&self) -> bool {
-        self.running.is_some()
+        self.running.is_some() || self.dispatch_pending()
+    }
+    pub fn dispatch_pending(&self) -> bool {
+        self.dispatching.is_some()
     }
     pub fn active(&self) -> bool {
         self.running() || self.journal.jobs.iter().any(|j| j.state.unfinished())
@@ -183,7 +217,7 @@ impl Runtime {
             self.request_cancel();
             return;
         }
-        if self.starting {
+        if self.starting || self.dispatch_pending() {
             return;
         }
         if let Some(job) = self
@@ -221,36 +255,73 @@ impl Runtime {
         }
     }
     pub fn enqueue_source(&mut self, p: &Profile, task: Task, automatic: bool) -> bool {
-        if self.starting || self.finishing.is_some() {
+        if self.starting || self.finishing.is_some() || self.dispatch_pending() {
             self.error = Some("A job is saving its state. Retry when saving has finished.".into());
             return false;
         }
         if self.blocked {
             return false;
         }
-        self.journal.jobs.push(Job {
-            id: jobs::id(),
-            provider_id: p.id.clone(),
-            provider_name: p.config.name.clone(),
-            config: p.config.clone(),
-            task,
-            state: State::Queued,
-            created: history::now(),
-            started: None,
-            finished: None,
-            detail: String::new(),
-            progress: None,
-            automatic,
-            recovery_reviewed: false,
-            restore_confirmed: None,
-            retention: None,
-        });
+        self.journal.jobs.push(queued_job(p, task, automatic));
         if !self.save() {
             self.journal.jobs.pop();
             return false;
         }
         true
     }
+    /// Accept a scheduled dispatch. Success means accepted, not yet persisted.
+    /// Poll emits ScheduleSaved only after queue intent and due time are durable.
+    pub fn dispatch_plan(
+        &mut self,
+        profile: &Profile,
+        task: Task,
+        mut plans: crate::plans::Plans,
+        plans_path: PathBuf,
+    ) -> bool {
+        if self.blocked || self.running() || self.finishing.is_some() {
+            return false;
+        }
+        let Some(permit) = self.execution.acquire(self.cancel.clone(), false) else {
+            return false;
+        };
+        let mut journal = self.journal.clone();
+        journal.jobs.push(queued_job(profile, task, true));
+        let path = self.path.clone();
+        let store = self.journal_store.clone();
+        let (tx, rx) = mpsc::channel();
+        self.dispatching = Some(rx);
+        self.permit = Some(permit);
+        self.dispatch_worker = Some(thread::spawn(move || {
+            // The ordering is a recovery contract: never advance the schedule
+            // unless an interrupted job can be discovered after a crash.
+            let result = match store(&mut journal, &path) {
+                Err(error) => DispatchCommit {
+                    journal: None,
+                    plans: None,
+                    error: Some(format!(
+                        "Cannot save scheduled job: {error:#}. New jobs are stopped; the schedule was not advanced."
+                    )),
+                },
+                Ok(()) => match plans.save(&plans_path) {
+                    Ok(()) => DispatchCommit {
+                        journal: Some(journal),
+                        plans: Some(plans),
+                        error: None,
+                    },
+                    Err(error) => DispatchCommit {
+                        journal: Some(journal),
+                        plans: None,
+                        error: Some(format!(
+                            "Backup queued, but its next due time could not be saved: {error:#}. New jobs are stopped; restart and review interrupted work before scheduling resumes."
+                        )),
+                    },
+                },
+            };
+            let _ = tx.send(result);
+        }));
+        true
+    }
+
     pub fn recovery_count(&self) -> usize {
         self.journal
             .jobs
@@ -294,7 +365,7 @@ impl Runtime {
     }
 
     pub fn acknowledge_recovery(&mut self, id: &str) {
-        if self.starting || self.finishing.is_some() {
+        if self.starting || self.finishing.is_some() || self.dispatch_pending() {
             return;
         }
         if let Some(index) = self
@@ -347,7 +418,7 @@ impl Runtime {
         retention: crate::credentials::Retention,
         wake: impl Fn() + Send + Sync + 'static,
     ) {
-        if self.blocked || self.running.is_some() {
+        if self.blocked || self.running() {
             return;
         }
         let Some(index) = self.journal.jobs.iter().position(|job| job.id == id) else {
@@ -515,6 +586,30 @@ impl Runtime {
         self.source_monitor.poll();
         self.plan_monitor.poll();
         self.network_monitor.poll();
+        if let Some(rx) = &self.dispatching {
+            match rx.try_recv() {
+                Ok(commit) => {
+                    self.dispatching = None;
+                    self.permit = None;
+                    if let Some(journal) = commit.journal {
+                        self.journal = journal;
+                    }
+                    if let Some(error) = commit.error {
+                        self.blocked = true;
+                        self.error = Some(error.clone());
+                        return vec![Event::Warning(error)];
+                    }
+                    return commit.plans.into_iter().map(Event::ScheduleSaved).collect();
+                }
+                Err(mpsc::TryRecvError::Empty) => return vec![],
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.dispatching = None;
+                    self.permit = None;
+                    self.blocked = true;
+                    return vec![Event::Warning("Scheduled persistence stopped unexpectedly. Jobs are blocked; restart to review interrupted work.".into())];
+                }
+            }
+        }
         if let Some(rx) = &self.finishing {
             match rx.try_recv() {
                 Ok(commit) => {
@@ -814,6 +909,10 @@ impl Drop for Runtime {
         // leave its worker blocked while holding storage ownership.
         self.rx.take();
         self.finishing.take();
+        self.dispatching.take();
+        if let Some(worker) = self.dispatch_worker.take() {
+            let _ = worker.join();
+        }
         if let Some(worker) = self.commit_worker.take() {
             let _ = worker.join();
         }
@@ -835,6 +934,119 @@ impl Drop for Runtime {
 mod tests {
     use super::*;
     use crate::credentials::{Credentials, Retention};
+    #[test]
+    fn scheduled_dispatch_holds_admission_and_never_advances_before_queue_is_saved() {
+        use std::sync::Mutex;
+        use std::time::{Duration, Instant};
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("jobs.json");
+        let plans_path = root.path().join("plans.json");
+        let profile = Profile {
+            id: "fixture".into(),
+            config: vaultbox::Config::defaults(root.path()),
+        };
+        let mut plans = crate::plans::Plans::load(&plans_path).unwrap();
+        plans.items.push(crate::plans::Plan {
+            computer: None,
+            wait_for_network: false,
+            source_mounts: None,
+            id: "daily".into(),
+            name: "Daily".into(),
+            provider_id: profile.id.clone(),
+            config: profile.config.clone(),
+            folders: vec![root.path().into()],
+            interval_hours: 24,
+            enabled: true,
+            next_due: 1,
+            retention: Default::default(),
+        });
+        plans.save(&plans_path).unwrap();
+        let mut next = plans.clone();
+        next.items[0].advance(100);
+        let mut runtime = Runtime::new(path.clone());
+        assert!(runtime.save_fixture());
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let release_rx = Mutex::new(release_rx);
+        runtime.journal_store = Arc::new(move |journal, path| {
+            entered_tx.send(()).unwrap();
+            release_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+            journal.save(path)
+        });
+        let started = Instant::now();
+        assert!(runtime.dispatch_plan(
+            &profile,
+            next.items[0].task(),
+            next.clone(),
+            plans_path.clone()
+        ));
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "dispatch blocked on storage"
+        );
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let started = Instant::now();
+        assert!(runtime.poll().is_empty());
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "poll blocked on storage"
+        );
+        assert!(runtime.running());
+        assert!(
+            runtime.jobs().is_empty(),
+            "Unsaved queue intent must not be launchable"
+        );
+        assert_eq!(
+            crate::plans::Plans::load(&plans_path).unwrap().items[0].next_due,
+            1
+        );
+        assert!(Journal::load(&path).unwrap().jobs.is_empty());
+        assert!(
+            runtime
+                .execution()
+                .acquire(Arc::new(AtomicBool::new(false)), false)
+                .is_none()
+        );
+        assert!(!runtime.dispatch_plan(&profile, next.items[0].task(), next, plans_path.clone()));
+        assert!(!runtime.enqueue_source(&profile, Task::Snapshots, false));
+        assert!(!runtime.cancel_queue());
+        release_tx.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut adopted = false;
+        while runtime.dispatch_pending() {
+            for event in runtime.poll() {
+                if let Event::ScheduleSaved(saved) = event {
+                    plans = saved;
+                    adopted = true;
+                }
+            }
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(adopted);
+        assert_eq!(runtime.jobs().len(), 1);
+        assert_eq!(runtime.jobs()[0].state, State::Queued);
+        assert_eq!(plans.items[0].next_due, 86500);
+        assert_eq!(
+            crate::plans::Plans::load(&plans_path).unwrap().items[0].next_due,
+            86500
+        );
+        assert_eq!(
+            Journal::load(&path).unwrap().jobs[0].state,
+            State::Interrupted
+        );
+        assert!(
+            runtime
+                .execution()
+                .acquire(Arc::new(AtomicBool::new(false)), false)
+                .is_some()
+        );
+    }
+
     #[test]
     fn durable_start_keeps_poll_responsive_and_blocks_storage_until_saved() {
         use std::sync::Mutex;

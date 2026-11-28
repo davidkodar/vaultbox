@@ -148,8 +148,17 @@ resolution or storage commands. Execution admission stays occupied during that
 write; competing journal mutations are rejected until polling adopts the saved
 snapshot. A failed start write blocks new jobs and reports an interrupted operation.
 Cancellation during the write prevents storage work after the write completes.
-Enqueue, preflight holds, cancellation of queued jobs, recovery acknowledgement,
-restore confirmation and plan advancement still use synchronous persistence.
+Scheduled dispatch also runs on a worker: it saves queue intent before advancing
+the plan's due time. The runtime reserves execution admission for the complete
+transaction and permits the queued job to launch only after both writes succeed. Polling
+delivers the saved plans to the GUI or background worker; plan editing and reload
+are held while dispatch is pending. Failure of either write blocks further jobs.
+A crash between writes leaves an interrupted job for recovery review, not an
+automatically replayed backup.
+
+Manual enqueue, preflight holds, cancellation of queued jobs, recovery
+acknowledgement, restore confirmation and manual plan edits still use synchronous
+persistence.
 
 Job completion writes the journal and Activity on a persistence worker. Execution
 admission remains occupied until that worker reports durable completion; new

@@ -137,6 +137,9 @@ pub fn readiness(
     if jobs.blocked() || plans_error {
         return Readiness::StorageError;
     }
+    if jobs.dispatch_pending() {
+        return Readiness::Pending;
+    }
     if jobs.recovery_blocks(profile) {
         return Readiness::Recovery;
     }
@@ -189,7 +192,7 @@ pub fn readiness(
 }
 
 pub fn dispatch_due(
-    plans: &mut Plans,
+    plans: &Plans,
     path: &Path,
     profiles: &[Profile],
     jobs: &mut Runtime,
@@ -213,9 +216,9 @@ pub fn dispatch_due(
     Ok(())
 }
 
-/// Commit one already-reviewed due plan through the shared durable dispatch protocol.
+/// Submit one reviewed due plan. Polling delivers the durable schedule update.
 pub fn dispatch_plan(
-    plans: &mut Plans,
+    plans: &Plans,
     index: usize,
     path: &Path,
     profile: &Profile,
@@ -231,22 +234,43 @@ pub fn dispatch_plan(
         plan.provider_id == profile.id && plan.config == profile.config,
         "Provider changed before dispatch"
     );
-    // Persist queue intent first. A crash before the due-time write leaves an
-    // interrupted job and recovery hold, never an automatically replayed backup.
-    if !jobs.enqueue_source(profile, plan.task(), true) {
-        return Ok(false);
-    }
-    plans.items[index].advance(now);
-    if let Err(error) = plans.save(path) {
-        plans.items[index].next_due = plan.next_due;
-        return Err(error).context("Backup queued, but its next due time could not be saved. Reload plans before scheduling resumes");
-    }
-    Ok(true)
+    let mut next = plans.clone();
+    next.items[index].advance(now);
+    Ok(jobs.dispatch_plan(profile, plan.task(), next, path.to_path_buf()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    // Most policy tests assert the settled dispatch outcome. The dedicated
+    // runtime tests hold the adapter to inspect the pending transaction itself.
+    fn dispatch_due(
+        plans: &mut Plans,
+        path: &Path,
+        profiles: &[Profile],
+        jobs: &mut Runtime,
+        credentials: &Credentials,
+        paused: bool,
+        now: u64,
+    ) -> Result<()> {
+        super::dispatch_due(plans, path, profiles, jobs, credentials, paused, now)?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while jobs.dispatch_pending() {
+            for event in jobs.poll() {
+                match event {
+                    crate::job_runtime::Event::ScheduleSaved(saved) => *plans = saved,
+                    crate::job_runtime::Event::Warning(error) => anyhow::bail!(error),
+                    _ => {}
+                }
+            }
+            anyhow::ensure!(
+                std::time::Instant::now() < deadline,
+                "Dispatch did not finish"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        Ok(())
+    }
     fn fixture(root: &Path) -> (Plans, Profile, Runtime, Credentials) {
         let mut config = vaultbox::Config::defaults(root);
         let password = root.join("password");
@@ -994,7 +1018,7 @@ mod tests {
             false,
             100,
         )
-        .unwrap();
+        .unwrap_err();
         assert!(jobs.jobs().is_empty());
         assert_eq!(plans.items[0].next_due, 1);
         assert_eq!(

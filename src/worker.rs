@@ -128,6 +128,9 @@ struct Worker {
 }
 impl Worker {
     fn refresh(&mut self, home: &Path) {
+        if self.runtime.dispatch_pending() {
+            return;
+        }
         let loaded = (|| -> Result<(Catalog, Plans)> {
             let config = Config::load(&self.config_path, home)?;
             let (catalog, _) = Catalog::load(&self.config_path.with_extension("app.toml"), config)?;
@@ -217,6 +220,7 @@ impl Worker {
         self.runtime.poll_network();
         for event in self.runtime.poll() {
             match event {
+                Event::ScheduleSaved(plans) => self.plans = plans,
                 Event::Warning(error) => self.error = Some(error),
                 Event::Finished { job, persisted, .. } => {
                     if !persisted {
@@ -257,7 +261,7 @@ impl Worker {
                 continue;
             }
             match crate::scheduling::dispatch_plan(
-                &mut self.plans,
+                &self.plans,
                 index,
                 &self.plans_path,
                 profile.unwrap(),

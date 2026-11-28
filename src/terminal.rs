@@ -67,6 +67,7 @@ pub fn run(profile: &Profile, path: &Path, task: Task) -> Result<()> {
         }
         for event in runtime.poll() {
             match event {
+                Event::ScheduleSaved(_) => unreachable!("terminal jobs do not dispatch schedules"),
                 Event::Log(line) => println!("{line}"),
                 Event::Warning(message) => eprintln!("{message}"),
                 Event::Finished { job, persisted, .. } => {

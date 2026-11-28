@@ -441,13 +441,13 @@ mod tests {
             ),
             crate::scheduling::Readiness::DestinationDrive
         );
-        let mut plans = crate::plans::Plans {
+        let plans = crate::plans::Plans {
             version: 1,
             items: vec![plan],
             revision: None,
         };
         crate::scheduling::dispatch_due(
-            &mut plans,
+            &plans,
             &root.join("plans.json"),
             std::slice::from_ref(&profile),
             &mut runtime,

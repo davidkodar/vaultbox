@@ -1328,6 +1328,7 @@ impl Workbench {
         }
         for event in self.runtime.poll() {
             match event {
+                crate::job_runtime::Event::ScheduleSaved(plans) => self.plans = plans,
                 crate::job_runtime::Event::Warning(error) => self.error = Some(error),
                 crate::job_runtime::Event::Log(line) => {
                     self.logs.push_back(line);
@@ -2145,6 +2146,10 @@ impl Workbench {
         action: &str,
         plan: &crate::plans::Plan,
     ) -> bool {
+        if self.runtime.dispatch_pending() {
+            self.error = Some("A scheduled backup is being saved. Wait for it to finish before saving plan changes.".into());
+            return false;
+        }
         if self.runtime.blocked() || self.plans_error.is_some() {
             return false;
         }
@@ -2214,7 +2219,7 @@ impl Workbench {
             return;
         }
         if let Err(error) = crate::scheduling::dispatch_due(
-            &mut self.plans,
+            &self.plans,
             &self.path.with_file_name("plans.json"),
             profiles,
             &mut self.runtime,
@@ -2227,6 +2232,11 @@ impl Workbench {
         self.runtime_error();
     }
     pub fn review_computer_plan(&mut self, plan: crate::plans::Plan) {
+        if self.runtime.dispatch_pending() {
+            self.error =
+                Some("Wait for the scheduled backup to be saved before editing plans.".into());
+            return;
+        }
         match plan_folder_text(&plan.folders) {
             Ok(text) => {
                 self.plan_folders = text;
@@ -2237,6 +2247,14 @@ impl Workbench {
         }
     }
     pub fn plans(&mut self, ui: &mut egui::Ui, p: &Profile, folders: &[PathBuf]) {
+        if self.runtime.dispatch_pending() {
+            ui.heading("Backup plans");
+            ui.spinner();
+            ui.label(
+                "Saving scheduled backup… Plan controls will be available when saving finishes.",
+            );
+            return;
+        }
         if self.recovery_blocks(p) {
             ui.colored_label(ui.visuals().warn_fg_color,"Automatic backups are held until interrupted storage jobs are reviewed in Activity.");
         }
@@ -2252,7 +2270,9 @@ impl Workbench {
         });
         if ui
             .add_enabled(
-                self.plan_edit.is_none() && self.plan_remove.is_none(),
+                self.plan_edit.is_none()
+                    && self.plan_remove.is_none()
+                    && !self.runtime.dispatch_pending(),
                 egui::Button::new("Reload saved plans"),
             )
             .clicked()
@@ -4526,8 +4546,19 @@ mod tests {
             )
         }) {
             assert!(std::time::Instant::now() < deadline);
-            w.runtime.poll();
+            w.tick(&egui::Context::default(), true);
             std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+    fn settle_dispatch(w: &mut Workbench) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while w.runtime.dispatch_pending() {
+            w.tick(&egui::Context::default(), true);
+            assert!(
+                std::time::Instant::now() < deadline,
+                "Scheduled dispatch did not finish"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
         }
     }
 
@@ -5439,6 +5470,7 @@ mod tests {
         }
         settle_plan_checks(&mut w);
         w.schedule(&[p], false);
+        settle_dispatch(&mut w);
         assert!(w.runtime.blocked());
         assert!(w.runtime.fixture().jobs.is_empty());
         assert!(w.plans.items.iter().all(|plan| plan.next_due == 1));
@@ -6544,8 +6576,10 @@ mod tests {
         });
         settle_plan_checks(&mut w);
         w.schedule(std::slice::from_ref(&profile), false);
+        settle_dispatch(&mut w);
         settle_plan_checks(&mut w);
         w.schedule(std::slice::from_ref(&profile), false);
+        settle_dispatch(&mut w);
         assert_eq!(w.runtime.fixture().jobs.len(), 1);
         assert!(w.runtime.fixture().jobs[0].automatic);
         assert!(w.plans.items[0].next_due > history::now());
@@ -6555,6 +6589,7 @@ mod tests {
         changed.config.repository = "different-repository".into();
         settle_plan_checks(&mut w);
         w.schedule(&[changed], false);
+        settle_dispatch(&mut w);
         assert_eq!(
             w.runtime.fixture().jobs.len(),
             1,
@@ -6619,6 +6654,7 @@ mod tests {
         });
         settle_plan_checks(&mut w);
         w.schedule(std::slice::from_ref(&p), false);
+        settle_dispatch(&mut w);
         assert_eq!(w.runtime.fixture().jobs.len(), 1);
         assert_eq!(w.plans.items[0].next_due, 1);
         w.acknowledge_recovery(&id);
@@ -6628,6 +6664,7 @@ mod tests {
         assert!(persisted.jobs[0].recovery_reviewed);
         settle_plan_checks(&mut w);
         w.schedule(std::slice::from_ref(&p), false);
+        settle_dispatch(&mut w);
         assert_eq!(w.runtime.fixture().jobs.len(), 2);
         assert!(w.runtime.fixture().jobs[1].automatic);
         assert!(w.cancel_queued_for_quit());
