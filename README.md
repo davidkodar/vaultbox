@@ -7,6 +7,23 @@ file operations, **rclone crypt** for encrypted live files, and **restic** for b
 It runs on Wayland and X11, follows Omarchy colors or the desktop's light/dark
 preference, and uses your chosen file manager, including Strata.
 
+## One-line install
+
+**Arch Linux, Omarchy and CachyOS · x86_64**
+
+Copy this line into your terminal to install the **0.2.1 preview**:
+
+```sh
+(vaultbox_tmp=$(mktemp -d) && trap 'rm -rf "$vaultbox_tmp"' EXIT && cd "$vaultbox_tmp" && curl -fLO https://github.com/davidkodar/vaultbox/releases/download/v0.2.1/vaultbox-0.2.1-1-x86_64.pkg.tar.zst && echo 'a274668d46078e035e6f72ee2f4b8971157fbd29e864d8759dd8ec33959bea1b  vaultbox-0.2.1-1-x86_64.pkg.tar.zst' | sha256sum -c - && sudo pacman -U ./vaultbox-0.2.1-1-x86_64.pkg.tar.zst)
+```
+
+The download is checksum-verified before installation. Pacman shows the package
+and required dependencies for confirmation. Then open **Vaultbox** from your app launcher.
+
+[Download the preview](https://github.com/davidkodar/vaultbox/releases/tag/v0.2.1) ·
+[Other Linux distributions / build from source](docs/INSTALLATION.md#build-and-install-for-your-user) ·
+[Moving from a user-level installation](docs/INSTALLATION.md#arch-linux-omarchy-and-cachyos)
+
 ## Local and USB backups
 
 Choose **Add storage → Local or USB drive…** to create an encrypted restic backup
