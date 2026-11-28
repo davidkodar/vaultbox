@@ -195,19 +195,21 @@ impl Wizard {
                 } else if let Some(plan) = &mut self.plan {
                     ui.strong("2. Review exactly what will change");
                     ui.label(format!("Apply to: {}", plan.home.join(&plan.destination).display()));
-                    let replacements = plan.entries.iter().filter(|e| e.selected && e.before.is_some()).count();
-                    ui.label(format!("{} selected files · {replacements} replacements · {} compared", plan.selected(), plan.entries.len()));
-                    if ui.button("Select missing files only").clicked() { for entry in &mut plan.entries { entry.selected = entry.before.is_none(); } }
+                    let replacements = plan.entries().iter().filter(|e| e.selected() && e.before.is_some()).count();
+                    ui.label(format!("{} selected files · {replacements} replacements · {} compared", plan.selected(), plan.entries().len()));
+                    if ui.button("Select missing files only").clicked() { plan.select_missing(); }
                     ui.small("Select a conflict only if you want its backed-up version to replace the current file. Current files missing from the backup are kept.");
-                    egui::ScrollArea::vertical().id_salt("recovery-file-review").max_height(240.).show_rows(ui, 30., plan.entries.len(), |ui, range| {
+                    egui::ScrollArea::vertical().id_salt("recovery-file-review").max_height(240.).show_rows(ui, 30., plan.entries().len(), |ui, range| {
                         for index in range {
-                            let entry = &mut plan.entries[index];
-                            let same = entry.before.as_ref().is_some_and(|b| b.sha256 == entry.source.sha256 && b.bytes == entry.source.bytes);
+                            let entry = &plan.entries()[index];
+                            let same = entry.same_contents();
+                            let mut selected = entry.selected();
                             let status = if entry.before.is_none() { "Add" } else if same { "Same contents" } else { "Conflict · replace only if selected" };
                             ui.horizontal(|ui| {
-                                ui.add_enabled_ui(!same, |ui| { ui.checkbox(&mut entry.selected, status); });
+                                ui.add_enabled_ui(!same, |ui| { ui.checkbox(&mut selected, status); });
                                 ui.add(egui::Label::new(entry.path.display().to_string()).truncate()).on_hover_text(entry.path.display().to_string());
                             });
+                            plan.select(index, selected);
                         }
                     });
                     if !plan.warnings.is_empty() { ui.collapsing(format!("{} skipped entries", plan.warnings.len()), |ui| { for warning in &plan.warnings { ui.label(warning); } }); }

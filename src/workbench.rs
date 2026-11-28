@@ -3754,7 +3754,7 @@ wait_for_network: true,
                         ));
                     }
                     if !job.state.unfinished() {
-                        if let Task::ApplyRecovered { plan } = &job.task {
+                        if let Some(plan) = job.task.recovery_summary() {
                             if ui.button("Review undo recovery…").clicked() {
                                 undo = Some(Task::UndoRecovery {
                                     transaction: plan.transaction(),
@@ -4190,14 +4190,15 @@ fn task_summary(ui: &mut egui::Ui, task: &Task) {
             );
             ui.label("Close Firefox first. Opens offline without changing the default profile. Review bookmarks, passwords and Sync before going online.");
         }
-        Task::ApplyRecovered { plan } => {
+        Task::ApplyRecovered { .. } | Task::RecoveryHistory { .. } => {
+            let plan = task.recovery_summary().expect("Recovery display record");
             row(ui, "Staged source", &plan.source.display().to_string());
             row(
                 ui,
                 "Apply to",
                 &plan.home.join(&plan.destination).display().to_string(),
             );
-            row(ui, "Selected files", &plan.selected().to_string());
+            row(ui, "Selected files", &plan.files.to_string());
             row(
                 ui,
                 "Undo receipt",

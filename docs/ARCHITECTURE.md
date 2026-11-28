@@ -20,6 +20,7 @@ Vaultbox does not implement its own encryption or backup format.
 | Processes | `storage_process.rs`, `process.rs` | Shared secure launch and child resource lifetime; process groups, bounded output, cancellation, timeouts and password redaction |
 | Providers | `catalog.rs`, `onboarding.rs`, `account.rs`, `rclone_document.rs` | Profiles, private staged rclone setup and supported token renewal |
 | Encryption | `provision.rs`, `security.rs` | New crypt/restic workflows, recovery acknowledgment and configuration checks |
+| Local recovery | `recovery_apply.rs`, `recovery_ui.rs` | Reviewed file selection, revalidation, non-executable history summaries and durable undo receipts |
 | Backups | `plans.rs`, `scheduling.rs`, `retention.rs` | Saved plans, shared readiness/dispatch, stable tags and exact-ID retention decisions |
 | Local destinations | `local_backup.rs`, `source_mounts.rs` | Guided creation/import, filesystem identity checks, pinned repository access and native capacity |
 | Mounts | `mount_setup.rs`, `mount_monitor.rs`, `service_status.rs` | Generated user units, reviewed cache edits, VFS monitoring and service status |
@@ -258,3 +259,23 @@ writes may finish, and already launched commands retain their private channels
 until they exit. Lock does not terminate existing mounts or erase an independently
 saved desktop-keyring credential. No encryption format or recovery passphrase is
 changed by session ownership.
+
+## Recovery review and history
+
+`recovery_apply::Plan` holds a compared file manifest for a reviewed application.
+Selection changes go through recovery-owned methods; the UI receives read-only
+entries. Apply still validates destination safety and source/destination stamps
+before changing files, and undo receipts retain the complete manifest.
+
+`recovery_apply::Summary` contains display metadata and the undo transaction
+reference, with no executable file entries. Finished jobs are compacted into the
+separate `RecoveryHistory` task when saving; live history adopts that conversion
+only after persistence succeeds. Neither enqueue nor execution accepts a history
+record as an apply request. Activity can display it and request a receipt-based
+undo, or the user can compare staged files again to create a fresh plan.
+
+Loading normalizes older compact `apply_recovered` records and full old manifests
+into summaries. Jobs interrupted by restart retain their recovery-review hold,
+and are never restored as executable approval. Legacy summary counts are used
+only for historical display, never as an executable selection count. New history
+uses the `recovery_history` task kind; existing undo receipts remain readable.

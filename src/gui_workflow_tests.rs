@@ -745,15 +745,11 @@ fn recovered_settings_compare_apply_and_undo_through_real_controls() {
             assert!(root.join("config/demo-app/extra.txt").is_file());
             let apply = h.jobs().last().unwrap().clone();
             assert!(!crate::job_runtime::uses_cloud(&apply));
-            let crate::jobs::Task::ApplyRecovered { plan } = &apply.task else {
-                panic!("Expected apply");
+            let crate::jobs::Task::RecoveryHistory { summary } = &apply.task else {
+                panic!("Expected non-executable recovery history");
             };
-            assert!(
-                plan.entries.is_empty(),
-                "Finished job history keeps the receipt reference, not a large duplicate file manifest"
-            );
-            assert_eq!(plan.selected(), 2);
-            assert!(plan.transaction().join("manifest.json").is_file());
+            assert_eq!(summary.files, 2);
+            assert!(summary.transaction().join("manifest.json").is_file());
             h.click("Backups");
             h.click("More");
             h.click("Manage recovery copies");
@@ -766,7 +762,7 @@ fn recovered_settings_compare_apply_and_undo_through_real_controls() {
                 "current preferences"
             );
             assert!(!root.join("config/demo-app/extra.txt").exists());
-            assert!(plan.transaction().join("manifest.json").is_file());
+            assert!(summary.transaction().join("manifest.json").is_file());
             h.click("Refresh recovery copies");
             h.wait_for("Undone · copies retained");
             // Refresh retains the previous inventory while its worker runs.
@@ -788,14 +784,14 @@ fn recovered_settings_compare_apply_and_undo_through_real_controls() {
             h.click("Review deleting copies…");
             h.click("Delete undo copies");
             assert!(
-                plan.transaction().exists(),
+                summary.transaction().exists(),
                 "Cleanup must require its explicit typed confirmation"
             );
             h.click("DELETE UNDO COPIES");
             h.frame(vec![egui::Event::Text("DELETE UNDO COPIES".into())]);
             h.click("Delete undo copies");
             h.wait_state(crate::jobs::State::Succeeded);
-            assert!(!plan.transaction().exists());
+            assert!(!summary.transaction().exists());
             assert_eq!(
                 fs::read_to_string(root.join("config/demo-app/preferences.json")).unwrap(),
                 "current preferences"

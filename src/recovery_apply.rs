@@ -224,7 +224,7 @@ pub struct Entry {
     pub path: PathBuf,
     pub source: Stamp,
     pub before: Option<Stamp>,
-    pub selected: bool,
+    selected: bool,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Plan {
@@ -232,9 +232,9 @@ pub struct Plan {
     pub home: PathBuf,
     pub source: PathBuf,
     pub destination: PathBuf, // relative to current home
-    pub entries: Vec<Entry>,
-    #[serde(default)]
-    pub summary_files: usize,
+    entries: Vec<Entry>,
+    #[serde(default, skip_serializing)]
+    summary_files: usize,
     pub warnings: Vec<String>,
     pub firefox: bool,
 }
@@ -245,13 +245,64 @@ impl Plan {
             .join(&self.id)
     }
     pub fn selected(&self) -> usize {
-        if self.entries.is_empty() {
-            self.summary_files
-        } else {
-            self.entries.iter().filter(|e| e.selected).count()
+        self.entries.iter().filter(|e| e.selected).count()
+    }
+    pub fn entries(&self) -> &[Entry] {
+        &self.entries
+    }
+    pub fn select(&mut self, index: usize, selected: bool) {
+        if let Some(entry) = self.entries.get_mut(index) {
+            entry.selected = selected && !entry.same_contents();
+        }
+    }
+    pub fn select_missing(&mut self) {
+        for entry in &mut self.entries {
+            entry.selected = entry.before.is_none();
+        }
+    }
+    pub fn summary(&self) -> Summary {
+        Summary {
+            id: self.id.clone(),
+            home: self.home.clone(),
+            source: self.source.clone(),
+            destination: self.destination.clone(),
+            files: if self.entries.is_empty() {
+                self.summary_files
+            } else {
+                self.selected()
+            },
+            firefox: self.firefox,
         }
     }
 }
+impl Entry {
+    pub fn selected(&self) -> bool {
+        self.selected
+    }
+    pub fn same_contents(&self) -> bool {
+        self.before
+            .as_ref()
+            .is_some_and(|b| b.sha256 == self.source.sha256 && b.bytes == self.source.bytes)
+    }
+}
+/// Display and receipt reference only; never accepted by apply().
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Summary {
+    pub id: String,
+    pub home: PathBuf,
+    pub source: PathBuf,
+    pub destination: PathBuf,
+    pub files: usize,
+    pub firefox: bool,
+}
+impl Summary {
+    pub fn transaction(&self) -> PathBuf {
+        self.home
+            .join(".local/state/vaultbox/recovery-undo")
+            .join(&self.id)
+    }
+}
+
 fn walk(
     dir: &Dir,
     prefix: &Path,
@@ -824,13 +875,125 @@ mod tests {
         (temp, home, source)
     }
     #[test]
+    fn applied_history_is_non_executable_and_receipts_still_undo_after_reload() {
+        use crate::jobs::{Journal, State, Task};
+        let (temp, home, source) = fixture();
+        let cancel = AtomicBool::new(false);
+        let mut plan = compare(&source, &home, Path::new("Documents"), false, &cancel).unwrap();
+        for index in 0..plan.entries().len() {
+            plan.select(index, true);
+        }
+        assert_eq!(plan.selected(), 2);
+        let profile = vaultbox::catalog::Profile {
+            id: "fixture".into(),
+            config: vaultbox::Config::defaults(&home),
+        };
+        let path = temp.path().join("jobs.json");
+        let mut runtime = crate::job_runtime::Runtime::new(path.clone());
+        assert!(runtime.enqueue_fixture(
+            &profile,
+            Task::ApplyRecovered { plan: plan.clone() },
+            false
+        ));
+        let mut journal = runtime.fixture().clone();
+        drop(runtime);
+        apply(&plan, &home, &cancel, |_| {}).unwrap();
+        journal.jobs[0].state = State::Succeeded;
+        journal.save(&path).unwrap();
+        assert!(matches!(journal.jobs[0].task, Task::RecoveryHistory { .. }));
+        let loaded = Journal::load(&path).unwrap();
+        let summary = loaded.jobs[0].task.recovery_summary().unwrap();
+        assert_eq!(summary.files, 2);
+        assert_eq!(summary.transaction(), plan.transaction());
+        assert!(!loaded.jobs[0].task.retryable());
+        assert!(!crate::job_runtime::uses_cloud(&loaded.jobs[0]));
+        let operation = crate::operations::Runtime {
+            config: &profile.config,
+            password: "",
+            rclone_config: None,
+        };
+        assert!(
+            crate::operations::execute(&loaded.jobs[0].task, &operation, &cancel, |_| {}).is_err()
+        );
+        let mut runtime = crate::job_runtime::Runtime::new(path.clone());
+        assert!(!runtime.enqueue_source(&profile, loaded.jobs[0].task.clone(), false));
+        drop(runtime);
+        undo(&summary.transaction(), &home, &cancel, |_| {}).unwrap();
+        assert_eq!(
+            fs::read_to_string(home.join("Documents/conflict.txt")).unwrap(),
+            "current version"
+        );
+        assert!(!home.join("Documents/new.txt").exists());
+
+        // Old compact records and full interrupted plans migrate to display
+        // summaries, while the durable undo receipt keeps its complete manifest.
+        let mut legacy_plan = serde_json::to_value(&plan).unwrap();
+        legacy_plan["entries"] = serde_json::json!([]);
+        legacy_plan["summary_files"] = serde_json::json!(2);
+        let compact: Plan = serde_json::from_value(legacy_plan.clone()).unwrap();
+        assert_eq!(compact.selected(), 0);
+        assert!(apply(&compact, &home, &cancel, |_| {}).is_err());
+        for state in [
+            "Succeeded",
+            "Failed",
+            "Cancelled",
+            "Interrupted",
+            "Queued",
+            "Running",
+        ] {
+            let mut legacy = serde_json::to_value(&journal).unwrap();
+            legacy["jobs"][0]["state"] = serde_json::json!(state);
+            legacy["jobs"][0]["task"] = serde_json::json!({"type":"apply_recovered", "plan":
+                if ["Queued", "Running", "Failed"].contains(&state) { serde_json::to_value(&plan).unwrap() } else { legacy_plan.clone() }
+            });
+            fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+            let migrated = Journal::load(&path).unwrap();
+            assert!(matches!(
+                migrated.jobs[0].task,
+                Task::RecoveryHistory { .. }
+            ));
+            assert_eq!(migrated.jobs[0].task.recovery_summary().unwrap().files, 2);
+            if ["Queued", "Running", "Interrupted"].contains(&state) {
+                assert!(migrated.jobs[0].needs_recovery());
+            }
+        }
+    }
+
+    #[test]
+    fn review_selection_cannot_select_identical_files_and_missing_only_is_explicit() {
+        let (_temp, home, source) = fixture();
+        fs::write(source.join("same.txt"), "same").unwrap();
+        fs::write(home.join("Documents/same.txt"), "same").unwrap();
+        let mut plan = compare(
+            &source,
+            &home,
+            Path::new("Documents"),
+            false,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        for index in 0..plan.entries().len() {
+            plan.select(index, true);
+        }
+        assert_eq!(plan.selected(), 2);
+        plan.select_missing();
+        assert_eq!(plan.selected(), 1);
+        assert!(
+            plan.entries()
+                .iter()
+                .filter(|e| e.selected())
+                .all(|e| e.before.is_none())
+        );
+    }
+
+    #[test]
     fn reviewed_files_apply_to_home_and_durable_undo_preserves_later_changes() {
         let (_temp, home, source) = fixture();
         let cancel = AtomicBool::new(false);
         let mut plan = compare(&source, &home, Path::new("Documents"), false, &cancel).unwrap();
         assert_eq!(plan.selected(), 1, "Conflicts are not selected by default");
-        for e in &mut plan.entries {
-            e.selected = true;
+        for index in 0..plan.entries().len() {
+            plan.select(index, true);
         }
         apply(&plan, &home, &cancel, |_| {}).unwrap();
         assert_eq!(
@@ -885,8 +1048,8 @@ mod tests {
         let (_temp, home, source) = fixture();
         let cancel = AtomicBool::new(false);
         let mut plan = compare(&source, &home, Path::new("Documents"), false, &cancel).unwrap();
-        for e in &mut plan.entries {
-            e.selected = true;
+        for index in 0..plan.entries().len() {
+            plan.select(index, true);
         }
         assert!(
             apply(&plan, &home, &cancel, |status| {

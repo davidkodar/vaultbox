@@ -602,6 +602,9 @@ pub fn execute(
             });
             Ok(Output::Completed("Requested Firefox with the recovered profile in offline mode. Your default profile was not changed. Verify bookmarks and settings before enabling Sync. Opening the profile may change files; undo protects those later edits.".into()))
         }
+        Task::RecoveryHistory { .. } => anyhow::bail!(
+            "Recovery history cannot be applied. Compare the recovered files again to review a new plan."
+        ),
         Task::ApplyRecovered { plan } => {
             let home = std::env::var_os("HOME")
                 .map(PathBuf::from)

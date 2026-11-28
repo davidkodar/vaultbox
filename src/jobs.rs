@@ -27,6 +27,9 @@ pub enum Task {
     OpenRecoveredFirefox {
         profile: PathBuf,
     },
+    RecoveryHistory {
+        summary: crate::recovery_apply::Summary,
+    },
     ApplyRecovered {
         plan: crate::recovery_apply::Plan,
     },
@@ -113,13 +116,28 @@ pub enum Task {
     },
 }
 impl Task {
+    pub fn recovery_summary(&self) -> Option<crate::recovery_apply::Summary> {
+        match self {
+            Self::ApplyRecovered { plan } => Some(plan.summary()),
+            Self::RecoveryHistory { summary } => Some(summary.clone()),
+            _ => None,
+        }
+    }
+    fn into_history(self) -> Self {
+        match self {
+            Self::ApplyRecovered { plan } => Self::RecoveryHistory {
+                summary: plan.summary(),
+            },
+            other => other,
+        }
+    }
     pub fn label(&self) -> &'static str {
         match self {
             Self::RehearseRestore { .. } => "Recovery rehearsal",
             Self::DeleteRecoveryCopies { .. } => "Delete recovery undo copies",
             Self::OpenPackageInstaller { .. } => "Open package installer",
             Self::OpenRecoveredFirefox { .. } => "Open recovered Firefox profile",
-            Self::ApplyRecovered { .. } => "Apply recovered files",
+            Self::ApplyRecovered { .. } | Self::RecoveryHistory { .. } => "Apply recovered files",
             Self::UndoRecovery { .. } => "Undo recovered files",
             Self::RewritePrune { .. } => "Rewrite and prune history",
             Self::RepositoryStats => "Analyze backup repository",
@@ -207,7 +225,9 @@ impl Task {
             Self::DeleteRecoveryCopies { .. } => {
                 "Undo-copy cleanup may be incomplete. Refresh Recovery copies and review any remaining cleanup. Current settings and remote backups are not changed by cleanup."
             }
-            Self::ApplyRecovered { .. } | Self::UndoRecovery { .. } => {
+            Self::ApplyRecovered { .. }
+            | Self::RecoveryHistory { .. }
+            | Self::UndoRecovery { .. } => {
                 "Some local changes may have completed. Close the affected apps, inspect the recovery destination and review Undo recovery in Activity. Never replay apply automatically; preserved receipts and original copies support undo after interruption. Undo refuses to overwrite later edits."
             }
             Self::OpenPackageInstaller { .. } | Self::OpenRecoveredFirefox { .. } => {
@@ -368,6 +388,9 @@ impl Journal {
                     "This job was queued when Vaultbox stopped. It was not automatically started after restart. Review it before starting a new operation."
                 }.into();
             }
+            // Restarted jobs are never executable approvals. Legacy compact
+            // apply records are normalized here as well as full old manifests.
+            job.task = job.task.clone().into_history();
         }
         Ok(journal)
     }
@@ -415,12 +438,8 @@ impl Journal {
                 .filter(|(_, keep)| **keep)
                 .map(|(job, _)| {
                     let mut job = job.clone();
-                    if !job.state.unfinished()
-                        && let Task::ApplyRecovered { plan } = &mut job.task
-                    {
-                        plan.summary_files = plan.selected();
-                        plan.entries.clear();
-                        plan.warnings.clear();
+                    if !job.state.unfinished() {
+                        job.task = job.task.into_history();
                     }
                     job
                 })
@@ -450,8 +469,7 @@ impl Journal {
         fs::File::open(parent)?.sync_all()?;
         // Commit in-memory retention only after the replacement is durable.
         // In particular, a failed enqueue must not discard unrelated history.
-        let mut keep = keep.into_iter();
-        self.jobs.retain(|_| keep.next().unwrap());
+        self.jobs = saved.jobs;
         Ok(())
     }
 }

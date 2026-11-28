@@ -135,6 +135,7 @@ pub fn uses_cloud(job: &Job) -> bool {
     !matches!(
         job.task,
         Task::ApplyRecovered { .. }
+            | Task::RecoveryHistory { .. }
             | Task::DeleteRecoveryCopies { .. }
             | Task::UndoRecovery { .. }
             | Task::OpenPackageInstaller { .. }
@@ -444,6 +445,10 @@ impl Runtime {
     /// Accept a visible queue request. Launch stays held until polling confirms
     /// every pending save; persistence failure is reported asynchronously.
     pub fn enqueue_source(&mut self, p: &Profile, task: Task, automatic: bool) -> bool {
+        if matches!(task, Task::RecoveryHistory { .. }) {
+            self.error = Some("Recovery history cannot be applied. Compare the recovered files again to review a new plan.".into());
+            return false;
+        }
         if self.starting || self.finishing.is_some() || self.dispatch_pending() {
             self.error = Some("A job is saving its state. Retry when saving has finished.".into());
             return false;
