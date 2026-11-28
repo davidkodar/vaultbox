@@ -17,7 +17,9 @@ python3 -m unittest discover -s tests -p 'test_build_identity.py'
 ```
 
 Tests invoke real command-line tools, including rclone, restic, SSH tooling and
-`gio`. Install the workflow prerequisites before running them. Core checks can be
+`gio` and `dbus-run-session` (D-Bus daemon tools). The tray responsiveness test
+starts a private bus and delays only its fixture tray; it does not contact your
+desktop bus. Install the workflow prerequisites before running them. Core checks can be
 run offline once dependencies are cached. Do not point fixtures at real accounts.
 
 The complete suite includes ignored local integrations:

@@ -197,6 +197,8 @@ pub struct Host {
     path: PathBuf,
     tray: Option<ksni::blocking::Handle<Tray>>,
     last: Instant,
+    tray_updates: Option<mpsc::SyncSender<(String, bool)>>,
+    last_status: Option<(String, bool)>,
     pub tray_error: Option<String>,
 }
 impl Host {
@@ -257,11 +259,37 @@ impl Host {
                 )),
             ),
         };
+        // ksni's blocking update waits for its service task and D-Bus work.
+        // Never make the window event loop wait for that acknowledgement.
+        let tray_updates = tray.as_ref().map(|tray| {
+            let tray = tray.clone();
+            let (tx, rx) = mpsc::sync_channel::<(String, bool)>(1);
+            let stopped = stop.clone();
+            thread::spawn(move || {
+                while let Ok((status, paused)) = rx.recv() {
+                    if stopped.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    if tray
+                        .update(|t| {
+                            t.status = status;
+                            t.paused = paused;
+                        })
+                        .is_none()
+                    {
+                        break;
+                    }
+                }
+            });
+            tx
+        });
         Ok(Self {
             rx,
             stop,
             path,
             tray,
+            tray_updates,
+            last_status: None,
             last: Instant::now(),
             tray_error,
         })
@@ -273,12 +301,25 @@ impl Host {
         if self.last.elapsed() < Duration::from_secs(1) {
             return;
         }
-        self.last = Instant::now();
-        if let Some(tray) = &self.tray {
-            tray.update(|t| {
-                t.status = status;
-                t.paused = paused;
-            });
+        let state = (status, paused);
+        if self.last_status.as_ref() == Some(&state) {
+            return;
+        }
+        if let Some(updates) = &self.tray_updates {
+            match updates.try_send(state.clone()) {
+                Ok(()) => {
+                    self.last = Instant::now();
+                    self.last_status = Some(state);
+                }
+                // Retry with the current status on the next poll, not a backlog
+                // of intermediate progress messages. Memory stays bounded.
+                Err(mpsc::TrySendError::Full(_)) => {}
+                Err(mpsc::TrySendError::Disconnected(_)) => {
+                    self.tray_updates = None;
+                    self.tray_error =
+                        Some("Tray updates stopped. Reopen Vaultbox from the launcher.".into());
+                }
+            }
         }
     }
 }
@@ -343,6 +384,85 @@ mod tests {
             }
         }
         assert_eq!(destinations, ["", "jobs", "backups", "settings"]);
+    }
+
+    #[test]
+    fn delayed_tray_service_does_not_block_ui_polling() {
+        if std::env::var_os("VAULTBOX_TRAY_TEST").is_none() {
+            let dir = tempfile::tempdir().unwrap();
+            fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+            let output = std::process::Command::new("dbus-run-session")
+                .arg("--")
+                .arg(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "background::tests::delayed_tray_service_does_not_block_ui_polling",
+                    "--nocapture",
+                ])
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .env("HOME", dir.path())
+                .env("XDG_CONFIG_HOME", dir.path().join("config"))
+                .env("XDG_DATA_HOME", dir.path().join("data"))
+                .env("VAULTBOX_TRAY_TEST", "1")
+                .env("XDG_RUNTIME_DIR", dir.path())
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let mut host = Host::start().unwrap();
+        let tray = host
+            .tray
+            .as_ref()
+            .expect("Private test bus supports the tray")
+            .clone();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let held = thread::spawn(move || {
+            tray.update(|_| {
+                entered_tx.send(()).unwrap();
+                thread::sleep(Duration::from_millis(600));
+            });
+        });
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        host.last = Instant::now() - Duration::from_secs(2);
+        let start = Instant::now();
+        host.update("Fixture backup running".into(), true);
+        for number in 0..100 {
+            host.last = Instant::now() - Duration::from_secs(2);
+            host.update(format!("Fixture progress {number}"), false);
+        }
+        let elapsed = start.elapsed();
+        held.join().unwrap();
+        assert!(
+            elapsed < Duration::from_millis(150),
+            "UI polling waited for the tray service for {elapsed:?}"
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            host.last = Instant::now() - Duration::from_secs(2);
+            host.update("Latest fixture status".into(), true);
+            let state = host
+                .tray
+                .as_ref()
+                .unwrap()
+                .update(|t| (t.status.clone(), t.paused));
+            if state == Some(("Latest fixture status".into(), true)) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "Latest tray status was lost");
+            thread::sleep(Duration::from_millis(10));
+        }
+        host.update("Latest fixture status".into(), true);
+        assert_eq!(
+            host.last_status,
+            Some(("Latest fixture status".into(), true))
+        );
     }
 
     #[test]

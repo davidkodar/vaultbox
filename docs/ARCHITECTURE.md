@@ -50,7 +50,9 @@ and rewrite/prune actions use a separate worker and are prevented from overlappi
 queued jobs by a shared execution permit. The permit remains held until completion
 is processed and its journal save is attempted; a failed save blocks further queued
 work and prevents normal cancel-and-quit completion. Closing a window is distinct
-from quitting the process.
+from quitting the process. Tray status updates use a dedicated worker and a bounded
+nonblocking queue. A delayed StatusNotifier/D-Bus acknowledgement cannot hold the
+window event loop; unchanged status is not repeatedly published.
 
 A private journal records queued/running/completed tasks. Startup converts unfinished
 records to Interrupted instead of replaying them. A job-start journal save must
