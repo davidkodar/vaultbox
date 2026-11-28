@@ -930,7 +930,7 @@ impl Workbench {
         if job.state != State::Queued {
             return None;
         }
-        if self.runtime.queue_pending() {
+        if self.runtime.state_pending() {
             return Some("Saving queue changes…");
         }
         if let Some(drive) = job
@@ -2614,15 +2614,16 @@ wait_for_network: true,
                 }
                 if let Some(confirmed) = job.restore_confirmed.filter(|_| job.state == State::Succeeded) {
                     ui.label(format!("You confirmed the contents on {}", history::local_timestamp(confirmed)));
+                    if self.browser.restore_checked.as_deref() == Some(&job.id) { self.browser.restore_checked = None; }
                 } else if job.state == State::Succeeded {
+                    let pending = self.runtime.review_pending(&job.id);
+                    if pending { ui.label("Saving your restore confirmation…"); }
                     let mut checked = self.browser.restore_checked.as_deref() == Some(&job.id);
-                    if ui.checkbox(&mut checked, "I opened the restored file and its contents look correct").changed() {
+                    if ui.add_enabled(!pending, egui::Checkbox::new(&mut checked, "I opened the restored file and its contents look correct")).changed() {
                         self.browser.restore_checked = checked.then(|| job.id.clone());
                     }
                     if ui.add_enabled(checked && !self.runtime.active() && !self.runtime.blocked(), egui::Button::new("Record my restore test")).clicked() {
-                        if self.runtime.confirm_restore(&job.id, p) {
-                            self.browser.restore_checked = None;
-                        } else {
+                        if !self.runtime.confirm_restore(&job.id, p) {
                             self.error = Some("Could not record the restore test. Wait for active jobs to finish and check Activity for storage errors.".into());
                         }
                         self.runtime_error();
@@ -3644,7 +3645,16 @@ wait_for_network: true,
                     }
                     if job.needs_recovery() {
                         ui.small("After inspecting the result, acknowledge this interruption to release the automatic-backup hold. This does not mark the job successful.");
-                        if ui.button("I have reviewed this interruption").clicked() {
+                        if self.runtime.review_pending(&job.id) {
+                            ui.small("Saving your recovery review…");
+                        }
+                        if ui
+                            .add_enabled(
+                                !self.runtime.running() && !self.runtime.blocked(),
+                                egui::Button::new("I have reviewed this interruption"),
+                            )
+                            .clicked()
+                        {
                             acknowledged = Some(job.id.clone());
                         }
                     } else if job.state == State::Interrupted && job.recovery_reviewed {
@@ -4564,7 +4574,7 @@ mod tests {
     }
     fn settle_manual_queue(w: &mut Workbench) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
-        while w.runtime.queue_pending() {
+        while w.runtime.state_pending() {
             w.tick(&egui::Context::default(), true);
             assert!(std::time::Instant::now() < deadline, "Queue did not settle");
             std::thread::sleep(std::time::Duration::from_millis(5));
@@ -6691,6 +6701,8 @@ mod tests {
         assert_eq!(w.runtime.fixture().jobs.len(), 1);
         assert_eq!(w.plans.items[0].next_due, 1);
         w.acknowledge_recovery(&id);
+        assert_eq!(w.recovery_count(), 1);
+        settle_manual_queue(&mut w);
         assert_eq!(w.recovery_count(), 0);
         let persisted = Journal::load(&path).unwrap();
         assert_eq!(persisted.jobs[0].state, State::Interrupted);

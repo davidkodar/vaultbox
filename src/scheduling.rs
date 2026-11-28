@@ -927,6 +927,7 @@ mod tests {
         assert_eq!(jobs.jobs().len(), 1);
         assert_eq!(plans.items[0].next_due, 1);
         jobs.acknowledge_recovery(&id);
+        jobs.settle_state_fixture();
         assert_eq!(
             readiness(
                 &plans.items[0],

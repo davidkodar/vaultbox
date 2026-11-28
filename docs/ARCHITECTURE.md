@@ -167,8 +167,14 @@ retained until that commit is adopted. Quit waits for durable cancellation, and
 save failure keeps the app open. The terminal adapter also waits for queue
 persistence before launching or reporting cancellation.
 
-Preflight holds, recovery acknowledgement, restore confirmation and manual plan
-edits still use synchronous persistence.
+Preflight waiting states, recovery acknowledgements and restore confirmations
+use the same asynchronous job-state saver. Preflight keeps admission until the
+waiting or cancelled state is durable; a failed write marks the stopped job
+interrupted and blocks further jobs. Cancellation takes precedence over all three
+preflight holds (network, source drive and cloud unlock). Review flags are applied
+to the saved snapshot, not the visible journal: recovery holds and unconfirmed
+restore indicators remain until polling adopts the durable result. Failures retain
+the last acknowledged state. Manual plan edits still use synchronous persistence.
 
 Job completion writes the journal and Activity on a persistence worker. Execution
 admission remains occupied until that worker reports durable completion; new

@@ -52,15 +52,36 @@ struct DispatchCommit {
     error: Option<String>,
 }
 
+enum Review {
+    Recovery(String),
+    Restore { id: String, time: u64 },
+}
+impl Review {
+    fn id(&self) -> &str {
+        match self {
+            Self::Recovery(id) | Self::Restore { id, .. } => id,
+        }
+    }
+    fn apply(&self, journal: &mut Journal) {
+        if let Some(job) = journal.jobs.iter_mut().find(|job| job.id == self.id()) {
+            match self {
+                Self::Recovery(_) => job.recovery_reviewed = true,
+                Self::Restore { time, .. } => job.restore_confirmed = Some(*time),
+            }
+        }
+    }
+}
+
 type JournalStore = Arc<dyn Fn(&mut Journal, &std::path::Path) -> anyhow::Result<()> + Send + Sync>;
 
 pub struct Runtime {
     journal_store: JournalStore,
     starting: bool,
-    queue_save: Option<Receiver<Result<Journal, String>>>,
-    queue_worker: Option<thread::JoinHandle<()>>,
-    queue_before: Option<Journal>,
-    queue_dirty: bool,
+    state_save: Option<Receiver<Result<Journal, String>>>,
+    state_worker: Option<thread::JoinHandle<()>>,
+    state_before: Option<Journal>,
+    state_dirty: bool,
+    pending_review: Option<Review>,
     deferred_cancels: Vec<String>,
     dispatching: Option<Receiver<DispatchCommit>>,
     dispatch_worker: Option<thread::JoinHandle<()>>,
@@ -168,10 +189,11 @@ impl Runtime {
             journal,
             journal_store: Arc::new(Journal::save),
             starting: false,
-            queue_save: None,
-            queue_worker: None,
-            queue_before: None,
-            queue_dirty: false,
+            state_save: None,
+            state_worker: None,
+            state_before: None,
+            state_dirty: false,
+            pending_review: None,
             deferred_cancels: Vec::new(),
             dispatching: None,
             dispatch_worker: None,
@@ -204,21 +226,26 @@ impl Runtime {
     pub fn running(&self) -> bool {
         self.running.is_some()
             || self.dispatch_pending()
-            || self.queue_pending()
+            || self.state_pending()
             || !self.deferred_cancels.is_empty()
     }
-    pub fn queue_pending(&self) -> bool {
-        self.queue_save.is_some()
+    pub fn state_pending(&self) -> bool {
+        self.state_save.is_some()
+    }
+    pub fn review_pending(&self, id: &str) -> bool {
+        self.pending_review
+            .as_ref()
+            .is_some_and(|review| review.id() == id)
     }
     pub fn cancellation_pending(&self, id: &str) -> bool {
         self.deferred_cancels.iter().any(|saved| saved == id)
-            || (self.queue_pending()
+            || (self.state_pending()
                 && self
                     .journal
                     .jobs
                     .iter()
                     .any(|job| job.id == id && job.state == State::Cancelled)
-                && self.queue_before.as_ref().is_some_and(|before| {
+                && self.state_before.as_ref().is_some_and(|before| {
                     before
                         .jobs
                         .iter()
@@ -263,12 +290,12 @@ impl Runtime {
             }
             return;
         }
-        if !self.begin_queue_change(true) {
+        if !self.begin_state_change(true) {
             return;
         }
         self.journal.jobs[index].state = State::Cancelled;
         self.journal.jobs[index].finished = Some(history::now());
-        self.persist_queue();
+        self.persist_state();
     }
     fn apply_deferred_cancellations(&mut self) {
         if self.starting || self.finishing.is_some() || self.dispatch_pending() {
@@ -292,7 +319,7 @@ impl Runtime {
         {
             return true;
         }
-        if !self.begin_queue_change(true) {
+        if !self.begin_state_change(true) {
             return false;
         }
         for job in &mut self.journal.jobs {
@@ -301,14 +328,14 @@ impl Runtime {
                 job.finished = Some(history::now());
             }
         }
-        self.persist_queue();
+        self.persist_state();
         false
     }
-    fn begin_queue_change(&mut self, shutdown: bool) -> bool {
+    fn begin_state_change(&mut self, shutdown: bool) -> bool {
         if !shutdown && self.execution.stopping() {
             return false;
         }
-        if self.queue_pending() {
+        if self.state_pending() {
             return true;
         }
         if self.running.is_none() {
@@ -320,30 +347,33 @@ impl Runtime {
             };
             self.permit = Some(permit);
         }
-        self.queue_before = Some(self.journal.clone());
+        self.state_before = Some(self.journal.clone());
         true
     }
-    fn persist_queue(&mut self) {
-        if self.queue_pending() {
+    fn persist_state(&mut self) {
+        if self.state_pending() {
             // More clicks may arrive while fsync is in progress. Keep their
             // order in the live projection and flush it before permitting launch.
-            self.queue_dirty = true;
+            self.state_dirty = true;
             return;
         }
         let mut journal = self.journal.clone();
+        if let Some(review) = &self.pending_review {
+            review.apply(&mut journal);
+        }
         let path = self.path.clone();
         let store = self.journal_store.clone();
         let (tx, rx) = mpsc::channel();
-        self.queue_save = Some(rx);
-        self.queue_dirty = false;
-        self.queue_worker = Some(thread::spawn(move || {
+        self.state_save = Some(rx);
+        self.state_dirty = false;
+        self.state_worker = Some(thread::spawn(move || {
             let result = store(&mut journal, &path).map(|()| journal)
-                .map_err(|error| format!("Cannot save job journal: {error:#}. Queue changes were not saved; new jobs are stopped."));
+                .map_err(|error| format!("Cannot save job journal: {error:#}. Job state changes were not saved; new jobs are stopped."));
             let _ = tx.send(result);
         }));
     }
-    fn queue_failed(&mut self, error: String) -> Vec<Event> {
-        if let Some(mut before) = self.queue_before.take() {
+    fn state_save_failed(&mut self, error: String) -> Vec<Event> {
+        if let Some(mut before) = self.state_before.take() {
             for mut job in self
                 .journal
                 .jobs
@@ -358,14 +388,29 @@ impl Runtime {
             }
             self.journal = before;
         }
-        self.queue_dirty = false;
+        self.state_dirty = false;
+        self.pending_review = None;
         self.blocked = true;
+        if self.running.is_none() {
+            // A failed preflight save can restore a durable Running record even
+            // though its command worker has already stopped before storage work.
+            for job in self
+                .journal
+                .jobs
+                .iter_mut()
+                .filter(|job| job.state == State::Running)
+            {
+                job.state = State::Interrupted;
+                job.detail = "Storage work was not started, but its waiting state could not be saved. Restart to review interrupted work.".into();
+            }
+        }
         if self.running.is_none() {
             self.permit = None;
         }
         self.error = Some(error.clone());
         vec![Event::Warning(error)]
     }
+    #[cfg(test)]
     fn save(&mut self) -> bool {
         if let Err(e) = (self.journal_store)(&mut self.journal, &self.path) {
             self.error = Some(format!(
@@ -387,11 +432,11 @@ impl Runtime {
         if self.blocked {
             return false;
         }
-        if !self.begin_queue_change(false) {
+        if !self.begin_state_change(false) {
             return false;
         }
         self.journal.jobs.push(queued_job(p, task, automatic));
-        self.persist_queue();
+        self.persist_state();
         true
     }
 
@@ -480,13 +525,14 @@ impl Runtime {
         if self.journal.jobs[index].restore_confirmed.is_some() {
             return true;
         }
-        self.journal.jobs[index].restore_confirmed = Some(history::now());
-        if !self.save() {
-            if let Some(job) = self.journal.jobs.iter_mut().find(|j| j.id == id) {
-                job.restore_confirmed = None;
-            }
+        if !self.begin_state_change(false) {
             return false;
         }
+        self.pending_review = Some(Review::Restore {
+            id: id.into(),
+            time: history::now(),
+        });
+        self.persist_state();
         true
     }
 
@@ -494,21 +540,45 @@ impl Runtime {
         if self.starting
             || self.finishing.is_some()
             || self.dispatch_pending()
-            || self.queue_pending()
+            || self.state_pending()
+            || self.blocked
         {
             return;
         }
-        if let Some(index) = self
+        if self
             .journal
             .jobs
             .iter()
-            .position(|job| job.id == id && job.needs_recovery())
+            .any(|job| job.id == id && job.needs_recovery())
+            && self.begin_state_change(false)
         {
-            self.journal.jobs[index].recovery_reviewed = true;
-            if !self.save() {
-                self.journal.jobs[index].recovery_reviewed = false;
-            }
+            self.pending_review = Some(Review::Recovery(id.into()));
+            self.persist_state();
         }
+    }
+    fn hold_preflight(&mut self, index: usize, detail: String) {
+        // Keep the existing execution permit across the Running -> waiting write.
+        // Its rollback snapshot must be captured before changing the visible job.
+        if !self.begin_state_change(true) {
+            return;
+        }
+        let cancelled = self.cancel.load(Ordering::Relaxed);
+        let job = &mut self.journal.jobs[index];
+        job.state = if cancelled {
+            State::Cancelled
+        } else {
+            State::Queued
+        };
+        job.started = None;
+        job.finished = cancelled.then(history::now);
+        job.detail = if cancelled {
+            "Cancelled before the operation started.".into()
+        } else {
+            detail
+        };
+        self.running = None;
+        self.rx = None;
+        self.persist_state();
     }
     pub fn watch_sources(&mut self, mut guards: Vec<crate::source_mounts::Guard>) {
         for job in &self.journal.jobs {
@@ -717,15 +787,15 @@ impl Runtime {
         self.plan_monitor.poll();
         self.network_monitor.poll();
         self.apply_deferred_cancellations();
-        if let Some(rx) = &self.queue_save {
+        if let Some(rx) = &self.state_save {
             match rx.try_recv() {
                 Ok(result) => {
-                    self.queue_save = None;
+                    self.state_save = None;
                     match result {
-                        Ok(journal) if self.queue_dirty => {
+                        Ok(journal) if self.state_dirty => {
                             // Apply retention from the completed save without
                             // discarding queue actions received during that save.
-                            if let Some(before) = &self.queue_before {
+                            if let Some(before) = &self.state_before {
                                 let retained: std::collections::HashSet<_> =
                                     journal.jobs.iter().map(|job| job.id.as_str()).collect();
                                 let removed: std::collections::HashSet<_> = before
@@ -738,24 +808,25 @@ impl Runtime {
                                     .jobs
                                     .retain(|job| !removed.contains(job.id.as_str()));
                             }
-                            self.queue_before = Some(journal);
-                            self.persist_queue();
+                            self.state_before = Some(journal);
+                            self.persist_state();
                             return vec![];
                         }
                         Ok(journal) => {
                             self.journal = journal;
-                            self.queue_before = None;
+                            self.state_before = None;
+                            self.pending_review = None;
                             if self.running.is_none() {
                                 self.permit = None;
                             }
                         }
-                        Err(error) => return self.queue_failed(error),
+                        Err(error) => return self.state_save_failed(error),
                     }
                 }
                 Err(mpsc::TryRecvError::Empty) => return vec![],
                 Err(mpsc::TryRecvError::Disconnected) => {
-                    self.queue_save = None;
-                    return self.queue_failed("Queue persistence stopped unexpectedly. Jobs are blocked; restart to review interrupted work.".into());
+                    self.state_save = None;
+                    return self.state_save_failed("Job state persistence stopped unexpectedly. Jobs are blocked; restart to review interrupted work.".into());
                 }
             }
         }
@@ -882,59 +953,24 @@ impl Runtime {
                     self.journal.jobs[index].progress = Some(progress)
                 }
                 Message::NetworkOffline => {
-                    let job = &mut self.journal.jobs[index];
-                    job.state = if self.cancel.load(Ordering::Relaxed) {
-                        State::Cancelled
-                    } else {
-                        State::Queued
-                    };
-                    job.started = None;
-                    job.finished = (job.state == State::Cancelled).then(history::now);
-                    job.detail = if job.state == State::Cancelled {
-                        "Cancelled before the backup started.".into()
-                    } else {
-                        crate::network_status::WAITING.into()
-                    };
                     self.network_monitor.record_offline();
-                    self.running = None;
-                    self.permit = None;
-                    self.rx = None;
-                    self.save();
+                    self.hold_preflight(index, crate::network_status::WAITING.into());
                 }
                 Message::SourceUnavailable(reason) => {
-                    let job = &mut self.journal.jobs[index];
-                    job.state = if self.cancel.load(Ordering::Relaxed) {
-                        State::Cancelled
-                    } else {
-                        State::Queued
-                    };
-                    job.started = None;
-                    job.finished = None;
-                    job.detail = format!("Waiting for source drive: {reason}");
                     self.source_monitor.invalidate();
-                    self.running = None;
-                    self.permit = None;
-                    self.rx = None;
-                    self.save();
+                    self.hold_preflight(index, format!("Waiting for source drive: {reason}"));
                 }
                 Message::CloudLocked => {
-                    let job = &mut self.journal.jobs[index];
-                    job.state = if self.cancel.load(Ordering::Relaxed) {
-                        State::Cancelled
-                    } else {
-                        State::Queued
-                    };
-                    job.started = None;
-                    job.finished = None;
-                    job.detail = format!(
-                        "{}. Open Settings → Credentials; this job resumes after unlock.",
-                        crate::cloud_store::WAITING
+                    self.hold_preflight(
+                        index,
+                        format!(
+                            "{}. Open Settings → Credentials; this job resumes after unlock.",
+                            crate::cloud_store::WAITING
+                        ),
                     );
-                    self.running = None;
-                    self.permit = None;
-                    self.rx = None;
-                    self.save();
-                    events.push(Event::Warning(crate::cloud_store::WAITING.into()));
+                    if self.journal.jobs[index].state == State::Queued {
+                        events.push(Event::Warning(crate::cloud_store::WAITING.into()));
+                    }
                 }
                 message @ (Message::Done(_) | Message::SourceLost(_)) => {
                     let (result, source_lost) = match message {
@@ -1050,24 +1086,24 @@ impl Runtime {
     }
     #[cfg(test)]
     pub fn save_fixture(&mut self) -> bool {
-        self.settle_queue_fixture();
+        self.settle_state_fixture();
         self.save()
     }
     #[cfg(test)]
     pub fn fixture(&mut self) -> &mut Journal {
-        self.settle_queue_fixture();
+        self.settle_state_fixture();
         &mut self.journal
     }
     #[cfg(test)]
     pub fn enqueue_fixture(&mut self, profile: &Profile, task: Task, automatic: bool) -> bool {
         let accepted = self.enqueue_source(profile, task, automatic);
-        self.settle_queue_fixture();
+        self.settle_state_fixture();
         accepted && !self.blocked()
     }
     #[cfg(test)]
-    pub fn settle_queue_fixture(&mut self) {
+    pub fn settle_state_fixture(&mut self) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
-        while self.queue_pending() {
+        while self.state_pending() {
             self.poll();
             assert!(
                 std::time::Instant::now() < deadline,
@@ -1105,8 +1141,8 @@ impl Drop for Runtime {
         self.rx.take();
         self.finishing.take();
         self.dispatching.take();
-        self.queue_save.take();
-        if let Some(worker) = self.queue_worker.take() {
+        self.state_save.take();
+        if let Some(worker) = self.state_worker.take() {
             let _ = worker.join();
         }
         if let Some(worker) = self.dispatch_worker.take() {
@@ -1190,7 +1226,7 @@ mod tests {
         );
         assert!(runtime.running_id().is_none());
         release_tx.send(()).unwrap();
-        runtime.settle_queue_fixture();
+        runtime.settle_state_fixture();
         assert_eq!(writes.load(Ordering::SeqCst), 2);
         assert_eq!(runtime.jobs()[0].state, State::Cancelled);
         assert_eq!(runtime.jobs()[1].state, State::Queued);
@@ -1208,7 +1244,7 @@ mod tests {
         assert!(runtime.save_fixture());
         runtime.journal_store = Arc::new(|_, _| anyhow::bail!("fixture disk full"));
         assert!(runtime.enqueue_source(&profile, Task::Snapshots, false));
-        runtime.settle_queue_fixture();
+        runtime.settle_state_fixture();
         assert!(runtime.blocked());
         assert_eq!(runtime.jobs()[0].state, State::Interrupted);
         assert!(runtime.jobs()[0].detail.contains("not started"));
@@ -1219,7 +1255,7 @@ mod tests {
         let id = runtime.jobs()[0].id.clone();
         runtime.journal_store = Arc::new(|_, _| anyhow::bail!("fixture disk full"));
         runtime.cancel(&id);
-        runtime.settle_queue_fixture();
+        runtime.settle_state_fixture();
         assert!(runtime.blocked());
         assert_eq!(
             runtime.jobs()[0].state,
@@ -1258,7 +1294,7 @@ mod tests {
         });
         assert!(runtime.enqueue_source(&profile, Task::Snapshots, false));
         assert!(runtime.enqueue_source(&profile, Task::Snapshots, false));
-        runtime.settle_queue_fixture();
+        runtime.settle_state_fixture();
         assert!(runtime.blocked());
         assert_eq!(
             runtime
@@ -1310,7 +1346,7 @@ mod tests {
         assert!(runtime.running());
         assert!(!execution.ready_to_close());
         release_tx.send(()).unwrap();
-        runtime.settle_queue_fixture();
+        runtime.settle_state_fixture();
         assert!(execution.ready_to_close());
         assert!(runtime.cancel_queue());
         assert_eq!(
@@ -1549,6 +1585,204 @@ mod tests {
     }
 
     #[test]
+    fn recovery_hold_remains_until_review_is_saved_and_survives_save_failure() {
+        use std::sync::Mutex;
+        use std::time::{Duration, Instant};
+        for fail in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let path = root.path().join("jobs.json");
+            let profile = queue_profile(root.path());
+            let mut runtime = Runtime::new(path.clone());
+            assert!(runtime.enqueue_fixture(
+                &profile,
+                Task::Mkdir {
+                    path: "fixture".into()
+                },
+                false
+            ));
+            runtime.journal.jobs[0].state = State::Interrupted;
+            assert!(runtime.save_fixture());
+            let id = runtime.jobs()[0].id.clone();
+            let (release_tx, release_rx) = mpsc::channel();
+            let release_rx = Mutex::new(release_rx);
+            runtime.journal_store = Arc::new(move |journal, path| {
+                release_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(3))?;
+                anyhow::ensure!(!fail, "fixture disk full");
+                journal.save(path)
+            });
+            let started = Instant::now();
+            runtime.acknowledge_recovery(&id);
+            runtime.poll();
+            assert!(started.elapsed() < Duration::from_secs(1));
+            assert!(runtime.review_pending(&id));
+            assert!(runtime.recovery_blocks(&profile));
+            assert_eq!(runtime.recovery_count(), 1);
+            assert!(!Journal::load(&path).unwrap().jobs[0].recovery_reviewed);
+            assert!(
+                runtime
+                    .execution()
+                    .acquire(Arc::new(AtomicBool::new(false)), false)
+                    .is_none()
+            );
+            release_tx.send(()).unwrap();
+            runtime.settle_state_fixture();
+            assert_eq!(runtime.recovery_blocks(&profile), fail);
+            assert_eq!(runtime.jobs()[0].recovery_reviewed, !fail);
+            assert_eq!(
+                Journal::load(&path).unwrap().jobs[0].recovery_reviewed,
+                !fail
+            );
+            assert_eq!(runtime.blocked(), fail);
+        }
+    }
+    #[test]
+    fn preflight_holds_are_nonblocking_durable_and_cancellation_wins() {
+        use std::sync::Mutex;
+        use std::time::{Duration, Instant};
+        for reason in 0..3 {
+            for cancelled in [false, true] {
+                for fail in [false, true] {
+                    let root = tempfile::tempdir().unwrap();
+                    let path = root.path().join("jobs.json");
+                    let mut runtime = Runtime::new(path.clone());
+                    assert!(runtime.enqueue_fixture(
+                        &queue_profile(root.path()),
+                        Task::Snapshots,
+                        false
+                    ));
+                    runtime.journal.jobs[0].state = State::Running;
+                    runtime.journal.jobs[0].started = Some(1);
+                    assert!(runtime.save_fixture());
+                    runtime.running = Some(runtime.jobs()[0].id.clone());
+                    runtime.permit = runtime.execution.acquire(runtime.cancel.clone(), false);
+                    if cancelled {
+                        runtime.request_cancel();
+                    }
+                    let (release_tx, release_rx) = mpsc::channel();
+                    let release_rx = Mutex::new(release_rx);
+                    runtime.journal_store = Arc::new(move |journal, path| {
+                        release_rx
+                            .lock()
+                            .unwrap()
+                            .recv_timeout(Duration::from_secs(3))?;
+                        anyhow::ensure!(!fail, "fixture disk full");
+                        journal.save(path)
+                    });
+                    let (tx, rx) = mpsc::channel();
+                    runtime.rx = Some(rx);
+                    tx.send(match reason {
+                        0 => Message::NetworkOffline,
+                        1 => Message::SourceUnavailable("fixture drive disconnected".into()),
+                        _ => Message::CloudLocked,
+                    })
+                    .unwrap();
+                    drop(tx);
+                    let started = Instant::now();
+                    let events = runtime.poll();
+                    assert!(started.elapsed() < Duration::from_secs(1));
+                    assert!(
+                        !events
+                            .iter()
+                            .any(|event| matches!(event, Event::Finished { .. }))
+                    );
+                    assert!(runtime.running());
+                    assert!(
+                        runtime
+                            .execution()
+                            .acquire(Arc::new(AtomicBool::new(false)), false)
+                            .is_none()
+                    );
+                    let saved: Journal =
+                        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+                    assert_eq!(saved.jobs[0].state, State::Running);
+                    if cancelled {
+                        assert_eq!(runtime.jobs()[0].state, State::Cancelled);
+                        assert!(runtime.jobs()[0].finished.is_some());
+                        assert!(!runtime.jobs()[0].detail.contains("Waiting"));
+                    }
+                    release_tx.send(()).unwrap();
+                    runtime.settle_state_fixture();
+                    assert!(!runtime.running());
+                    assert_eq!(runtime.blocked(), fail);
+                    assert_eq!(
+                        runtime.jobs()[0].state,
+                        if fail {
+                            State::Interrupted
+                        } else if cancelled {
+                            State::Cancelled
+                        } else {
+                            State::Queued
+                        }
+                    );
+                    assert!(
+                        runtime
+                            .execution()
+                            .acquire(Arc::new(AtomicBool::new(false)), false)
+                            .is_some()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn restore_confirmation_is_nonblocking_and_visible_only_after_durable_save() {
+        use std::sync::Mutex;
+        use std::time::{Duration, Instant};
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("jobs.json");
+        let profile = queue_profile(root.path());
+        let mut runtime = Runtime::new(path.clone());
+        assert!(runtime.enqueue_fixture(
+            &profile,
+            Task::Restore {
+                snapshot: "snapshot".into(),
+                paths: vec!["/sample.txt".into()],
+                destination: root.path().join("restored"),
+            },
+            false
+        ));
+        runtime.journal.jobs[0].state = State::Succeeded;
+        runtime.journal.jobs[0].finished = Some(1);
+        assert!(runtime.save_fixture());
+        let id = runtime.jobs()[0].id.clone();
+        let (release_tx, release_rx) = mpsc::channel();
+        let release_rx = Mutex::new(release_rx);
+        runtime.journal_store = Arc::new(move |journal, path| {
+            release_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(3))?;
+            journal.save(path)
+        });
+        let started = Instant::now();
+        assert!(
+            runtime.confirm_restore(&id, &profile),
+            "Confirmation must be accepted without waiting on fsync"
+        );
+        assert!(started.elapsed() < Duration::from_secs(1));
+        runtime.poll();
+        assert!(runtime.jobs()[0].restore_confirmed.is_none());
+        assert!(crate::backup_health::latest_confirmed_restore(runtime.jobs(), &profile).is_none());
+        assert!(
+            Journal::load(&path).unwrap().jobs[0]
+                .restore_confirmed
+                .is_none()
+        );
+        release_tx.send(()).unwrap();
+        runtime.settle_state_fixture();
+        assert!(runtime.jobs()[0].restore_confirmed.is_some());
+        assert!(
+            Journal::load(&path).unwrap().jobs[0]
+                .restore_confirmed
+                .is_some()
+        );
+    }
+
+    #[test]
     fn restore_confirmation_requires_success_scope_and_durable_save() {
         let d = tempfile::tempdir().unwrap();
         let path = d.path().join("jobs.json");
@@ -1583,6 +1817,8 @@ mod tests {
             destination: d.path().join("restored"),
         };
         assert!(runtime.confirm_restore(&id, &p));
+        assert!(runtime.jobs()[0].restore_confirmed.is_none());
+        runtime.settle_state_fixture();
         let persisted = Journal::load(&path).unwrap();
         assert!(persisted.jobs[0].restore_confirmed.is_some());
         assert!(crate::backup_health::latest_confirmed_restore(&persisted.jobs, &p).is_some());
@@ -1592,7 +1828,8 @@ mod tests {
         runtime.fixture().jobs[0].restore_confirmed = None;
         std::fs::remove_file(&path).unwrap();
         std::fs::create_dir(&path).unwrap();
-        assert!(!runtime.confirm_restore(&id, &p));
+        assert!(runtime.confirm_restore(&id, &p));
+        runtime.settle_state_fixture();
         assert!(runtime.jobs()[0].restore_confirmed.is_none());
         assert!(runtime.blocked());
     }
@@ -1620,6 +1857,7 @@ mod tests {
         tx.send(Message::CloudLocked).unwrap();
         drop(tx);
         let events = runtime.poll();
+        runtime.settle_state_fixture();
         assert!(!runtime.running());
         assert_eq!(runtime.jobs()[0].state, State::Queued);
         assert!(
@@ -1708,6 +1946,7 @@ mod tests {
         .unwrap();
         drop(tx);
         let events = runtime.poll();
+        runtime.settle_state_fixture();
         assert!(!runtime.running());
         assert_eq!(runtime.jobs()[0].state, State::Queued);
         assert!(!events.iter().any(|e| matches!(e, Event::Finished { .. })));
@@ -1785,7 +2024,7 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
         }
         assert!(finished);
-        runtime.settle_queue_fixture();
+        runtime.settle_state_fixture();
         assert_eq!(runtime.jobs()[1].state, State::Cancelled);
         assert!(!runtime.running());
         assert!(
@@ -1986,7 +2225,7 @@ mod tests {
         );
         assert!(!runtime.running());
         assert!(!runtime.cancel_queue());
-        runtime.settle_queue_fixture();
+        runtime.settle_state_fixture();
         assert!(runtime.cancel_queue());
         assert_eq!(
             Journal::load(&d.path().join("jobs.json")).unwrap().jobs[0].state,

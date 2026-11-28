@@ -850,6 +850,7 @@ fn rehearsal_runs_from_guide_and_records_snapshot_scoped_evidence() {
             );
             h.click("I opened the restored file and its contents look correct");
             h.click("Record my restore test");
+            h.wait_for("You confirmed the contents on");
             assert!(h.jobs().last().unwrap().restore_confirmed.is_some());
             h.click("Back to backup summary");
             h.wait_for("Your backup protection");
