@@ -2285,7 +2285,7 @@ impl Gui {
             if ui.button("Copy app information").clicked() {
                 ui.output_mut(|o| {
                     o.copied_text = format!(
-                        "Vaultbox {}\nPlatform: Linux ({})\nProject: {}\nLicense: MIT",
+                        "Vaultbox {}\nPlatform: Linux ({})\nProject: {}\nLicense: GPL-3.0-only",
                         crate::build_info::version(),
                         std::env::consts::ARCH,
                         REPOSITORY
@@ -2402,7 +2402,7 @@ impl Gui {
                 });
             }
             ui.separator();
-            ui.label("Vaultbox is licensed under the MIT License. Copyright © 2026 David Bolin.");
+            ui.label("Vaultbox is licensed under the GNU GPL version 3 only. Copyright © 2026 David Bolin.");
             ui.small("Third-party projects retain their own copyrights and licenses.");
             ui.collapsing("Read the Vaultbox license", |ui| {
                 ui.add(egui::Label::new(include_str!("../LICENSE")).wrap());

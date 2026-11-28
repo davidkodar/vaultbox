@@ -10,7 +10,7 @@ import tarfile
 import tempfile
 
 
-def package(root, binary, version, arch, output):
+def package(root, binary, version, arch, output, notices):
     if not re.fullmatch(r'\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?', version):
         raise ValueError('Use a semantic version, optionally with a prerelease suffix')
     machines = {'x86_64': 62, 'aarch64': 183}
@@ -27,6 +27,7 @@ def package(root, binary, version, arch, output):
         'packaging/vaultbox.desktop': (root / 'packaging/vaultbox.desktop', 0o644),
         'packaging/vaultbox.svg': (root / 'packaging/vaultbox.svg', 0o644),
         'LICENSE': (root / 'LICENSE', 0o644),
+        'THIRD_PARTY_LICENSES.txt': (notices, 0o644),
         'SECURITY.md': (root / 'SECURITY.md', 0o644),
         'docs/INSTALLATION.md': (root / 'docs/INSTALLATION.md', 0o644),
         'docs/COMPUTER_RECOVERY.md': (root / 'docs/COMPUTER_RECOVERY.md', 0o644),
@@ -80,9 +81,10 @@ def main():
     parser.add_argument('--version', required=True)
     parser.add_argument('--arch', required=True, choices=['x86_64', 'aarch64'])
     parser.add_argument('--output', type=Path, default=root / 'target/packages')
+    parser.add_argument('--notices', type=Path, default=root / 'target/THIRD_PARTY_LICENSES.txt')
     args = parser.parse_args()
     try:
-        print(package(root, args.binary, args.version, args.arch, args.output))
+        print(package(root, args.binary, args.version, args.arch, args.output, args.notices))
     except (OSError, ValueError) as error:
         parser.exit(1, f'Packaging failed: {error}\n')
 

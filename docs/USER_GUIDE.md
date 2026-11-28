@@ -132,7 +132,7 @@ neutral. Status labels remain visible alongside color. The compact status strip 
 Settings groups preferences into General, Appearance, Background and
 Notifications, plus **About** for the app version, credits, license and GitHub
 links. **About Vaultbox** in the sidebar footer opens the same page. The project
-repository is private; GitHub links require an account with access. Releases and
+repository is public; source and documentation can be viewed without signing in. Releases and
 release notes are linked for manual updates. Appearance includes UI scale presets from **0.5× to 4×**
 (0.5×, 0.8×, 1×, 1.25×, 1.6×, 2×, 3×, 4×), plus a percentage slider.
 **Ctrl+0** restores the 1× preview if controls become hard to reach. Scaling is

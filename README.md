@@ -205,10 +205,10 @@ See [Security](SECURITY.md) for the precise limits and the
 
 ## Build and install
 
-This repository is private; clone it with an authorized GitHub account:
+Clone the public source repository:
 
 ```sh
-gh repo clone davidkodar/vaultbox
+git clone https://github.com/davidkodar/vaultbox.git
 cd vaultbox
 cargo build --release --locked
 bin/install
@@ -225,6 +225,9 @@ For a checkout whose dependencies are already cached:
 ```sh
 cargo build --release --locked --offline
 ```
+
+For Arch Linux, Omarchy and CachyOS, see the
+[Arch package instructions](docs/INSTALLATION.md#arch-linux-omarchy-and-cachyos).
 
 ## First use
 
@@ -333,4 +336,7 @@ read [Contributing](CONTRIBUTING.md) before running ignored tests.
 
 ## License
 
-[MIT](LICENSE).
+Copyright © 2026 David Bolin. Licensed under the
+[GNU General Public License version 3 only (GPL-3.0-only)](LICENSE).
+Third-party dependencies and provider artwork retain their own licenses.
+See [third-party notices](packaging/licenses/README.md).

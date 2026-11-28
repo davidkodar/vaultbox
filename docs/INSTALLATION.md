@@ -38,6 +38,8 @@ the documented rclone/restic commands, including `restic restore --verify --over
 ## Build and install for your user
 
 ```sh
+git clone https://github.com/davidkodar/vaultbox.git
+cd vaultbox
 cargo build --release --locked
 bin/install
 ```
@@ -148,6 +150,13 @@ session unlock and private password files remain available.
 
 ## Binary release packages
 
+Generate third-party notices before packaging:
+
+```sh
+python3 bin/third-party-licenses.py --target x86_64-unknown-linux-gnu \
+  --output target/THIRD_PARTY_LICENSES.txt
+```
+
 Maintainers can package a built release without including source checkouts, local
 configuration or credentials:
 
@@ -186,3 +195,39 @@ system package manager (`pacman`, `apt-get`, or `dnf`). The terminal handles its
 normal confirmation and administrator password prompt. Native `firefox` is needed
 to open a recovered separate profile through Vaultbox. Staged file recovery and
 reviewed file application do not require these optional launch helpers.
+
+## Arch Linux, Omarchy and CachyOS
+
+Vaultbox provides a native pacman package recipe in `packaging/arch/PKGBUILD`.
+It builds the tagged source with the locked Rust dependencies and installs
+`/usr/bin/vaultbox`, its desktop launcher, icon and license notices. It does not
+create accounts, modify user configuration or enable background services.
+
+Build as your normal user with `base-devel` and Git installed:
+
+```sh
+git clone https://github.com/davidkodar/vaultbox.git
+cd vaultbox/packaging/arch
+makepkg -si
+```
+
+Or download the matching `.pkg.tar.zst` and `SHA256SUMS` from the
+[release page](https://github.com/davidkodar/vaultbox/releases), check the checksum,
+then install with pacman:
+
+```sh
+sha256sum --check --ignore-missing SHA256SUMS
+sudo pacman -U ./vaultbox-0.2.1-1-x86_64.pkg.tar.zst
+```
+
+The initial package is built and checked on x86_64 Arch/Omarchy. It targets current
+Arch-based systems; it is not an AUR submission or an official distribution package.
+Pacman installs declared dependencies. Optional wallet, portal, FUSE and notification
+tools are described in package metadata. Install the portal backend appropriate
+to your desktop. Back up and restore a disposable file before relying on a new setup.
+
+If migrating from `bin/install`, the old `~/.local/bin/vaultbox` and user desktop
+entry can shadow the system package. Fully quit Vaultbox, move those old files
+out of the launcher/PATH locations, then launch `/usr/bin/vaultbox open`. Keep
+your settings and credential directories. Do not use `bin/install` to update a
+pacman-managed installation; use a newer package with `pacman -U`.

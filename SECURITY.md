@@ -6,10 +6,12 @@ security audit or certification is claimed.
 
 ## Report a vulnerability
 
-For this private repository, contact the repository owner privately through an
-approved channel. Do not disclose credentials or an exploitable issue in a public
-issue, public paste, or unredacted log. Include affected commit/version, reproducible
-steps using dummy data, impact and a redacted diagnostic excerpt.
+Use GitHub’s [private vulnerability reporting form](https://github.com/davidkodar/vaultbox/security/advisories/new).
+If the form is unavailable, email [David Bolin](mailto:fds.bolin@gmail.com)
+with the subject “Vaultbox security report”. Do not disclose credentials or an
+exploitable issue in a public issue, public paste, or unredacted log. Include
+the affected version/commit, steps using dummy data, impact and a redacted
+diagnostic excerpt. Never send real passwords, private keys or backup contents.
 
 There is no guaranteed response time or formal supported-release policy yet.
 

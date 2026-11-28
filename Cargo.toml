@@ -1,10 +1,10 @@
 [package]
 name = "vaultbox"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 rust-version = "1.89"
 description = "Native storage manager for rclone vaults and restic backups"
-license = "MIT"
+license = "GPL-3.0-only"
 
 [dependencies]
 anyhow = "1"

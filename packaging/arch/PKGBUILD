@@ -1,0 +1,58 @@
+# Maintainer: David Bolin <fds.bolin@gmail.com>
+pkgname=vaultbox
+pkgver=0.2.1
+pkgrel=1
+pkgdesc='Native cloud storage manager and encrypted local/remote backups for Linux'
+arch=('x86_64')
+url='https://github.com/davidkodar/vaultbox'
+license=('GPL-3.0-only')
+depends=('gcc-libs' 'glibc' 'libglvnd' 'libxkbcommon' 'wayland' 'libx11'
+         'libxcursor' 'libxi' 'libxrandr' 'rclone' 'restic>=0.17.1' 'util-linux'
+         'glib2' 'xdg-utils')
+makedepends=('rust' 'cargo' 'git' 'pkgconf' 'python')
+checkdepends=('desktop-file-utils')
+optdepends=('openssh: SSH/SFTP connections and quota checks'
+            'fuse2: optional restic snapshot mounts'
+            'fuse3: optional rclone live-drive mounts'
+            'libsecret: remember secrets in a Secret Service desktop wallet'
+            'gnome-keyring: one available Secret Service wallet implementation'
+            'xdg-desktop-portal: native file picker and desktop integration'
+            'libnotify: desktop notifications')
+source=("git+https://github.com/davidkodar/vaultbox.git#tag=v${pkgver}")
+sha256sums=('SKIP')
+options=('!lto' '!debug')
+
+prepare() {
+  cd "$srcdir/vaultbox"
+  export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$srcdir/target}"
+  cargo fetch --locked --target x86_64-unknown-linux-gnu
+}
+
+build() {
+  cd "$srcdir/vaultbox"
+  export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$srcdir/target}"
+  cargo build --frozen --release
+  python bin/third-party-licenses.py --target x86_64-unknown-linux-gnu \
+    --output "$CARGO_TARGET_DIR/THIRD_PARTY_LICENSES.txt"
+}
+
+check() {
+  cd "$srcdir/vaultbox"
+  export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$srcdir/target}"
+  cargo test --frozen --release --lib
+  python -m unittest discover -s tests -p 'test_*.py'
+  desktop-file-validate packaging/vaultbox.desktop
+}
+
+package() {
+  cd "$srcdir/vaultbox"
+  local target_dir="${CARGO_TARGET_DIR:-$srcdir/target}"
+  install -Dm755 "$target_dir/release/vaultbox" "$pkgdir/usr/bin/vaultbox"
+  install -Dm644 packaging/vaultbox.desktop "$pkgdir/usr/share/applications/vaultbox.desktop"
+  install -Dm644 packaging/vaultbox.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/vaultbox.svg"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/vaultbox/LICENSE"
+  install -Dm644 "$target_dir/THIRD_PARTY_LICENSES.txt" "$pkgdir/usr/share/licenses/vaultbox/THIRD_PARTY_LICENSES.txt"
+  install -Dm644 README.md "$pkgdir/usr/share/doc/vaultbox/README.md"
+  install -Dm644 SECURITY.md "$pkgdir/usr/share/doc/vaultbox/SECURITY.md"
+  install -Dm644 docs/INSTALLATION.md "$pkgdir/usr/share/doc/vaultbox/INSTALLATION.md"
+}

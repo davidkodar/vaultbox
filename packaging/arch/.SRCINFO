@@ -1,0 +1,40 @@
+pkgbase = vaultbox
+	pkgdesc = Native cloud storage manager and encrypted local/remote backups for Linux
+	pkgver = 0.2.1
+	pkgrel = 1
+	url = https://github.com/davidkodar/vaultbox
+	arch = x86_64
+	license = GPL-3.0-only
+	checkdepends = desktop-file-utils
+	makedepends = rust
+	makedepends = cargo
+	makedepends = git
+	makedepends = pkgconf
+	makedepends = python
+	depends = gcc-libs
+	depends = glibc
+	depends = libglvnd
+	depends = libxkbcommon
+	depends = wayland
+	depends = libx11
+	depends = libxcursor
+	depends = libxi
+	depends = libxrandr
+	depends = rclone
+	depends = restic>=0.17.1
+	depends = util-linux
+	depends = glib2
+	depends = xdg-utils
+	optdepends = openssh: SSH/SFTP connections and quota checks
+	optdepends = fuse2: optional restic snapshot mounts
+	optdepends = fuse3: optional rclone live-drive mounts
+	optdepends = libsecret: remember secrets in a Secret Service desktop wallet
+	optdepends = gnome-keyring: one available Secret Service wallet implementation
+	optdepends = xdg-desktop-portal: native file picker and desktop integration
+	optdepends = libnotify: desktop notifications
+	options = !lto
+	options = !debug
+	source = git+https://github.com/davidkodar/vaultbox.git#tag=v0.2.1
+	sha256sums = SKIP
+
+pkgname = vaultbox
