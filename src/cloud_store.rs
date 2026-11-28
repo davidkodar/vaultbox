@@ -33,21 +33,73 @@ struct State {
     root: Option<PathBuf>,
     key: Option<Zeroizing<String>>,
     locked: bool,
+    generation: u64,
 }
+static WALLET_MUTATIONS: Mutex<()> = Mutex::new(());
 static STATE: OnceLock<Mutex<State>> = OnceLock::new();
 fn state() -> &'static Mutex<State> {
     STATE.get_or_init(Mutex::default)
 }
 pub fn configure(root: PathBuf) {
-    state().lock().unwrap().root = Some(root);
+    let mut s = state().lock().unwrap();
+    if s.root.as_ref() != Some(&root) {
+        s.generation = s.generation.wrapping_add(1);
+        s.key = None;
+        s.locked = false;
+        s.root = Some(root);
+    }
 }
-fn root() -> Result<PathBuf> {
-    state()
-        .lock()
-        .unwrap()
-        .root
-        .clone()
-        .context("Cloud credential storage is not configured")
+/// An operation is bound to one store and one unlock generation.
+#[derive(Clone)]
+pub(crate) struct Session {
+    root: PathBuf,
+    generation: u64,
+}
+pub(crate) fn session() -> Option<Session> {
+    let s = state().lock().unwrap();
+    s.root.as_ref().map(|root| Session {
+        root: root.clone(),
+        generation: s.generation,
+    })
+}
+fn current() -> Result<Session> {
+    session().context("Cloud credential storage is not configured")
+}
+impl Session {
+    fn matches(&self, state: &State) -> bool {
+        state.root.as_ref() == Some(&self.root) && state.generation == self.generation
+    }
+    pub(crate) fn validate(&self) -> Result<()> {
+        ensure!(
+            self.matches(&state().lock().unwrap()),
+            "Cloud credential session changed. Retry with the current store and unlock state."
+        );
+        Ok(())
+    }
+    pub(crate) fn path(&self) -> PathBuf {
+        self.root.join("rclone.conf")
+    }
+    pub(crate) fn enabled(&self) -> bool {
+        self.root.exists() || self.root.with_extension("enabled").exists()
+    }
+    fn publish(&self, key: Zeroizing<String>) -> Result<()> {
+        let mut s = state().lock().unwrap();
+        ensure!(
+            self.matches(&s),
+            "Cloud credential session changed; unlock result was discarded."
+        );
+        s.key = Some(key);
+        s.locked = false;
+        Ok(())
+    }
+    fn fail_unlock(&self) {
+        let mut s = state().lock().unwrap();
+        if self.matches(&s) && s.key.is_none() {
+            s.key = None;
+            s.locked = true;
+            s.generation = s.generation.wrapping_add(1);
+        }
+    }
 }
 pub fn path() -> Option<PathBuf> {
     state()
@@ -75,6 +127,7 @@ pub fn lock() {
     let mut s = state().lock().unwrap();
     s.key = None;
     s.locked = true;
+    s.generation = s.generation.wrapping_add(1);
 }
 fn random<const N: usize>() -> Result<[u8; N]> {
     let mut bytes = [0; N];
@@ -137,63 +190,87 @@ pub fn decrypt(text: &str, key: &str) -> Result<Zeroizing<String>> {
             .to_owned(),
     ))
 }
-fn metadata() -> Result<Metadata> {
-    let root_meta = fs::symlink_metadata(root()?)?;
-    use std::os::unix::fs::MetadataExt;
-    ensure!(
-        root_meta.is_dir()
-            && root_meta.uid() == unsafe { libc::geteuid() }
-            && root_meta.permissions().mode() & 0o077 == 0,
-        "Credential directory must be private and owned by this user"
-    );
-    let meta: Metadata = serde_json::from_str(&fs::read_to_string(root()?.join("store.json"))?)?;
-    ensure!(meta.version == 1, "Unsupported credential store version");
-    Ok(meta)
-}
-fn keyring(verb: &str, key: Option<&str>, cancel: &AtomicBool) -> Result<Zeroizing<String>> {
-    crate::credentials::cloud_keyring(verb, &root()?.to_string_lossy(), key, cancel)
+impl Session {
+    fn metadata(&self) -> Result<Metadata> {
+        let root_meta = fs::symlink_metadata(&self.root)?;
+        use std::os::unix::fs::MetadataExt;
+        ensure!(
+            root_meta.is_dir()
+                && root_meta.uid() == unsafe { libc::geteuid() }
+                && root_meta.permissions().mode() & 0o077 == 0,
+            "Credential directory must be private and owned by this user"
+        );
+        let meta: Metadata =
+            serde_json::from_str(&fs::read_to_string(self.root.join("store.json"))?)?;
+        ensure!(meta.version == 1, "Unsupported credential store version");
+        Ok(meta)
+    }
+    fn keyring(
+        &self,
+        verb: &str,
+        key: Option<&str>,
+        cancel: &AtomicBool,
+    ) -> Result<Zeroizing<String>> {
+        crate::credentials::cloud_keyring(verb, &self.root.to_string_lossy(), key, cancel)
+    }
+    fn remember(&self, key: &str, cancel: &AtomicBool) -> Result<()> {
+        let _mutation = WALLET_MUTATIONS.lock().unwrap();
+        self.validate()?;
+        self.keyring("store", Some(key), cancel)?;
+        Ok(())
+    }
+    pub(crate) fn key(&self, cancel: &AtomicBool) -> Result<Zeroizing<String>> {
+        {
+            let s = state().lock().unwrap();
+            ensure!(
+                self.matches(&s),
+                "Cloud credential session changed; retry unlock."
+            );
+            if let Some(key) = &s.key {
+                return Ok(Zeroizing::new(key.to_string()));
+            }
+            ensure!(!s.locked, "{WAITING}. Open Settings → Credentials.");
+        }
+        let result = (|| {
+            ensure!(
+                self.metadata()?.remember,
+                "{WAITING}. Enter the recovery passphrase in Settings → Credentials."
+            );
+            let key = self.keyring("lookup", None, cancel)?;
+            decrypt(&fs::read_to_string(self.path())?, &key)?;
+            Ok(key)
+        })();
+        match result {
+            Ok(key) => {
+                self.publish(Zeroizing::new(key.to_string()))?;
+                Ok(key)
+            }
+            Err(_) => {
+                self.fail_unlock();
+                bail!(
+                    "{WAITING}. Unlock the desktop keyring or enter the recovery passphrase in Settings → Credentials."
+                )
+            }
+        }
+    }
+    pub(crate) fn decode(&self, text: Zeroizing<String>) -> Result<Zeroizing<String>> {
+        self.validate()?;
+        if encrypted(&text) {
+            decrypt(&text, &self.key(&AtomicBool::new(false))?)
+        } else {
+            Ok(text)
+        }
+    }
+    pub(crate) fn encode(&self, text: &str) -> Result<String> {
+        self.validate()?;
+        encrypt(text, &self.key(&AtomicBool::new(false))?)
+    }
 }
 pub fn key(cancel: &AtomicBool) -> Result<Zeroizing<String>> {
-    {
-        let s = state().lock().unwrap();
-        if let Some(key) = &s.key {
-            return Ok(Zeroizing::new(key.to_string()));
-        }
-        ensure!(!s.locked, "{WAITING}. Open Settings → Credentials.");
-    }
-    let result = (|| {
-        ensure!(
-            metadata()?.remember,
-            "{WAITING}. Enter the recovery passphrase in Settings → Credentials."
-        );
-        let key = keyring("lookup", None, cancel)?;
-        decrypt(&fs::read_to_string(path().unwrap())?, &key)?;
-        Ok(key)
-    })();
-    match result {
-        Ok(key) => {
-            let mut s = state().lock().unwrap();
-            ensure!(!s.locked, "{WAITING}");
-            s.key = Some(Zeroizing::new(key.to_string()));
-            Ok(key)
-        }
-        Err(_) => {
-            lock();
-            bail!(
-                "{WAITING}. Unlock the desktop keyring or enter the recovery passphrase in Settings → Credentials."
-            )
-        }
-    }
-}
-pub fn decode(text: Zeroizing<String>) -> Result<Zeroizing<String>> {
-    if encrypted(&text) {
-        decrypt(&text, &key(&AtomicBool::new(false))?)
-    } else {
-        Ok(text)
-    }
+    current()?.key(cancel)
 }
 pub fn encode(text: &str) -> Result<String> {
-    encrypt(text, &key(&AtomicBool::new(false))?)
+    current()?.encode(text)
 }
 fn private_write(path: &Path, bytes: &[u8]) -> Result<()> {
     let mut f = fs::OpenOptions::new()
@@ -205,160 +282,207 @@ fn private_write(path: &Path, bytes: &[u8]) -> Result<()> {
     f.sync_all()?;
     Ok(())
 }
+impl Session {
+    pub(crate) fn setup(
+        &self,
+        password: &str,
+        remember: bool,
+        source: Option<&Path>,
+        cancel: &AtomicBool,
+    ) -> Result<()> {
+        ensure!(
+            password.chars().count() >= 16,
+            "Use a recovery passphrase of at least 16 characters"
+        );
+        let session = self;
+        session.validate()?;
+        let root = session.root.clone();
+        let parent = root.parent().context("Missing credential directory")?;
+        fs::create_dir_all(parent)?;
+        use std::os::unix::fs::OpenOptionsExt;
+        let admission = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(root.with_extension("lock"))?;
+        ensure!(
+            unsafe { libc::flock(admission.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0,
+            "Another process is setting up this credential store"
+        );
+        ensure!(
+            !root.with_extension("enabled").exists(),
+            "This credential store was previously enabled but its files are missing. Restore the credential folder; refusing fallback or replacement."
+        );
+        ensure!(
+            !root.exists(),
+            "A credential store already exists; unlock it instead"
+        );
+        let original = source
+            .map(|path| crate::rclone_document::read_in(path, Some(self)))
+            .transpose()?
+            .flatten();
+        let text = original.as_deref().map(|s| s.as_str()).unwrap_or("");
+        crate::rclone_document::Document::parse(text)?;
+        let salt = random::<16>()?;
+        let key = derive(password, &salt)?;
+        let sealed = encrypt(text, &key)?;
+        ensure!(
+            decrypt(&sealed, &key)?.as_str() == text,
+            "Credential verification failed"
+        );
+        let parent = root.parent().context("Missing credential directory")?;
+        fs::create_dir_all(parent)?;
+        let staged = tempfile::tempdir_in(parent)?;
+        fs::set_permissions(staged.path(), fs::Permissions::from_mode(0o700))?;
+        let meta = Metadata {
+            version: 1,
+            salt: STANDARD.encode(salt),
+            remember,
+            source: source.map(Path::to_owned),
+            source_hash: original
+                .as_ref()
+                .map(|s| hex(&Sha256::digest(s.as_bytes()))),
+        };
+        private_write(&staged.path().join("rclone.conf"), sealed.as_bytes())?;
+        private_write(
+            &staged.path().join("store.json"),
+            &serde_json::to_vec(&meta)?,
+        )?;
+        fs::File::open(staged.path())?.sync_all()?;
+        if remember {
+            session.remember(&key, cancel)?;
+            ensure!(
+                session.keyring("lookup", None, cancel)?.as_str() == key.as_str(),
+                "Desktop keyring did not return the saved unlock key"
+            );
+        }
+        ensure!(
+            !cancel.load(std::sync::atomic::Ordering::Relaxed),
+            "Credential setup cancelled"
+        );
+        ensure!(
+            !root.exists(),
+            "Credential store appeared during setup; retry"
+        );
+        session.validate()?;
+        fs::rename(staged.path(), &root)?;
+        private_write(
+            &root.with_extension("enabled"),
+            b"vaultbox-encrypted-cloud-v1\n",
+        )?;
+        fs::File::open(parent)?.sync_all()?;
+        session.publish(key)
+    }
+}
+#[cfg(test)]
 pub fn setup(
     password: &str,
     remember: bool,
     source: Option<&Path>,
     cancel: &AtomicBool,
 ) -> Result<()> {
-    ensure!(
-        password.chars().count() >= 16,
-        "Use a recovery passphrase of at least 16 characters"
-    );
-    let root = root()?;
-    let parent = root.parent().context("Missing credential directory")?;
-    fs::create_dir_all(parent)?;
-    use std::os::unix::fs::OpenOptionsExt;
-    let admission = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(root.with_extension("lock"))?;
-    ensure!(
-        unsafe { libc::flock(admission.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0,
-        "Another process is setting up this credential store"
-    );
-    ensure!(
-        !root.with_extension("enabled").exists(),
-        "This credential store was previously enabled but its files are missing. Restore the credential folder; refusing fallback or replacement."
-    );
-    ensure!(
-        !root.exists(),
-        "A credential store already exists; unlock it instead"
-    );
-    let original = source
-        .map(crate::rclone_document::read)
-        .transpose()?
-        .flatten();
-    let text = original.as_deref().map(|s| s.as_str()).unwrap_or("");
-    crate::rclone_document::Document::parse(text)?;
-    let salt = random::<16>()?;
-    let key = derive(password, &salt)?;
-    let sealed = encrypt(text, &key)?;
-    ensure!(
-        decrypt(&sealed, &key)?.as_str() == text,
-        "Credential verification failed"
-    );
-    let parent = root.parent().context("Missing credential directory")?;
-    fs::create_dir_all(parent)?;
-    let staged = tempfile::tempdir_in(parent)?;
-    fs::set_permissions(staged.path(), fs::Permissions::from_mode(0o700))?;
-    let meta = Metadata {
-        version: 1,
-        salt: STANDARD.encode(salt),
-        remember,
-        source: source.map(Path::to_owned),
-        source_hash: original
-            .as_ref()
-            .map(|s| hex(&Sha256::digest(s.as_bytes()))),
-    };
-    private_write(&staged.path().join("rclone.conf"), sealed.as_bytes())?;
-    private_write(
-        &staged.path().join("store.json"),
-        &serde_json::to_vec(&meta)?,
-    )?;
-    fs::File::open(staged.path())?.sync_all()?;
-    if remember {
-        keyring("store", Some(&key), cancel)?;
-        ensure!(
-            keyring("lookup", None, cancel)?.as_str() == key.as_str(),
-            "Desktop keyring did not return the saved unlock key"
-        );
-    }
-    ensure!(
-        !cancel.load(std::sync::atomic::Ordering::Relaxed),
-        "Credential setup cancelled"
-    );
-    ensure!(
-        !root.exists(),
-        "Credential store appeared during setup; retry"
-    );
-    fs::rename(staged.path(), &root)?;
-    private_write(
-        &root.with_extension("enabled"),
-        b"vaultbox-encrypted-cloud-v1\n",
-    )?;
-    fs::File::open(parent)?.sync_all()?;
-    let mut s = state().lock().unwrap();
-    s.key = Some(key);
-    s.locked = false;
-    Ok(())
+    current()?.setup(password, remember, source, cancel)
 }
-pub fn unlock(password: &str, remember: bool, cancel: &AtomicBool) -> Result<()> {
-    let meta = metadata()?;
-    let key = if password.is_empty() {
-        keyring("lookup", None, cancel)?
-    } else {
-        derive(password, &STANDARD.decode(&meta.salt)?)?
-    };
-    decrypt(&fs::read_to_string(path().unwrap())?, &key)?;
-    if remember {
-        keyring("store", Some(&key), cancel)?;
-    }
-    // Persist only the preference, never the key. Session-only unlock does not erase an existing keyring entry.
-    if remember && !meta.remember {
-        let updated = Metadata {
-            remember: true,
-            ..meta
+impl Session {
+    pub(crate) fn unlock(&self, password: &str, remember: bool, cancel: &AtomicBool) -> Result<()> {
+        let session = self;
+        session.validate()?;
+        let meta = session.metadata()?;
+        let key = if password.is_empty() {
+            session.keyring("lookup", None, cancel)?
+        } else {
+            derive(password, &STANDARD.decode(&meta.salt)?)?
         };
-        let mut f = tempfile::NamedTempFile::new_in(root()?)?;
-        f.as_file()
-            .set_permissions(fs::Permissions::from_mode(0o600))?;
-        serde_json::to_writer(&mut f, &updated)?;
-        f.as_file().sync_all()?;
-        f.persist(root()?.join("store.json"))?;
+        decrypt(&fs::read_to_string(session.path())?, &key)?;
+        session.validate()?;
+        if remember {
+            session.remember(&key, cancel)?;
+        }
+        // Persist only the preference, never the key. Session-only unlock does not erase an existing keyring entry.
+        if remember && !meta.remember {
+            let updated = Metadata {
+                remember: true,
+                ..meta
+            };
+            let mut f = tempfile::NamedTempFile::new_in(session.root.clone())?;
+            f.as_file()
+                .set_permissions(fs::Permissions::from_mode(0o600))?;
+            serde_json::to_writer(&mut f, &updated)?;
+            f.as_file().sync_all()?;
+            session.validate()?;
+            f.persist(session.root.join("store.json"))?;
+        }
+        session.publish(key)
     }
-    let mut s = state().lock().unwrap();
-    s.key = Some(key);
-    s.locked = false;
-    Ok(())
 }
+#[cfg(test)]
+pub fn unlock(password: &str, remember: bool, cancel: &AtomicBool) -> Result<()> {
+    current()?.unlock(password, remember, cancel)
+}
+impl Session {
+    pub(crate) fn forget(&self, cancel: &AtomicBool) -> Result<()> {
+        let session = self;
+        session.validate()?;
+        {
+            let mut s = state().lock().unwrap();
+            ensure!(
+                session.matches(&s),
+                "Cloud credential session changed; retry forgetting the saved key."
+            );
+            s.key = None;
+            s.locked = true;
+            s.generation = s.generation.wrapping_add(1);
+        }
+        let _mutation = WALLET_MUTATIONS.lock().unwrap();
+        session.keyring("clear", None, cancel)?;
+        Ok(())
+    }
+}
+#[cfg(test)]
 pub fn forget(cancel: &AtomicBool) -> Result<()> {
-    lock();
-    keyring("clear", None, cancel)?;
-    Ok(())
+    current()?.forget(cancel)
 }
 pub fn original_path() -> Option<PathBuf> {
-    metadata()
+    current()
+        .and_then(|session| session.metadata())
         .ok()
         .and_then(|m| m.source)
         .filter(|p| p.exists())
 }
+impl Session {
+    pub(crate) fn remove_original(&self) -> Result<()> {
+        let session = self;
+        session.validate()?;
+        let meta = session.metadata()?;
+        let source = meta.source.context("No original configuration")?;
+        let current = crate::rclone_document::read_in(&source, Some(self))?
+            .context("Original configuration is already absent")?;
+        ensure!(
+            Some(hex(&Sha256::digest(current.as_bytes()))) == meta.source_hash,
+            "Original configuration changed; nothing was removed"
+        );
+        let stored = crate::rclone_document::read_in(&session.path(), Some(self))?
+            .context("Encrypted configuration is missing")?;
+        let old = crate::rclone_document::Document::parse(&current)?;
+        let new = crate::rclone_document::Document::parse(&stored)?;
+        ensure!(
+            old.sections
+                .iter()
+                .all(|(name, values)| new.sections.get(name) == Some(values)),
+            "Encrypted copy has changed; review credentials manually before removing the original"
+        );
+        session.validate()?;
+        fs::remove_file(&source)?;
+        fs::File::open(source.parent().unwrap())?.sync_all()?;
+        Ok(())
+    }
+}
+#[cfg(test)]
 pub fn remove_original() -> Result<()> {
-    let meta = metadata()?;
-    let source = meta.source.context("No original configuration")?;
-    let current = crate::rclone_document::read(&source)?
-        .context("Original configuration is already absent")?;
-    ensure!(
-        Some(hex(&Sha256::digest(current.as_bytes()))) == meta.source_hash,
-        "Original configuration changed; nothing was removed"
-    );
-    let stored = crate::rclone_document::read(&path().unwrap())?
-        .context("Encrypted configuration is missing")?;
-    let old = crate::rclone_document::Document::parse(&current)?;
-    let new = crate::rclone_document::Document::parse(&stored)?;
-    ensure!(
-        old.sections
-            .iter()
-            .all(|(name, values)| new.sections.get(name) == Some(values)),
-        "Encrypted copy has changed; review credentials manually before removing the original"
-    );
-    fs::remove_file(&source)?;
-    fs::File::open(source.parent().unwrap())?.sync_all()?;
-    Ok(())
+    current()?.remove_original()
 }
 /// Anonymous RAM-backed key channel. The argument contains only an FD path.
 /// Other processes as the same user/root can still inspect an unlocked process.
@@ -415,7 +539,10 @@ pub fn prepare(cmd: &mut Command, cancel: &AtomicBool) -> Result<Option<KeyPipe>
         .collect();
     let rclone = program == "rclone";
     let restic = program == "restic" && args.iter().any(|a| a.starts_with("rclone:"));
-    if (!rclone && !restic) || !enabled() {
+    let Some(session) = session().filter(|session| session.enabled()) else {
+        return Ok(None);
+    };
+    if !rclone && !restic {
         return Ok(None);
     }
     if rclone && args.first().is_some_and(|s| s == "rc" || s == "version") {
@@ -432,18 +559,16 @@ pub fn prepare(cmd: &mut Command, cancel: &AtomicBool) -> Result<Option<KeyPipe>
         });
     let config = if let Some(path) = explicit {
         path
-    } else if enabled() {
-        let path = path().unwrap();
+    } else {
+        let path = session.path();
         cmd.env("RCLONE_CONFIG", &path);
         path
-    } else {
-        return Ok(None);
     };
     if args.starts_with(&["config".into(), "file".into()]) {
         return Ok(None);
     }
     let contents = crate::rclone_document::read_raw(&config)?;
-    if path().as_deref() == Some(config.as_path()) {
+    if session.path() == config {
         ensure!(
             contents.as_ref().is_some_and(|s| encrypted(s)),
             "Encrypted cloud configuration is missing or invalid; refusing unencrypted fallback"
@@ -452,28 +577,200 @@ pub fn prepare(cmd: &mut Command, cancel: &AtomicBool) -> Result<Option<KeyPipe>
     if contents.as_ref().is_none_or(|s| !encrypted(s)) {
         return Ok(None);
     }
-    let pipe = KeyPipe::new(&key(cancel)?)?;
+    let pipe = KeyPipe::new(&session.key(cancel)?)?;
+    session.validate()?;
     pipe.apply(cmd);
     Ok(Some(pipe))
 }
 
 pub fn service_password_command(config: &Path) -> Result<Option<String>> {
-    if path().as_deref() != Some(config) {
+    let Some(session) = session() else {
+        return Ok(None);
+    };
+    if session.path() != config {
         return Ok(None);
     }
     ensure!(
-        metadata()?.remember,
+        session.metadata()?.remember,
         "Independent mounts need a saved desktop-keyring unlock key. Enable it in Settings → Credentials before creating this mount."
     );
     let exe = std::env::current_exe()?;
     let quoted = serde_json::to_string(&exe.to_string_lossy())?;
-    let store = serde_json::to_string(&root()?.to_string_lossy())?;
+    let store = serde_json::to_string(&session.root.to_string_lossy())?;
     Ok(Some(format!("{quoted} cloud-key {store}")))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn store_identity_and_unlock_generation_reject_delayed_wallet_results() {
+        const MARKER: &str = "VAULTBOX_CLOUD_SESSION_FIXTURE";
+        if std::env::var_os(MARKER).is_none() {
+            let root = tempfile::tempdir().unwrap();
+            fs::create_dir(root.path().join("bin")).unwrap();
+            let helper = root.path().join("bin/secret-tool");
+            fs::write(
+                &helper,
+                r#"#!/bin/sh
+case "$1" in
+lookup)
+  /usr/bin/touch "$HOME/entered"
+  n=0
+  while [ ! -f "$HOME/release" ]; do n=$((n+1)); [ "$n" -lt 1000 ] || exit 2; /bin/sleep 0.01; done
+  [ ! -f "$HOME/fail" ] || exit 1
+  /usr/bin/cat "$HOME/wallet" ;;
+store)
+  if [ -f "$HOME/hold-store" ]; then
+    /usr/bin/touch "$HOME/store-entered"
+    n=0
+    while [ ! -f "$HOME/store-release" ]; do n=$((n+1)); [ "$n" -lt 1000 ] || exit 2; /bin/sleep 0.01; done
+  fi
+  /usr/bin/cat > "$HOME/wallet" ;;
+clear) /usr/bin/rm -f "$HOME/wallet" ;;
+esac
+"#,
+            )
+            .unwrap();
+            fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "cloud_store::tests::store_identity_and_unlock_generation_reject_delayed_wallet_results"])
+                .env_clear().env("HOME", root.path()).env("PATH", root.path().join("bin"))
+                .env(MARKER, root.path()).output().unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let root = PathBuf::from(std::env::var_os(MARKER).unwrap());
+        let a = root.join("store-a");
+        let b = root.join("store-b");
+        let cancel = AtomicBool::new(false);
+        let password_a = "disposable session fixture A";
+        let password_b = "disposable session fixture B";
+        configure(a.clone());
+        setup(password_a, false, None, &cancel).unwrap();
+        let key_a = key(&cancel).unwrap();
+        private_write(&root.join("wallet"), key_a.as_bytes()).unwrap();
+        let mut meta = current().unwrap().metadata().unwrap();
+        meta.remember = true;
+        fs::write(a.join("store.json"), serde_json::to_vec(&meta).unwrap()).unwrap();
+        let start_lookup = |explicit| {
+            let _ = fs::remove_file(root.join("entered"));
+            let _ = fs::remove_file(root.join("release"));
+            // Simulate a fresh process allowed to look up its saved wallet key.
+            let mut s = state().lock().unwrap();
+            s.key = None;
+            s.locked = false;
+            drop(s);
+            let session = current().unwrap();
+            let lookup = std::thread::spawn(move || {
+                if explicit {
+                    session.unlock("", false, &AtomicBool::new(false))
+                } else {
+                    session.key(&AtomicBool::new(false)).map(|_| ())
+                }
+            });
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !root.join("entered").exists() {
+                assert!(
+                    std::time::Instant::now() < until,
+                    "Wallet lookup did not start"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            lookup
+        };
+        let lookup = start_lookup(false);
+        let stale = current().unwrap();
+        lock();
+        fs::write(root.join("release"), "").unwrap();
+        assert!(lookup.join().unwrap().is_err());
+        assert!(!unlocked());
+        assert!(stale.unlock(password_a, false, &cancel).is_err());
+        assert!(stale.encode("[test]\ntype = local\n").is_err());
+        assert!(crate::rclone_document::read_in(&a.join("rclone.conf"), Some(&stale)).is_err());
+        unlock(password_a, false, &cancel).unwrap();
+
+        let lookup = start_lookup(true);
+        lock();
+        fs::write(root.join("release"), "").unwrap();
+        assert!(lookup.join().unwrap().is_err());
+        assert!(!unlocked(), "A delayed explicit unlock must not undo Lock");
+        unlock(password_a, false, &cancel).unwrap();
+
+        let lookup = start_lookup(false);
+        // A successful explicit unlock also wins over an older failed lookup
+        // when no Lock has advanced the generation in between.
+        unlock(password_a, false, &cancel).unwrap();
+        fs::write(root.join("fail"), "").unwrap();
+        fs::write(root.join("release"), "").unwrap();
+        assert!(lookup.join().unwrap().is_err());
+        assert!(
+            unlocked(),
+            "An old lookup failure must not lock a newer unlock"
+        );
+        assert_eq!(key(&cancel).unwrap().as_str(), key_a.as_str());
+        fs::remove_file(root.join("fail")).unwrap();
+
+        let lookup = start_lookup(false);
+        let stale_a = current().unwrap();
+        configure(b.clone());
+        assert!(!unlocked());
+        setup(password_b, false, None, &cancel).unwrap();
+        let key_b = key(&cancel).unwrap();
+        assert_ne!(key_a.as_str(), key_b.as_str());
+        configure(b.clone());
+        assert!(unlocked(), "Selecting the same store keeps its session");
+        fs::write(root.join("release"), "").unwrap();
+        assert!(lookup.join().unwrap().is_err());
+        assert_eq!(key(&cancel).unwrap().as_str(), key_b.as_str());
+        assert!(stale_a.validate().is_err());
+        let unchanged = fs::read(a.join("rclone.conf")).unwrap();
+        assert!(
+            crate::rclone_document::replace(
+                &a.join("rclone.conf"),
+                Some(""),
+                "[test]\ntype = local\n"
+            )
+            .is_err()
+        );
+        assert_eq!(fs::read(a.join("rclone.conf")).unwrap(), unchanged);
+        configure(a);
+        assert!(!unlocked());
+        assert!(
+            stale_a.validate().is_err(),
+            "Returning to a store must not revive its old generation"
+        );
+        unlock(password_a, false, &cancel).unwrap();
+        fs::write(root.join("hold-store"), "").unwrap();
+        let remembering = current().unwrap();
+        let remembering = std::thread::spawn(move || {
+            remembering.unlock(password_a, true, &AtomicBool::new(false))
+        });
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !root.join("store-entered").exists() {
+            assert!(std::time::Instant::now() < until);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let forgetting = current().unwrap();
+        let forgetting = std::thread::spawn(move || forgetting.forget(&AtomicBool::new(false)));
+        while !waiting() {
+            assert!(std::time::Instant::now() < until);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        fs::write(root.join("store-release"), "").unwrap();
+        assert!(remembering.join().unwrap().is_err());
+        forgetting.join().unwrap().unwrap();
+        assert!(
+            !root.join("wallet").exists(),
+            "Forget must clear an earlier in-flight keyring store"
+        );
+        assert!(!unlocked());
+    }
+
     #[test]
     fn authenticated_encryption_rejects_wrong_keys_tampering_and_truncation() {
         let key = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -549,7 +846,7 @@ mod tests {
         }
         assert!(setup(password, true, Some(&source), &cancel).is_err());
         assert!(
-            !root().unwrap().exists(),
+            !current().unwrap().root.exists(),
             "Failed wallet access must not commit a weaker store"
         );
         unsafe {
@@ -563,11 +860,15 @@ mod tests {
             0o600
         );
         assert_eq!(
-            fs::metadata(root().unwrap()).unwrap().permissions().mode() & 0o777,
+            fs::metadata(current().unwrap().root)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
             0o700
         );
         assert!(
-            !fs::read_to_string(root().unwrap().join("store.json"))
+            !fs::read_to_string(current().unwrap().root.join("store.json"))
                 .unwrap()
                 .contains(password)
         );
@@ -704,7 +1005,7 @@ mod tests {
             .contains("fallback")
         );
         assert_eq!(fs::read_to_string(&source).unwrap(), original);
-        fs::remove_dir_all(root().unwrap()).unwrap();
+        fs::remove_dir_all(current().unwrap().root).unwrap();
         assert!(
             enabled(),
             "Missing store must not reactivate legacy credentials"

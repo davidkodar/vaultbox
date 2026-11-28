@@ -68,14 +68,20 @@ impl Panel {
     fn run(
         &mut self,
         ctx: &egui::Context,
-        action: impl FnOnce() -> anyhow::Result<String> + Send + 'static,
+        action: impl FnOnce(crate::cloud_store::Session) -> anyhow::Result<String> + Send + 'static,
     ) {
         let (tx, rx) = mpsc::channel();
         self.rx = Some(rx);
         self.result = None;
         let ctx = ctx.clone();
+        let session = crate::cloud_store::session();
         thread::spawn(move || {
-            let _ = tx.send(action().map_err(|e| format!("{e:#}")));
+            let _ = tx.send(
+                session
+                    .ok_or_else(|| anyhow::anyhow!("Cloud credential storage is not configured"))
+                    .and_then(action)
+                    .map_err(|e| format!("{e:#}")),
+            );
             ctx.request_repaint();
         });
     }
@@ -89,8 +95,8 @@ impl Panel {
             && !crate::cloud_store::unlocked()
             && !crate::cloud_store::waiting()
         {
-            self.run(ctx, || {
-                crate::cloud_store::key(&AtomicBool::new(false))?;
+            self.run(ctx, |session| {
+                session.key(&AtomicBool::new(false))?;
                 Ok(
                     "Unlocked using your desktop keyring. No recovery passphrase was needed."
                         .into(),
@@ -196,13 +202,13 @@ impl Panel {
                     self.confirm.clear();
                     let remember = self.remember;
                     let copy = self.copy_existing;
-                    self.run(&ctx, move || {
+                    self.run(&ctx, move |session| {
                         let cancel = AtomicBool::new(false);
                         if enabled {
-                            crate::cloud_store::unlock(&password, remember, &cancel)?;
+                            session.unlock(&password, remember, &cancel)?;
                         } else {
                             let source = if copy { Some(crate::provision::config_path(&cancel)?) } else { None };
-                            crate::cloud_store::setup(&password, remember, source.as_deref(), &cancel)?;
+                            session.setup(&password, remember, source.as_deref(), &cancel)?;
                         }
                         Ok(if remember {
                             "Protection is ready. The unlock key is saved in your desktop keyring. Keep the recovery passphrase separately."
@@ -218,8 +224,8 @@ impl Panel {
                     self.result = Some("Credentials locked. Existing mounts have their own processes and must be stopped separately.".into());
                 }
                 if ui.button("Forget saved unlock key and lock").clicked() {
-                    self.run(&ctx, || {
-                        crate::cloud_store::forget(&AtomicBool::new(false))?;
+                    self.run(&ctx, |session| {
+                        session.forget(&AtomicBool::new(false))?;
                         Ok("Saved unlock key removed. Use the recovery passphrase next time.".into())
                     });
                 }
@@ -235,8 +241,8 @@ impl Panel {
                 ui.label("Existing CLI tools and older mount services may still depend on this file. Test the encrypted connections and update or stop those services before removing it. Backups and filesystem snapshots may retain earlier copies; removal is not secure erasure.");
                 ui.checkbox(&mut self.remove_ack, "I verified the encrypted connections and no tools or services need the original file");
                 if ui.add_enabled(self.remove_ack && crate::cloud_store::unlocked(), egui::Button::new("Remove verified original configuration")).clicked() {
-                    self.run(&ctx, || {
-                        crate::cloud_store::remove_original()?;
+                    self.run(&ctx, |session| {
+                        session.remove_original()?;
                         Ok("Original configuration removed after checking the encrypted copy. Earlier backups may still contain it.".into())
                     });
                 }

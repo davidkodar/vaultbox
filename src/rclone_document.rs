@@ -78,15 +78,36 @@ impl<'a> Document<'a> {
     }
 }
 pub fn read(path: &Path) -> Result<Option<zeroize::Zeroizing<String>>> {
+    let session = crate::cloud_store::session();
+    read_in(path, session.as_ref())
+}
+pub(crate) fn read_in(
+    path: &Path,
+    session: Option<&crate::cloud_store::Session>,
+) -> Result<Option<zeroize::Zeroizing<String>>> {
+    if let Some(session) = session {
+        session.validate()?;
+    }
     let raw = read_raw(path)?;
-    if crate::cloud_store::path().as_deref() == Some(path) && crate::cloud_store::enabled() {
+    if session.is_some_and(|s| s.path() == path && s.enabled()) {
         ensure!(
             raw.as_ref()
                 .is_some_and(|s| crate::cloud_store::encrypted(s)),
             "Managed credential configuration is missing or unencrypted; refusing fallback"
         );
     }
-    raw.map(crate::cloud_store::decode).transpose()
+    raw.map(|text| {
+        if let Some(session) = session {
+            session.decode(text)
+        } else {
+            ensure!(
+                !crate::cloud_store::encrypted(&text),
+                "Cloud credential storage is not configured"
+            );
+            Ok(text)
+        }
+    })
+    .transpose()
 }
 pub fn read_raw(path: &Path) -> Result<Option<zeroize::Zeroizing<String>>> {
     match fs::symlink_metadata(path) {
@@ -101,8 +122,9 @@ pub fn read_raw(path: &Path) -> Result<Option<zeroize::Zeroizing<String>>> {
 }
 pub fn replace(path: &Path, expected: Option<&str>, text: &str) -> Result<()> {
     Document::parse(text)?;
+    let session = crate::cloud_store::session();
     let unchanged = || -> Result<()> {
-        let current = read(path)?;
+        let current = read_in(path, session.as_ref())?;
         ensure!(
             current.as_ref().map(|s| s.as_str()) == expected,
             "Rclone configuration changed while saving; nothing was overwritten. Reload and retry."
@@ -118,15 +140,23 @@ pub fn replace(path: &Path, expected: Option<&str>, text: &str) -> Result<()> {
     let encrypted = read_raw(path)?
         .as_ref()
         .is_some_and(|s| crate::cloud_store::encrypted(s))
-        || crate::cloud_store::path().as_deref() == Some(path);
+        || session.as_ref().is_some_and(|s| s.path() == path);
     let sealed = if encrypted {
-        Some(crate::cloud_store::encode(text)?)
+        Some(
+            session
+                .as_ref()
+                .context("Cloud credential storage is not configured")?
+                .encode(text)?,
+        )
     } else {
         None
     };
     temp.write_all(sealed.as_deref().unwrap_or(text).as_bytes())?;
     temp.as_file().sync_all()?;
     unchanged()?;
+    if let Some(session) = &session {
+        session.validate()?;
+    }
     temp.persist(path)?;
     fs::File::open(parent)?.sync_all()?;
     Ok(())

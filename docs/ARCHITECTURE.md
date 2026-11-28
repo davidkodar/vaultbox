@@ -11,6 +11,7 @@ Vaultbox does not implement its own encryption or backup format.
 | Native UI | `native.rs`, `gui.rs`, `theme.rs` | Window lifecycle, navigation, settings, appearance and legacy worker actions |
 | Jobs and files | `workbench.rs`, `job_runtime.rs`, `jobs.rs`, `operations.rs` | Review/rendering, durable execution, progress, file browsing, restores, integrity and analysis |
 | Execution ownership | `execution.rs` | Shared admission permits, cancellation and close readiness |
+| Cloud sessions | `cloud_store.rs`, `rclone_document.rs` | Store-bound operation context, unlock generations and guarded key publication |
 | Repository access | `repository_access.rs`, `credentials.rs` | Authentication protocol, password precedence, session scope and keyring storage |
 | Diagnostics | `status.rs` | Read-only collection and categorized checks shared by GUI and CLI |
 | Terminal jobs | `terminal.rs` | Adapter to the shared durable runtime, with signal cancellation |
@@ -235,3 +236,25 @@ from replacing newer ones. Provider/configuration changes reconstruct the owner;
 session locking resets it and clears loaded backup metadata. Returning to the same
 provider cannot make a pre-reset request current again. Filtering loaded snapshots
 does not silently change the selected recovery point.
+
+## Cloud credential sessions
+
+The process-wide registry selects a store; each credential operation captures a
+`cloud_store::Session` with an immutable root and unlock generation. Configuring a
+different store clears the cached key and advances the generation. Lock and Forget
+also advance it. Returning to an earlier path cannot revive its previous session.
+Readers, conflict-checked writers and command preparation use one captured context
+throughout an operation; the credential panel captures it before spawning work.
+
+Wallet access and key derivation happen outside the state mutex. Publishing a key
+checks store identity and generation under that mutex, so delayed automatic or
+explicit unlocks cannot undo Lock or populate a different store. Old lookup
+failures cannot lock a newer successful session. Wallet store/clear mutations are
+serialized off the UI thread so Forget can clear a pending remembered key.
+
+File writes validate their captured context before replacement. This is an
+in-process session guarantee, not cross-process revocation: already authorized
+writes may finish, and already launched commands retain their private channels
+until they exit. Lock does not terminate existing mounts or erase an independently
+saved desktop-keyring credential. No encryption format or recovery passphrase is
+changed by session ownership.
