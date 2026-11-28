@@ -156,9 +156,19 @@ are held while dispatch is pending. Failure of either write blocks further jobs.
 A crash between writes leaves an interrupted job for recovery review, not an
 automatically replayed backup.
 
-Manual enqueue, preflight holds, cancellation of queued jobs, recovery
-acknowledgement, restore confirmation and manual plan edits still use synchronous
-persistence.
+Manual enqueue and queued cancellation also persist off the event thread.
+Accepting a request updates the visible queue; it does not authorize execution.
+Additional queue actions received during a save are batched into the next save,
+and launch remains held until all accepted changes are durable. Polling adopts
+retention changes without dropping newer requests. A failed write restores the
+last acknowledged queue and keeps unsaved new requests visible as interrupted,
+unstarted work. Cancellation received during a start or completion commit is
+retained until that commit is adopted. Quit waits for durable cancellation, and
+save failure keeps the app open. The terminal adapter also waits for queue
+persistence before launching or reporting cancellation.
+
+Preflight holds, recovery acknowledgement, restore confirmation and manual plan
+edits still use synchronous persistence.
 
 Job completion writes the journal and Activity on a persistence worker. Execution
 admission remains occupied until that worker reports durable completion; new

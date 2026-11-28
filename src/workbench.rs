@@ -924,8 +924,14 @@ impl Workbench {
         std::mem::take(&mut self.completed)
     }
     fn queue_wait_reason(&self, job: &Job) -> Option<&'static str> {
+        if self.runtime.cancellation_pending(&job.id) {
+            return Some("Saving cancellation…");
+        }
         if job.state != State::Queued {
             return None;
+        }
+        if self.runtime.queue_pending() {
+            return Some("Saving queue changes…");
         }
         if let Some(drive) = job
             .config
@@ -1147,9 +1153,9 @@ impl Workbench {
         self.enqueue_source(p, task, false)
     }
     fn enqueue_source(&mut self, p: &Profile, task: Task, automatic: bool) -> bool {
-        let saved = self.runtime.enqueue_source(p, task, automatic);
+        let accepted = self.runtime.enqueue_source(p, task, automatic);
         self.runtime_error();
-        saved
+        accepted
     }
     fn refresh_after_file_job(&mut self, job: &Job) {
         if job.provider_id != self.browser.provider
@@ -4436,6 +4442,12 @@ mod tests {
             config: vaultbox::Config::defaults(temp.path()),
         };
         w.enqueue(&p, crate::jobs::Task::Snapshots);
+        assert!(
+            w.queue_wait_reason(&w.runtime.jobs()[0])
+                .unwrap()
+                .contains("Saving")
+        );
+        settle_manual_queue(&mut w);
         assert_eq!(w.activity_status(&w.runtime.jobs()[0]), "Queued");
         w.password_job = Some(w.runtime.jobs()[0].id.clone());
         assert_eq!(w.activity_status(&w.runtime.jobs()[0]), "Waiting");
@@ -4548,6 +4560,14 @@ mod tests {
             assert!(std::time::Instant::now() < deadline);
             w.tick(&egui::Context::default(), true);
             std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+    fn settle_manual_queue(w: &mut Workbench) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        while w.runtime.queue_pending() {
+            w.tick(&egui::Context::default(), true);
+            assert!(std::time::Instant::now() < deadline, "Queue did not settle");
+            std::thread::sleep(std::time::Duration::from_millis(5));
         }
     }
     fn settle_dispatch(w: &mut Workbench) {
@@ -5265,6 +5285,8 @@ mod tests {
         assert!(!w.cancel_queued_for_quit());
         assert!(w.active());
         w.runtime.test_running(None);
+        assert!(!w.cancel_queued_for_quit());
+        settle_manual_queue(&mut w);
         assert!(w.cancel_queued_for_quit());
         assert!(!w.active());
         assert!(w.password_job.is_none());
@@ -5348,6 +5370,7 @@ mod tests {
             config: vaultbox::Config::defaults(d.path()),
         };
         assert!(w.enqueue(&p, Task::Snapshots));
+        settle_manual_queue(&mut w);
         std::fs::remove_file(&path).unwrap();
         std::fs::create_dir(&path).unwrap();
         w.launch(0, "fixture-password".into(), &egui::Context::default());
@@ -5423,7 +5446,7 @@ mod tests {
     }
 
     #[test]
-    fn journal_failure_keeps_review_and_does_not_consume_schedules() {
+    fn journal_failure_preserves_intent_and_does_not_consume_schedules() {
         let d = tempfile::tempdir().unwrap();
         let mut w = Workbench::new(d.path().join("jobs.json"));
         let mut config = vaultbox::Config::defaults(d.path());
@@ -5439,8 +5462,14 @@ mod tests {
         w.review(&p, Task::Snapshots);
         std::fs::create_dir(d.path().join("jobs.json")).unwrap();
         click_dialog(&mut w, &p, "Queue operation");
-        assert!(w.review.is_some(), "Failed enqueue must retain review");
-        assert!(w.runtime.fixture().jobs.is_empty());
+        settle_manual_queue(&mut w);
+        assert!(
+            w.review.is_none(),
+            "Accepted queue intent is now visible in Activity"
+        );
+        assert_eq!(w.runtime.jobs().len(), 1);
+        assert_eq!(w.runtime.jobs()[0].state, State::Interrupted);
+        assert!(matches!(w.runtime.jobs()[0].task, Task::Snapshots));
         assert!(w.runtime.blocked());
         assert!(
             w.error
@@ -5451,6 +5480,7 @@ mod tests {
         w.review = None;
         w.error = None;
         w.runtime.test_unblock();
+        w.runtime.fixture().jobs.clear(); // Independent scheduled-write failure scenario.
         w.plans.version = 1;
         for id in ["first", "second"] {
             w.plans.items.push(crate::plans::Plan {
@@ -5554,6 +5584,7 @@ mod tests {
                 config,
             };
             w.enqueue(&p, Task::Snapshots);
+            settle_manual_queue(&mut w);
             w.tick(&egui::Context::default(), false);
             assert!(w.password_job.is_some());
             assert!(!w.runtime.running());
@@ -6468,6 +6499,7 @@ mod tests {
             },
             true
         ));
+        settle_manual_queue(&mut w);
         let ctx = egui::Context::default();
         w.scheduling_paused = true;
         w.tick(&ctx, false);
@@ -6523,6 +6555,7 @@ mod tests {
                 ],
             );
         }
+        settle_manual_queue(&mut w);
         assert_eq!(w.runtime.jobs().len(), 2);
         w.tick(&ctx, false);
         assert_eq!(
@@ -6667,6 +6700,8 @@ mod tests {
         settle_dispatch(&mut w);
         assert_eq!(w.runtime.fixture().jobs.len(), 2);
         assert!(w.runtime.fixture().jobs[1].automatic);
+        assert!(!w.cancel_queued_for_quit());
+        settle_manual_queue(&mut w);
         assert!(w.cancel_queued_for_quit());
         assert_eq!(w.runtime.fixture().jobs[1].state, State::Cancelled);
     }

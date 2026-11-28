@@ -458,7 +458,7 @@ mod tests {
         .unwrap();
         assert_eq!(plans.items[0].next_due, 1);
         assert!(runtime.jobs().is_empty());
-        assert!(runtime.enqueue_source(&profile, crate::jobs::Task::Snapshots, false));
+        assert!(runtime.enqueue_fixture(&profile, crate::jobs::Task::Snapshots, false));
         let id = runtime.jobs()[0].id.clone();
         runtime.launch(
             &id,

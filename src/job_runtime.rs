@@ -57,6 +57,11 @@ type JournalStore = Arc<dyn Fn(&mut Journal, &std::path::Path) -> anyhow::Result
 pub struct Runtime {
     journal_store: JournalStore,
     starting: bool,
+    queue_save: Option<Receiver<Result<Journal, String>>>,
+    queue_worker: Option<thread::JoinHandle<()>>,
+    queue_before: Option<Journal>,
+    queue_dirty: bool,
+    deferred_cancels: Vec<String>,
     dispatching: Option<Receiver<DispatchCommit>>,
     dispatch_worker: Option<thread::JoinHandle<()>>,
     journal: Journal,
@@ -163,6 +168,11 @@ impl Runtime {
             journal,
             journal_store: Arc::new(Journal::save),
             starting: false,
+            queue_save: None,
+            queue_worker: None,
+            queue_before: None,
+            queue_dirty: false,
+            deferred_cancels: Vec::new(),
             dispatching: None,
             dispatch_worker: None,
             path,
@@ -192,7 +202,29 @@ impl Runtime {
         self.blocked
     }
     pub fn running(&self) -> bool {
-        self.running.is_some() || self.dispatch_pending()
+        self.running.is_some()
+            || self.dispatch_pending()
+            || self.queue_pending()
+            || !self.deferred_cancels.is_empty()
+    }
+    pub fn queue_pending(&self) -> bool {
+        self.queue_save.is_some()
+    }
+    pub fn cancellation_pending(&self, id: &str) -> bool {
+        self.deferred_cancels.iter().any(|saved| saved == id)
+            || (self.queue_pending()
+                && self
+                    .journal
+                    .jobs
+                    .iter()
+                    .any(|job| job.id == id && job.state == State::Cancelled)
+                && self.queue_before.as_ref().is_some_and(|before| {
+                    before
+                        .jobs
+                        .iter()
+                        .find(|job| job.id == id)
+                        .is_none_or(|job| job.state != State::Cancelled)
+                }))
     }
     pub fn dispatch_pending(&self) -> bool {
         self.dispatching.is_some()
@@ -210,29 +242,57 @@ impl Runtime {
         self.cancel.store(true, Ordering::Relaxed);
     }
     pub fn cancel(&mut self, id: &str) {
-        if self.finishing.is_some() {
-            return;
-        }
         if self.running.as_deref() == Some(id) {
             self.request_cancel();
             return;
         }
-        if self.starting || self.dispatch_pending() {
+        if self.blocked {
             return;
         }
-        if let Some(job) = self
+        let Some(index) = self
             .journal
             .jobs
-            .iter_mut()
-            .find(|j| j.id == id && j.state == State::Queued)
-        {
-            job.state = State::Cancelled;
-            job.finished = Some(history::now());
-            self.save();
+            .iter()
+            .position(|j| j.id == id && j.state == State::Queued)
+        else {
+            return;
+        };
+        if self.finishing.is_some() || self.starting || self.dispatch_pending() {
+            if !self.deferred_cancels.iter().any(|saved| saved == id) {
+                self.deferred_cancels.push(id.into());
+            }
+            return;
+        }
+        if !self.begin_queue_change(true) {
+            return;
+        }
+        self.journal.jobs[index].state = State::Cancelled;
+        self.journal.jobs[index].finished = Some(history::now());
+        self.persist_queue();
+    }
+    fn apply_deferred_cancellations(&mut self) {
+        if self.starting || self.finishing.is_some() || self.dispatch_pending() {
+            return;
+        }
+        for id in std::mem::take(&mut self.deferred_cancels) {
+            self.cancel(&id);
         }
     }
+    /// True only when all queued cancellation is durable. False with running()
+    /// means pending; false with blocked() means shutdown must remain open.
     pub fn cancel_queue(&mut self) -> bool {
         if self.running() || self.blocked {
+            return false;
+        }
+        if !self
+            .journal
+            .jobs
+            .iter()
+            .any(|job| job.state == State::Queued)
+        {
+            return true;
+        }
+        if !self.begin_queue_change(true) {
             return false;
         }
         for job in &mut self.journal.jobs {
@@ -241,7 +301,70 @@ impl Runtime {
                 job.finished = Some(history::now());
             }
         }
-        self.save()
+        self.persist_queue();
+        false
+    }
+    fn begin_queue_change(&mut self, shutdown: bool) -> bool {
+        if !shutdown && self.execution.stopping() {
+            return false;
+        }
+        if self.queue_pending() {
+            return true;
+        }
+        if self.running.is_none() {
+            let Some(permit) = self.execution.acquire(self.cancel.clone(), shutdown) else {
+                self.error = Some(
+                    "Wait for the current operation to finish before changing the queue.".into(),
+                );
+                return false;
+            };
+            self.permit = Some(permit);
+        }
+        self.queue_before = Some(self.journal.clone());
+        true
+    }
+    fn persist_queue(&mut self) {
+        if self.queue_pending() {
+            // More clicks may arrive while fsync is in progress. Keep their
+            // order in the live projection and flush it before permitting launch.
+            self.queue_dirty = true;
+            return;
+        }
+        let mut journal = self.journal.clone();
+        let path = self.path.clone();
+        let store = self.journal_store.clone();
+        let (tx, rx) = mpsc::channel();
+        self.queue_save = Some(rx);
+        self.queue_dirty = false;
+        self.queue_worker = Some(thread::spawn(move || {
+            let result = store(&mut journal, &path).map(|()| journal)
+                .map_err(|error| format!("Cannot save job journal: {error:#}. Queue changes were not saved; new jobs are stopped."));
+            let _ = tx.send(result);
+        }));
+    }
+    fn queue_failed(&mut self, error: String) -> Vec<Event> {
+        if let Some(mut before) = self.queue_before.take() {
+            for mut job in self
+                .journal
+                .jobs
+                .iter()
+                .filter(|job| !before.jobs.iter().any(|old| old.id == job.id))
+                .cloned()
+                .collect::<Vec<_>>()
+            {
+                job.state = State::Interrupted;
+                job.detail = "This queued operation could not be saved and was not started. Review the journal error before retrying.".into();
+                before.jobs.push(job);
+            }
+            self.journal = before;
+        }
+        self.queue_dirty = false;
+        self.blocked = true;
+        if self.running.is_none() {
+            self.permit = None;
+        }
+        self.error = Some(error.clone());
+        vec![Event::Warning(error)]
     }
     fn save(&mut self) -> bool {
         if let Err(e) = (self.journal_store)(&mut self.journal, &self.path) {
@@ -254,6 +377,8 @@ impl Runtime {
             true
         }
     }
+    /// Accept a visible queue request. Launch stays held until polling confirms
+    /// every pending save; persistence failure is reported asynchronously.
     pub fn enqueue_source(&mut self, p: &Profile, task: Task, automatic: bool) -> bool {
         if self.starting || self.finishing.is_some() || self.dispatch_pending() {
             self.error = Some("A job is saving its state. Retry when saving has finished.".into());
@@ -262,13 +387,14 @@ impl Runtime {
         if self.blocked {
             return false;
         }
-        self.journal.jobs.push(queued_job(p, task, automatic));
-        if !self.save() {
-            self.journal.jobs.pop();
+        if !self.begin_queue_change(false) {
             return false;
         }
+        self.journal.jobs.push(queued_job(p, task, automatic));
+        self.persist_queue();
         true
     }
+
     /// Accept a scheduled dispatch. Success means accepted, not yet persisted.
     /// Poll emits ScheduleSaved only after queue intent and due time are durable.
     pub fn dispatch_plan(
@@ -365,7 +491,11 @@ impl Runtime {
     }
 
     pub fn acknowledge_recovery(&mut self, id: &str) {
-        if self.starting || self.finishing.is_some() || self.dispatch_pending() {
+        if self.starting
+            || self.finishing.is_some()
+            || self.dispatch_pending()
+            || self.queue_pending()
+        {
             return;
         }
         if let Some(index) = self
@@ -586,6 +716,49 @@ impl Runtime {
         self.source_monitor.poll();
         self.plan_monitor.poll();
         self.network_monitor.poll();
+        self.apply_deferred_cancellations();
+        if let Some(rx) = &self.queue_save {
+            match rx.try_recv() {
+                Ok(result) => {
+                    self.queue_save = None;
+                    match result {
+                        Ok(journal) if self.queue_dirty => {
+                            // Apply retention from the completed save without
+                            // discarding queue actions received during that save.
+                            if let Some(before) = &self.queue_before {
+                                let retained: std::collections::HashSet<_> =
+                                    journal.jobs.iter().map(|job| job.id.as_str()).collect();
+                                let removed: std::collections::HashSet<_> = before
+                                    .jobs
+                                    .iter()
+                                    .filter(|job| !retained.contains(job.id.as_str()))
+                                    .map(|job| job.id.as_str())
+                                    .collect();
+                                self.journal
+                                    .jobs
+                                    .retain(|job| !removed.contains(job.id.as_str()));
+                            }
+                            self.queue_before = Some(journal);
+                            self.persist_queue();
+                            return vec![];
+                        }
+                        Ok(journal) => {
+                            self.journal = journal;
+                            self.queue_before = None;
+                            if self.running.is_none() {
+                                self.permit = None;
+                            }
+                        }
+                        Err(error) => return self.queue_failed(error),
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => return vec![],
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.queue_save = None;
+                    return self.queue_failed("Queue persistence stopped unexpectedly. Jobs are blocked; restart to review interrupted work.".into());
+                }
+            }
+        }
         if let Some(rx) = &self.dispatching {
             match rx.try_recv() {
                 Ok(commit) => {
@@ -599,6 +772,7 @@ impl Runtime {
                         self.error = Some(error.clone());
                         return vec![Event::Warning(error)];
                     }
+                    self.apply_deferred_cancellations();
                     return commit.plans.into_iter().map(Event::ScheduleSaved).collect();
                 }
                 Err(mpsc::TryRecvError::Empty) => return vec![],
@@ -618,6 +792,7 @@ impl Runtime {
                     self.blocked |= !commit.persisted;
                     self.running = None;
                     self.permit = None;
+                    self.apply_deferred_cancellations();
                     let mut events: Vec<_> =
                         commit.warnings.into_iter().map(Event::Warning).collect();
                     events.push(Event::Finished {
@@ -875,11 +1050,31 @@ impl Runtime {
     }
     #[cfg(test)]
     pub fn save_fixture(&mut self) -> bool {
+        self.settle_queue_fixture();
         self.save()
     }
     #[cfg(test)]
     pub fn fixture(&mut self) -> &mut Journal {
+        self.settle_queue_fixture();
         &mut self.journal
+    }
+    #[cfg(test)]
+    pub fn enqueue_fixture(&mut self, profile: &Profile, task: Task, automatic: bool) -> bool {
+        let accepted = self.enqueue_source(profile, task, automatic);
+        self.settle_queue_fixture();
+        accepted && !self.blocked()
+    }
+    #[cfg(test)]
+    pub fn settle_queue_fixture(&mut self) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        while self.queue_pending() {
+            self.poll();
+            assert!(
+                std::time::Instant::now() < deadline,
+                "Queue fixture did not settle"
+            );
+            thread::sleep(std::time::Duration::from_millis(5));
+        }
     }
     #[cfg(test)]
     pub fn test_running(&mut self, running: Option<String>) {
@@ -910,6 +1105,10 @@ impl Drop for Runtime {
         self.rx.take();
         self.finishing.take();
         self.dispatching.take();
+        self.queue_save.take();
+        if let Some(worker) = self.queue_worker.take() {
+            let _ = worker.join();
+        }
         if let Some(worker) = self.dispatch_worker.take() {
             let _ = worker.join();
         }
@@ -934,6 +1133,228 @@ impl Drop for Runtime {
 mod tests {
     use super::*;
     use crate::credentials::{Credentials, Retention};
+    fn queue_profile(root: &std::path::Path) -> Profile {
+        Profile {
+            id: "queue-fixture".into(),
+            config: vaultbox::Config::defaults(root),
+        }
+    }
+    #[test]
+    fn queue_save_batches_new_requests_and_cancellation_without_blocking_poll() {
+        use std::sync::{Mutex, atomic::AtomicUsize};
+        use std::time::{Duration, Instant};
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("jobs.json");
+        let profile = queue_profile(root.path());
+        let mut runtime = Runtime::new(path.clone());
+        assert!(runtime.save_fixture());
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let release_rx = Mutex::new(release_rx);
+        let writes = Arc::new(AtomicUsize::new(0));
+        let count = writes.clone();
+        runtime.journal_store = Arc::new(move |journal, path| {
+            if count.fetch_add(1, Ordering::SeqCst) == 0 {
+                entered_tx.send(()).unwrap();
+                release_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap();
+            }
+            journal.save(path)
+        });
+        let started = Instant::now();
+        assert!(runtime.enqueue_source(&profile, Task::Snapshots, false));
+        assert!(started.elapsed() < Duration::from_secs(1));
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let first = runtime.jobs()[0].id.clone();
+        let started = Instant::now();
+        assert!(runtime.poll().is_empty());
+        assert!(runtime.enqueue_source(&profile, Task::Snapshots, false));
+        runtime.cancel(&first);
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(
+            runtime
+                .execution()
+                .acquire(Arc::new(AtomicBool::new(false)), false)
+                .is_none()
+        );
+        assert!(Journal::load(&path).unwrap().jobs.is_empty());
+        runtime.launch(
+            &first,
+            String::new(),
+            &Credentials::new(root.path().join("credentials.json")),
+            Retention::Once,
+            || {},
+        );
+        assert!(runtime.running_id().is_none());
+        release_tx.send(()).unwrap();
+        runtime.settle_queue_fixture();
+        assert_eq!(writes.load(Ordering::SeqCst), 2);
+        assert_eq!(runtime.jobs()[0].state, State::Cancelled);
+        assert_eq!(runtime.jobs()[1].state, State::Queued);
+        let saved: Journal = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved.jobs[0].state, State::Cancelled);
+        assert_eq!(saved.jobs[1].state, State::Queued);
+        assert!(saved.jobs.iter().all(|job| job.started.is_none()));
+    }
+    #[test]
+    fn failed_queue_save_preserves_intent_and_failed_cancellation_restores_durable_state() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("jobs.json");
+        let profile = queue_profile(root.path());
+        let mut runtime = Runtime::new(path.clone());
+        assert!(runtime.save_fixture());
+        runtime.journal_store = Arc::new(|_, _| anyhow::bail!("fixture disk full"));
+        assert!(runtime.enqueue_source(&profile, Task::Snapshots, false));
+        runtime.settle_queue_fixture();
+        assert!(runtime.blocked());
+        assert_eq!(runtime.jobs()[0].state, State::Interrupted);
+        assert!(runtime.jobs()[0].detail.contains("not started"));
+        assert!(Journal::load(&path).unwrap().jobs.is_empty());
+        drop(runtime);
+        let mut runtime = Runtime::new(path.clone());
+        assert!(runtime.enqueue_fixture(&profile, Task::Snapshots, false));
+        let id = runtime.jobs()[0].id.clone();
+        runtime.journal_store = Arc::new(|_, _| anyhow::bail!("fixture disk full"));
+        runtime.cancel(&id);
+        runtime.settle_queue_fixture();
+        assert!(runtime.blocked());
+        assert_eq!(
+            runtime.jobs()[0].state,
+            State::Queued,
+            "Unsaved cancellation must not look completed"
+        );
+        assert!(!runtime.cancel_queue());
+        let saved: Journal = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(saved.jobs[0].state, State::Queued);
+    }
+    #[test]
+    fn failed_batched_save_does_not_resurrect_retired_history_as_interrupted_work() {
+        use std::sync::atomic::AtomicUsize;
+        let root = tempfile::tempdir().unwrap();
+        let profile = queue_profile(root.path());
+        let mut runtime = Runtime::new(root.path().join("jobs.json"));
+        assert!(runtime.enqueue_fixture(&profile, Task::Snapshots, false));
+        let template = runtime.jobs()[0].clone();
+        runtime.journal.jobs = (0..250)
+            .map(|n| {
+                let mut job = template.clone();
+                job.id = format!("old-{n}");
+                job.state = State::Succeeded;
+                job.finished = Some(1);
+                job
+            })
+            .collect();
+        assert!(runtime.save_fixture());
+        let writes = AtomicUsize::new(0);
+        runtime.journal_store = Arc::new(move |journal, path| {
+            if writes.fetch_add(1, Ordering::SeqCst) == 0 {
+                journal.save(path)
+            } else {
+                anyhow::bail!("fixture second write failure")
+            }
+        });
+        assert!(runtime.enqueue_source(&profile, Task::Snapshots, false));
+        assert!(runtime.enqueue_source(&profile, Task::Snapshots, false));
+        runtime.settle_queue_fixture();
+        assert!(runtime.blocked());
+        assert_eq!(
+            runtime
+                .jobs()
+                .iter()
+                .filter(|job| job.state == State::Interrupted)
+                .count(),
+            1
+        );
+        assert!(
+            runtime
+                .jobs()
+                .iter()
+                .filter(|job| job.id.starts_with("old-"))
+                .all(|job| job.state == State::Succeeded)
+        );
+        assert_eq!(
+            runtime
+                .jobs()
+                .iter()
+                .filter(|job| job.state == State::Queued)
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn quit_waits_for_durable_queue_cancellation() {
+        use std::sync::Mutex;
+        use std::time::Duration;
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("jobs.json");
+        let mut runtime = Runtime::new(path.clone());
+        assert!(runtime.enqueue_fixture(&queue_profile(root.path()), Task::Snapshots, false));
+        let (release_tx, release_rx) = mpsc::channel();
+        let release_rx = Mutex::new(release_rx);
+        runtime.journal_store = Arc::new(move |journal, path| {
+            release_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+            journal.save(path)
+        });
+        let execution = runtime.execution();
+        execution.stop();
+        assert!(execution.ready_to_close());
+        assert!(!runtime.cancel_queue());
+        assert!(runtime.running());
+        assert!(!execution.ready_to_close());
+        release_tx.send(()).unwrap();
+        runtime.settle_queue_fixture();
+        assert!(execution.ready_to_close());
+        assert!(runtime.cancel_queue());
+        assert_eq!(
+            Journal::load(&path).unwrap().jobs[0].state,
+            State::Cancelled
+        );
+    }
+    #[test]
+    fn queue_save_does_not_overwrite_running_job_completion() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("jobs.json");
+        let profile = queue_profile(root.path());
+        let mut runtime = Runtime::new(path.clone());
+        assert!(runtime.enqueue_fixture(
+            &profile,
+            Task::List {
+                directory: String::new()
+            },
+            false
+        ));
+        runtime.journal.jobs[0].state = State::Running;
+        runtime.running = Some(runtime.jobs()[0].id.clone());
+        runtime.permit = runtime.execution.acquire(runtime.cancel.clone(), false);
+        let (tx, rx) = mpsc::channel();
+        runtime.rx = Some(rx);
+        assert!(runtime.enqueue_source(&profile, Task::Snapshots, false));
+        tx.send(Message::Done(Ok(Output::Completed(
+            "fixture finished".into(),
+        ))))
+        .unwrap();
+        drop(tx);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while runtime.running() {
+            runtime.poll();
+            assert!(std::time::Instant::now() < deadline);
+            thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(runtime.jobs()[0].state, State::Succeeded);
+        assert_eq!(runtime.jobs()[1].state, State::Queued);
+        let saved: Journal = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(saved.jobs[0].state, State::Succeeded);
+        assert_eq!(saved.jobs[1].state, State::Queued);
+    }
+
     #[test]
     fn scheduled_dispatch_holds_admission_and_never_advances_before_queue_is_saved() {
         use std::sync::Mutex;
@@ -1063,7 +1484,7 @@ mod tests {
         };
         let path = d.path().join("jobs.json");
         let mut runtime = Runtime::new(path.clone());
-        assert!(runtime.enqueue_source(
+        assert!(runtime.enqueue_fixture(
             &profile,
             Task::Mkdir {
                 path: "created".into()
@@ -1136,7 +1557,7 @@ mod tests {
             id: "fixture".into(),
             config: vaultbox::Config::defaults(d.path()),
         };
-        assert!(runtime.enqueue_source(
+        assert!(runtime.enqueue_fixture(
             &p,
             Task::Restore {
                 snapshot: "snapshot".into(),
@@ -1185,7 +1606,7 @@ mod tests {
             id: "fixture".into(),
             config: vaultbox::Config::defaults(d.path()),
         };
-        assert!(runtime.enqueue_source(
+        assert!(runtime.enqueue_fixture(
             &profile,
             Task::List {
                 directory: String::new()
@@ -1223,7 +1644,7 @@ mod tests {
             id: "fixture".into(),
             config: vaultbox::Config::defaults(d.path()),
         };
-        runtime.enqueue_source(
+        runtime.enqueue_fixture(
             &profile,
             Task::Backup {
                 computer: None,
@@ -1264,7 +1685,7 @@ mod tests {
             fstype: "ext4".into(),
             fsroot: "/".into(),
         };
-        runtime.enqueue_source(
+        runtime.enqueue_fixture(
             &profile,
             Task::Backup {
                 computer: None,
@@ -1306,7 +1727,7 @@ mod tests {
             id: "fixture".into(),
             config: vaultbox::Config::defaults(d.path()),
         };
-        assert!(runtime.enqueue_source(
+        assert!(runtime.enqueue_fixture(
             &profile,
             Task::Backup {
                 computer: None,
@@ -1319,6 +1740,8 @@ mod tests {
             },
             false
         ));
+        assert!(runtime.enqueue_fixture(&profile, Task::Snapshots, false));
+        let queued = runtime.jobs()[1].id.clone();
         let id = runtime.jobs()[0].id.clone();
         runtime.running = Some(id);
         runtime.permit = runtime.execution.acquire(runtime.cancel.clone(), false);
@@ -1342,6 +1765,7 @@ mod tests {
                 .is_none()
         );
         assert!(!runtime.enqueue_source(&profile, Task::Snapshots, false));
+        runtime.cancel(&queued);
         drop(lock);
         let until = Instant::now() + Duration::from_secs(3);
         let mut finished = false;
@@ -1361,6 +1785,8 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
         }
         assert!(finished);
+        runtime.settle_queue_fixture();
+        assert_eq!(runtime.jobs()[1].state, State::Cancelled);
         assert!(!runtime.running());
         assert!(
             runtime
@@ -1368,7 +1794,7 @@ mod tests {
                 .acquire(Arc::new(AtomicBool::new(false)), false)
                 .is_some()
         );
-        assert_eq!(runtime.jobs().len(), 1);
+        assert_eq!(runtime.jobs().len(), 2);
     }
     #[test]
     fn dropping_owner_releases_inherited_lock_descriptors() {
@@ -1399,7 +1825,7 @@ mod tests {
             };
             let path = d.path().join("jobs.json");
             let mut runtime = Runtime::new(path.clone());
-            assert!(runtime.enqueue_source(
+            assert!(runtime.enqueue_fixture(
                 &profile,
                 Task::Mkdir {
                     path: "new-folder".into()
@@ -1490,7 +1916,7 @@ mod tests {
             id: "fixture".into(),
             config,
         };
-        assert!(runtime.enqueue_source(
+        assert!(runtime.enqueue_fixture(
             &profile,
             Task::Mkdir {
                 path: "must-not-exist".into()
@@ -1535,7 +1961,7 @@ mod tests {
             id: "fixture".into(),
             config: vaultbox::Config::defaults(d.path()),
         };
-        runtime.enqueue_source(&profile, Task::Snapshots, false);
+        runtime.enqueue_fixture(&profile, Task::Snapshots, false);
         let execution = runtime.execution();
         let cancel = Arc::new(AtomicBool::new(false));
         let legacy = execution.acquire(cancel.clone(), false).unwrap();
@@ -1559,6 +1985,8 @@ mod tests {
             || {},
         );
         assert!(!runtime.running());
+        assert!(!runtime.cancel_queue());
+        runtime.settle_queue_fixture();
         assert!(runtime.cancel_queue());
         assert_eq!(
             Journal::load(&d.path().join("jobs.json")).unwrap().jobs[0].state,

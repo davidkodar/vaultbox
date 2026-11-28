@@ -3773,7 +3773,7 @@ impl Gui {
                 self.pending = None;
                 self.password.zeroize();
                 self.send(Action::Shutdown, String::new(), false);
-            } else {
+            } else if !self.workbench.running() {
                 self.execution.keep_open();
                 self.quit = false;
                 self.error = Some("Vaultbox could not save the cancelled queue. It remains open so you can review the journal error in Activity.".into());

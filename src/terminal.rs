@@ -60,10 +60,9 @@ pub fn run(profile: &Profile, path: &Path, task: Task) -> Result<()> {
             libc::signal(libc::SIGTERM, cancel as *const () as libc::sighandler_t),
         )
     };
-    runtime.launch(&id, String::new(), &credentials, Retention::Session, || {});
     loop {
         if CANCELLED.load(Ordering::Relaxed) {
-            runtime.request_cancel();
+            runtime.cancel(&id);
         }
         for event in runtime.poll() {
             match event {
@@ -86,7 +85,20 @@ pub fn run(profile: &Profile, path: &Path, task: Task) -> Result<()> {
                 }
             }
         }
+        if !runtime.running()
+            && !runtime.blocked()
+            && !CANCELLED.load(Ordering::Relaxed)
+            && runtime
+                .jobs()
+                .iter()
+                .any(|job| job.id == id && job.state == State::Queued)
+        {
+            runtime.launch(&id, String::new(), &credentials, Retention::Session, || {});
+        }
         if !runtime.running() {
+            if CANCELLED.load(Ordering::Relaxed) {
+                bail!("Operation cancelled before it started");
+            }
             bail!(
                 "Job could not start: {}",
                 runtime.take_error().unwrap_or_default()

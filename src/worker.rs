@@ -472,11 +472,13 @@ pub fn run(home: &Path, config_path: PathBuf) -> Result<()> {
         }
         worker.tick();
         if worker.stopping && !worker.runtime.running() {
+            if worker.runtime.cancel_queue() {
+                break;
+            }
             ensure!(
-                worker.runtime.cancel_queue(),
+                !worker.runtime.blocked(),
                 "Worker stopped, but queued cancellation could not be saved; review Activity before restarting"
             );
-            break;
         }
         std::thread::sleep(Duration::from_millis(40));
     }

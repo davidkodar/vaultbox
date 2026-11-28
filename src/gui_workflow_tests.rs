@@ -927,7 +927,7 @@ fn adopt_live_backup(root: &Path) -> Harness {
         runtime.poll();
         thread::sleep(Duration::from_millis(10));
     }
-    assert!(runtime.enqueue_source(
+    assert!(runtime.enqueue_fixture(
         &profile,
         crate::jobs::Task::Backup {
             computer: None,
