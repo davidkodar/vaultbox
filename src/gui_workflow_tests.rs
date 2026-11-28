@@ -1187,6 +1187,14 @@ fn expired_cloud_access_opens_reconnection_without_changing_the_profile() {
         "gui::workflow_tests::expired_cloud_access_opens_reconnection_without_changing_the_profile",
         |root| {
             let mut h = Harness::new(root, egui::vec2(1440., 1100.));
+            // Do not inject a failure while the startup check can still replace
+            // it with a successful quota result between pointer press/release.
+            let deadline = Instant::now() + Duration::from_secs(8);
+            while h.app.status_refresh.is_some() {
+                h.frame(vec![]);
+                assert!(Instant::now() < deadline, "Startup status did not finish");
+                thread::sleep(Duration::from_millis(10));
+            }
             let profile = h.app.catalog.profiles[0].clone();
             let remote = profile
                 .config
