@@ -263,6 +263,23 @@ impl Harness {
             .jobs
     }
     fn wait_state(&mut self, expected: crate::jobs::State) {
+        self.wait_saved_state(expected);
+        self.wait_idle();
+    }
+    fn wait_idle(&mut self) {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while self.app.workbench.active() || self.app.legacy_permit.is_some() {
+            self.frame(vec![]);
+            assert!(
+                Instant::now() < deadline,
+                "UI did not adopt durable completion"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+    // Deliberately separate disk observation from UI completion for tests that
+    // hold the persistence worker and inspect admission while it is still busy.
+    fn wait_saved_state(&mut self, expected: crate::jobs::State) {
         let deadline = Instant::now() + Duration::from_secs(8);
         loop {
             self.frame(vec![]);
@@ -1246,7 +1263,7 @@ fn first_backup_guide_reviews_exclusions_and_blocks_changed_patterns() {
             let lock = fs::File::create(root.join("state/vaultbox/history.history-lock")).unwrap();
             assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) }, 0);
             h.unlock();
-            h.wait_state(crate::jobs::State::Failed);
+            h.wait_saved_state(crate::jobs::State::Failed);
             assert!(!root.join("backup-args").exists());
             let job = h.jobs().last().unwrap().clone();
             assert!(job.detail.contains("exclusions"), "{}", job.detail);
@@ -1315,6 +1332,7 @@ fn local_backup_import_uses_drive_checks_without_cloud_setup() {
             assert!(h.app.local_backup.as_ref().unwrap().created.is_some());
             h.click("Keep Vaultbox open");
             h.wait_for("Encrypted local backup ready");
+            h.wait_idle();
             h.click("Add backup destination");
             h.wait_for("USB fixture");
             h.wait_for("Your backup protection");
