@@ -493,7 +493,7 @@ fn interrupted_webdav(cancel: bool) {
         is_dir: true,
     };
     let launch = |runtime: &mut Runtime, task: Task| {
-        assert!(runtime.enqueue_source(&profile, task, false));
+        assert!(runtime.enqueue_fixture(&profile, task, false));
         let id = runtime.jobs().last().unwrap().id.clone();
         runtime.launch(&id, String::new(), &credentials, Retention::Once, || {});
         assert!(runtime.running());
