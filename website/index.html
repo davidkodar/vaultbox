@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#0d1518">
+  <title>Vaultbox — Your storage. Your way back.</title>
+  <meta name="description" content="Bring cloud storage, encrypted backups and Linux setup recovery together. A native, open-source Linux app built on rclone and restic.">
+  <link rel="canonical" href="https://davidkodar.github.io/vaultbox/">
+  <meta property="og:title" content="Vaultbox — Your storage. Your way back.">
+  <meta property="og:description" content="Cloud files, encrypted backups and a way back to your Linux setup. Together in one native app.">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://davidkodar.github.io/vaultbox/">
+  <meta property="og:image" content="https://davidkodar.github.io/vaultbox/images/01-overview.png">
+  <link rel="icon" href="assets/vaultbox.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="style.css">
+  <script src="app.js" defer></script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="header wrap">
+  <a class="brand" href="#" aria-label="Vaultbox home"><img src="assets/vaultbox.svg" width="36" height="36" alt="">Vaultbox</a>
+  <nav aria-label="Main navigation"><a href="#why">Why Vaultbox</a><a href="#explore">Take a look</a><a href="https://github.com/davidkodar/vaultbox">GitHub</a><a class="button small" href="#download">Get Vaultbox</a></nav>
+</header>
+<main id="main">
+  <section class="hero wrap">
+    <p class="eyebrow"><span class="pill">Public preview</span> Built for the Linux desktop</p>
+    <h1>Your storage.<br><span>Your way back.</span></h1>
+    <p class="hero-copy">Your files live in different places. Bringing them together—and getting them back—should feel simple.</p>
+    <p class="hero-detail">Manage cloud storage, make encrypted backups, and recover your Linux settings with one native, open-source app.</p>
+    <div class="actions"><a class="button" href="#download">Get Vaultbox for Linux</a><a class="button secondary" href="#explore">Explore the app</a></div>
+    <p class="micro">Free software · Native Rust · Powered by rclone &amp; restic</p>
+    <div class="hero-image"><div class="image-heading"><span>VAULTBOX / STORAGE OVERVIEW</span><span>Everything in view.</span></div><a href="images/01-overview.png" aria-label="Open full-size Vaultbox overview screenshot"><img src="images/01-overview.png" width="1440" height="1000" alt="Vaultbox overview showing storage capacity, live files, backup plans and recent activity" fetchpriority="high"></a></div>
+    <p class="image-note">Real interface. Fictional demo data. Screenshots show a representative app build.</p>
+  </section>
+  <section class="providers wrap" aria-labelledby="providers-heading">
+    <p id="providers-heading">The storage you already have. The choice to keep it.</p>
+    <div class="provider-list">
+      <span><img src="assets/providers/hetzner.svg" alt="" width="24" height="24">Hetzner</span>
+      <span><img src="assets/providers/googledrive.svg" alt="" width="24" height="24">Google Drive</span>
+      <span><img src="assets/providers/microsoftonedrive.svg" alt="" width="24" height="24">OneDrive</span>
+      <span><img src="assets/providers/nextcloud.svg" alt="" width="24" height="24">Nextcloud</span>
+      <span><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="3"/><path d="M3 14h18M7 17h2"/></svg>Local &amp; USB</span>
+    </div>
+    <a class="text-link" href="https://github.com/davidkodar/vaultbox/blob/main/docs/PROVIDER_SUPPORT.md">See all providers and tested capabilities</a>
+  </section>
+  <section class="section wrap" id="why">
+    <div class="section-head"><p class="eyebrow">Less administration. More ownership.</p><h2>A home for your files.<br>A plan for what happens next.</h2><p>Linux gives you powerful storage tools. Vaultbox brings their everyday tasks into a clear desktop interface, so you can spend less time remembering commands and more time knowing where things stand.</p></div>
+    <div class="benefits">
+      <article><span class="feature-mark"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7h7l2 3h9v10H3zM3 7V4h7l2 3h7v3"/></svg></span><h3>Stop jumping between tools.</h3><p>Browse connected storage, move files and see available space in one place. Use your existing cloud account, a storage server or a mounted USB drive.</p></article>
+      <article><span class="feature-mark"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5v5h5M4 10a8 8 0 1 1 0 5M12 7v5l3 2"/></svg></span><h3>Keep a way back.</h3><p>Encrypted, versioned backups let you recover an earlier file or folder. Each snapshot is a complete recovery point; restic stores changes efficiently through deduplication.</p></article>
+      <article><span class="feature-mark"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 8 3v6c0 5-8 9-8 9s-8-4-8-9V6zM8 12l3 3 5-6"/></svg></span><h3>Check that recovery works.</h3><p>Browse saved snapshots and rehearse a small restore. See what passed, inspect the recovered file, and understand what still needs checking.</p></article>
+    </div>
+  </section>
+  <section class="explore section" id="explore">
+    <div class="wrap">
+      <div class="section-head compact"><p class="eyebrow">A closer look</p><h2>Powerful tools.<br>A calmer place to use them.</h2><p>From your first connection to your next restore, see what Vaultbox puts within reach.</p></div>
+      <div class="gallery-controls" role="group" aria-label="Choose an app screenshot">
+        <button type="button" data-slide="0" aria-pressed="true">Overview</button><button type="button" data-slide="1" aria-pressed="false">Files</button><button type="button" data-slide="2" aria-pressed="false">Backups</button><button type="button" data-slide="3" aria-pressed="false">Activity</button><button type="button" data-slide="4" aria-pressed="false">Connections</button><button type="button" data-slide="5" aria-pressed="false">Credentials</button>
+      </div>
+      <figure class="gallery"><a id="gallery-link" href="images/01-overview.png" aria-label="Open selected screenshot at full size"><img id="gallery-image" src="images/01-overview.png" width="1440" height="1000" loading="lazy" alt="Storage overview with capacity, live files and recent backup activity"></a><figcaption><div aria-live="polite"><strong id="gallery-title">Your storage, at a glance.</strong><p id="gallery-caption">See capacity, mounted drives and recent activity without piecing together separate tools.</p></div><div class="gallery-pagination"><button type="button" id="previous">Previous</button><span id="gallery-count">1 / 6</span><button type="button" id="next">Next</button></div></figcaption></figure>
+      <p class="image-note">Click the image for full size. Demo accounts and simulated provider responses; no personal data shown.</p>
+      <noscript><p>JavaScript is disabled. View the screenshots directly: <a href="images/02-files.png">Files</a>, <a href="images/03-backups.png">Backups</a>, <a href="images/04-activity.png">Activity</a>, <a href="images/05-connect.png">Connections</a>, <a href="images/06-credentials.png">Credentials</a>.</p></noscript>
+    </div>
+  </section>
+  <section class="recovery section wrap" id="recovery">
+    <div class="recovery-intro"><p class="eyebrow">Protect this computer</p><h2>A fresh install.<br><span>A familiar setup.</span></h2><p>You’ve spent time making Linux yours. Save selected desktop settings, application data, Firefox profiles and an inventory of installed packages—then use a guided recovery after reinstalling.</p><a class="text-link" href="https://github.com/davidkodar/vaultbox/blob/main/docs/COMPUTER_RECOVERY.md">Read the computer recovery guide</a></div>
+    <div class="recovery-flow">
+      <article><span class="flow-node" aria-hidden="true"></span><h3>Choose what matters.</h3><p>Review the folders and settings you want to protect. Recurring computer backups refresh the package inventory and recovery kit each time.</p></article>
+      <article><span class="flow-node" aria-hidden="true"></span><h3>Find your computer again.</h3><p>Reconnect your repository after reinstalling. Find tagged computer backups by machine and saved date, even without the old Vaultbox history.</p></article>
+      <article><span class="flow-node" aria-hidden="true"></span><h3>Restore with a chance to review.</h3><p>Recover into a separate folder first. Compare selected settings before applying them, with preserved copies for reviewed undo. Firefox can recover into a separate profile.</p></article>
+    </div>
+    <p class="recovery-note">Files and settings recovery—not a disk image or whole-system rollback. Package installation is reviewed separately; app compatibility and live databases need care.</p>
+  </section>
+  <section class="principles section wrap">
+    <div><p class="eyebrow">Built to fit your desktop</p><h2>Your tools.<br>Your choices.</h2></div>
+    <div class="principle-list"><article><h3>Native where it matters.</h3><p>A Rust desktop app for Wayland and X11. Follow Omarchy colors or your system’s light/dark preference, adjust the interface scale, and use your preferred file manager.</p></article><article><h3>Open underneath, too.</h3><p>Vaultbox uses rclone and restic formats. Your storage stays with your chosen providers, and those tools remain available outside the app.</p></article><article><h3>Protection you can understand.</h3><p>Restic backups are encrypted. Cloud connection credentials use a separate encrypted local store, with optional desktop-keyring unlock. Ordinary connected cloud files are only encrypted by Vaultbox when you set up an encrypted drive.</p><a class="text-link" href="https://github.com/davidkodar/vaultbox/blob/main/SECURITY.md">How security works</a></article></div>
+  </section>
+  <section class="download section" id="download"><div class="wrap download-layout"><div><p class="eyebrow">Make room for peace of mind</p><h2>Meet your next<br>Linux companion.</h2><p>Start with one storage connection or one backup folder. Vaultbox’s getting-started guide helps you take the next step.</p><div class="actions"><a class="button" href="https://github.com/davidkodar/vaultbox/releases/tag/v0.2.1">Download the preview</a><a class="button secondary" href="https://github.com/davidkodar/vaultbox/blob/main/docs/INSTALLATION.md">Installation guide</a></div><p class="micro">Free to use and modify · GPL-3.0-only</p></div><div class="install"><div class="install-head"><strong>One-line install</strong><span>Arch · Omarchy · CachyOS</span></div><p>Version 0.2.1 preview · x86_64</p><p class="small-copy">Downloads the published package, verifies its checksum, then asks pacman to install it and its dependencies.</p><pre tabindex="0" aria-label="Installation command"><code id="install-command">@@INSTALL_COMMAND@@</code></pre><button class="button secondary" type="button" id="copy-install">Copy install command</button><p id="copy-status" class="micro" role="status" aria-live="polite"></p><a class="text-link" href="https://github.com/davidkodar/vaultbox/blob/main/docs/INSTALLATION.md#build-and-install-for-your-user">Other Linux distributions: build from source</a></div></div></section>
+  <section class="section wrap questions"><div><p class="eyebrow">Before you start</p><h2>A few useful answers.</h2></div><div>
+    <details><summary>Is Vaultbox ready for my only backup?</summary><p>Vaultbox is an early public preview, not a production-proven backup product. Keep independent copies of important data and test restores before relying on it. Google Drive and OneDrive have user-confirmed basic operation; other provider and desktop workflows still need real-world validation. <a href="https://github.com/davidkodar/vaultbox/blob/main/docs/PROVIDER_SUPPORT.md">Read the support matrix.</a></p></details>
+    <details><summary>Can I use my existing backups?</summary><p>Yes, Vaultbox can connect to existing restic repositories and browse snapshots, including ones created from the command line. You can review a new plan from an existing snapshot. External cron jobs and systemd timers are not automatically imported.</p></details>
+    <details><summary>Do backups continue when I close the window?</summary><p>Choose to keep Vaultbox running in the background. Scheduled jobs can continue while the computer stays on and the required user session, storage and credentials remain available. Fully quitting stops the app; logout-independent scheduling is not enabled automatically.</p></details>
+    <details><summary>Does Vaultbox store my cloud password?</summary><p>Google, Microsoft and Dropbox connections use browser authorization. Vaultbox protects the resulting credentials in its encrypted local cloud configuration. Some services work differently: iCloud uses local rclone authentication with your Apple Account password and verification, with consent before setup. Encryption protects stored credentials; it cannot protect an unlocked session from malware with your user’s privileges. <a href="https://github.com/davidkodar/vaultbox/blob/main/docs/PRIVACY.md">Read the privacy guide.</a></p></details>
+    <details><summary>Where do I find updates or report a problem?</summary><p>Follow <a href="https://github.com/davidkodar/vaultbox/releases">GitHub releases</a> for packaged versions and release notes. The <a href="https://github.com/davidkodar/vaultbox">source repository</a> contains ongoing development, including changes newer than the downloadable preview. Report bugs through <a href="https://github.com/davidkodar/vaultbox/issues">GitHub Issues</a>; use the <a href="https://github.com/davidkodar/vaultbox/security/policy">security policy</a> for private vulnerability reports.</p></details>
+  </div></section>
+</main>
+<footer class="wrap footer"><div><a class="brand" href="#"><img src="assets/vaultbox.svg" width="32" height="32" alt="">Vaultbox</a><p>Your storage, together.</p></div><nav aria-label="Footer"><a href="https://github.com/davidkodar/vaultbox">Source code</a><a href="https://github.com/davidkodar/vaultbox/releases">News &amp; releases</a><a href="https://github.com/davidkodar/vaultbox/blob/main/docs/USER_GUIDE.md">Documentation</a><a href="https://github.com/davidkodar/vaultbox/blob/main/SECURITY.md">Security</a></nav><p class="copyright">© 2026 David Bolin · GPL-3.0-only.<br>Provider names and logos belong to their respective owners. <a href="https://github.com/davidkodar/vaultbox/blob/main/assets/providers/README.md">Artwork credits</a>.</p></footer>
+</body></html>

@@ -20,3 +20,6 @@ rclone.conf
 /config.toml
 
 __pycache__/
+
+# Generated GitHub Pages output
+/_site/

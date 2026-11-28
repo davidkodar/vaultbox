@@ -1,5 +1,7 @@
 # Vaultbox
 
+[**Visit the Vaultbox website**](https://davidkodar.github.io/vaultbox/) · [Downloads](https://github.com/davidkodar/vaultbox/releases) · [User guide](docs/USER_GUIDE.md)
+
 A native Rust desktop app for managing cloud storage, encrypted live drives, and
 versioned cloud, local and USB backups on Linux. Vaultbox uses **rclone** for provider connections and
 file operations, **rclone crypt** for encrypted live files, and **restic** for backups.

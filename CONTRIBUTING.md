@@ -118,3 +118,19 @@ portal behavior, real provider authorization or recovery of real backup data.
 Keep the existing real-tool protocol and restore tests as complementary checks,
 and visually verify changes to layout or desktop integration. Test fixtures and
 source belong in the repository; captures and debug artifacts stay outside it.
+
+## Project website
+
+The GitHub Pages website lives in `website/`. Build it without npm dependencies:
+
+```sh
+python3 bin/build-website.py /tmp/vaultbox-site
+python3 -m http.server 8765 --bind 127.0.0.1 --directory /tmp/vaultbox-site
+```
+
+The build copies approved demo screenshots and provider artwork and takes the
+one-line installation command from README. Keep the displayed preview version
+and release links in `website/index.html` aligned with the downloadable package.
+The Website workflow publishes relevant changes on main to GitHub Pages. Only
+the generated static directory is uploaded; configuration, job state and repository
+internals are excluded. No visitor analytics or third-party scripts are included.
