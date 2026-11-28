@@ -52,7 +52,11 @@ is processed and its journal save is attempted; a failed save blocks further que
 work and prevents normal cancel-and-quit completion. Closing a window is distinct
 from quitting the process. Tray status updates use a dedicated worker and a bounded
 nonblocking queue. A delayed StatusNotifier/D-Bus acknowledgement cannot hold the
-window event loop; unchanged status is not repeatedly published.
+window event loop; unchanged status is not repeatedly published. On Wayland,
+buffer swaps are nonblocking and `pre_present_notify` requests compositor frame
+callbacks to pace redraws. A window on a hidden workspace must never wait for
+presentation on the event thread. Background polling continues independently of
+those callbacks, including when the compositor stops requesting frames.
 
 A private journal records queued/running/completed tasks. Startup converts unfinished
 records to Interrupted instead of replaying them. A job-start journal save must

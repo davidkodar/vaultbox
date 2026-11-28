@@ -5,7 +5,7 @@ use glutin::{
     context::{ContextApi, ContextAttributesBuilder, PossiblyCurrentContext},
     display::{GetGlDisplay, GlDisplay},
     prelude::*,
-    surface::{Surface, SurfaceAttributesBuilder, WindowSurface},
+    surface::{Surface, SurfaceAttributesBuilder, SwapInterval, WindowSurface},
 };
 use raw_window_handle::HasWindowHandle;
 use std::{
@@ -67,6 +67,14 @@ impl View {
         let attributes = SurfaceAttributesBuilder::<WindowSurface>::new().build(raw, width, height);
         let surface = unsafe { display.create_window_surface(&config, &attributes) }?;
         let context = context.make_current(&surface)?;
+        // A hidden Wayland surface may never be presented. Waiting for its
+        // presentation here blocks the same thread that must answer xdg pings.
+        // Winit frame callbacks pace redraws instead (see `present`).
+        if matches!(raw, raw_window_handle::RawWindowHandle::Wayland(_)) {
+            surface
+                .set_swap_interval(&context, SwapInterval::DontWait)
+                .context("Cannot enable nonblocking Wayland presentation")?;
+        }
         let gl = Arc::new(unsafe {
             egui_glow::glow::Context::from_loader_function(|name| {
                 display.get_proc_address(&CString::new(name).unwrap())
@@ -95,6 +103,13 @@ impl View {
             .painter
             .clear(self.window.inner_size().into(), [0., 0., 0., 0.]);
         self.egui.paint(&self.window);
+        self.present()?;
+        Ok(())
+    }
+    fn present(&self) -> Result<()> {
+        // Request compositor frame callbacks before committing the buffer. This
+        // throttles hidden-window redraws without suspending background polling.
+        self.window.pre_present_notify();
         self.surface.swap_buffers(&self.context)?;
         Ok(())
     }
@@ -199,4 +214,97 @@ pub(crate) fn run_prepared(app: crate::gui::Gui, event_loop: EventLoop<()>) -> R
         anyhow::bail!(error);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Run explicitly inside a Hyprland Wayland session. Only this test process's
+    // window is moved; no real Vaultbox configuration or jobs are opened.
+    #[test]
+    #[ignore = "requires a live Hyprland Wayland session"]
+    fn hidden_workspace_keeps_event_loop_responsive() {
+        use winit::platform::wayland::EventLoopBuilderExtWayland;
+        struct Probe {
+            view: Option<View>,
+            started: Instant,
+            hidden: bool,
+            polls: usize,
+        }
+        impl ApplicationHandler for Probe {
+            fn resumed(&mut self, el: &ActiveEventLoop) {
+                self.view = Some(View::new(el).unwrap());
+            }
+            fn window_event(&mut self, _: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
+                if matches!(event, WindowEvent::RedrawRequested) {
+                    let view = self.view.as_mut().unwrap();
+                    view.egui.run(&view.window, |_| {});
+                    view.egui.paint(&view.window);
+                    view.present().unwrap();
+                }
+            }
+            fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+                if !self.hidden && self.started.elapsed() > Duration::from_millis(500) {
+                    let pid = std::process::id();
+                    let help = std::process::Command::new("hyprctl")
+                        .arg("--help")
+                        .output()
+                        .unwrap();
+                    let lua = String::from_utf8_lossy(&help.stdout).contains("eval <code>");
+                    let mut command = std::process::Command::new("hyprctl");
+                    if lua {
+                        command.args(["eval", &format!(
+                            "hl.dispatch(hl.dsp.window.move({{workspace = 'special:vaultbox-render-test', follow = false, window = 'pid:{pid}'}}))"
+                        )]);
+                    } else {
+                        command.args([
+                            "dispatch",
+                            "movetoworkspacesilent",
+                            &format!("special:vaultbox-render-test,pid:{pid}"),
+                        ]);
+                    }
+                    assert!(command.status().unwrap().success());
+                    let clients = std::process::Command::new("hyprctl")
+                        .args(["clients", "-j"])
+                        .output()
+                        .unwrap();
+                    let clients: serde_json::Value =
+                        serde_json::from_slice(&clients.stdout).unwrap();
+                    assert!(
+                        clients.as_array().unwrap().iter().any(|client| {
+                            client["pid"].as_u64() == Some(u64::from(pid))
+                                && client["workspace"]["name"].as_str()
+                                    == Some("special:vaultbox-render-test")
+                        }),
+                        "test window did not move to the hidden workspace"
+                    );
+                    self.hidden = true;
+                }
+                if self.hidden {
+                    self.polls += 1;
+                }
+                if self.started.elapsed() > Duration::from_secs(4) {
+                    assert!(self.polls > 20, "event loop stalled on hidden workspace");
+                    el.exit();
+                }
+                self.view.as_ref().unwrap().window.request_redraw();
+                el.set_control_flow(ControlFlow::WaitUntil(
+                    Instant::now() + Duration::from_millis(40),
+                ));
+            }
+        }
+        let el = EventLoop::builder()
+            .with_wayland()
+            .with_any_thread(true)
+            .build()
+            .unwrap();
+        let mut probe = Probe {
+            view: None,
+            started: Instant::now(),
+            hidden: false,
+            polls: 0,
+        };
+        el.run_app(&mut probe).unwrap();
+    }
 }

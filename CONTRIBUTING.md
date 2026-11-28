@@ -34,6 +34,28 @@ creates and removes a uniquely named runtime unit; it never starts or enables it
 Other tests create temporary local rclone/restic data. Review the ignored test
 annotations before running under containers, CI or restricted sandboxes.
 
+The GUI workflow test `slow_periodic_provider_checks_do_not_block_ui_or_overlap`
+holds an rclone quota response open while drawing and polling the real GUI. It
+checks that overdue refreshes do not start overlapping probes and that the result
+is delivered after the provider is released. All tool calls use isolated fixtures.
+
+## Hidden-workspace responsiveness
+
+Inside a Hyprland Wayland session, run the native rendering regression separately:
+
+```sh
+cargo test --release --locked --bin vaultbox --no-run
+timeout -k 2s 15s cargo test --release --locked --bin vaultbox \
+  native::tests::hidden_workspace_keeps_event_loop_responsive -- --ignored --exact
+```
+
+Compile first so the timeout measures the test, not compilation. This creates a
+brief test window, moves only that process's window to a hidden special workspace,
+and checks that background event-loop polling continues. It opens no real storage
+configuration or jobs. A timeout is a failure: the old blocking buffer swap stalled
+here until the window became visible again. This test requires `hyprctl`; it is
+intentionally ignored on headless CI.
+
 ## Interruption and restart checks
 
 `cargo test --locked --test worker_cli` exercises isolated worker processes,

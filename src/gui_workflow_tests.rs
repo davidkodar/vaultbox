@@ -1308,3 +1308,70 @@ fn local_backup_import_uses_drive_checks_without_cloud_setup() {
         },
     );
 }
+
+#[test]
+fn slow_periodic_provider_checks_do_not_block_ui_or_overlap() {
+    isolated(
+        "gui::workflow_tests::slow_periodic_provider_checks_do_not_block_ui_or_overlap",
+        |root| {
+            fs::write(
+                root.join("bin/rclone"),
+                r#"#!/bin/sh
+case " $* " in
+  *' version '*) echo 'rclone v1.75.2';;
+  *' about '*)
+    echo started >> "$VAULTBOX_UI_ROOT/quota-started"
+    attempts=0
+    while [ ! -f "$VAULTBOX_UI_ROOT/quota-release" ]; do
+      attempts=$((attempts + 1))
+      [ "$attempts" -lt 500 ] || exit 124
+      /bin/sleep 0.01
+    done
+    echo '{"total":1000,"used":100,"free":900}';;
+  *) exit 1;;
+esac
+"#,
+            )
+            .unwrap();
+            let mut h = Harness::new(root, egui::vec2(1180., 820.));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !root.join("quota-started").exists() {
+                h.app.poll(&h.ctx);
+                assert!(Instant::now() < deadline, "quota probe did not start");
+                thread::sleep(Duration::from_millis(10));
+            }
+            h.frame(vec![]); // warm fonts/layout before measuring
+            for _ in 0..10 {
+                // Make the periodic refresh due while the previous check is
+                // deliberately stuck at the real subprocess boundary.
+                h.app.last_refresh = Instant::now() - Duration::from_secs(86400);
+                let started = Instant::now();
+                h.app.poll(&h.ctx);
+                h.frame(vec![]);
+                assert!(
+                    started.elapsed() < Duration::from_millis(300),
+                    "slow provider check blocked UI polling/rendering"
+                );
+                assert!(h.app.status_refresh.is_some());
+            }
+            assert_eq!(
+                fs::read_to_string(root.join("quota-started"))
+                    .unwrap()
+                    .lines()
+                    .count(),
+                1,
+                "periodic checks must not accumulate overlapping workers"
+            );
+            // Prevent a new automatic refresh while collecting this result.
+            h.app.last_refresh = Instant::now();
+            fs::write(root.join("quota-release"), "").unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while h.app.status_refresh.is_some() {
+                h.app.poll(&h.ctx);
+                assert!(Instant::now() < deadline, "quota result was not delivered");
+                thread::sleep(Duration::from_millis(10));
+            }
+            assert!(h.app.status.capacity.is_some());
+        },
+    );
+}
