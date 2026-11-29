@@ -9,9 +9,6 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use std::{
-    fs,
-    io::Read,
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
@@ -53,35 +50,7 @@ impl Drop for Signals {
 
 fn password(config: &Config) -> Result<Zeroizing<String>> {
     let path = config.password_file.as_ref().context("Requires your login: this worker needs an explicitly configured private backup password file; desktop-wallet secrets are not exported")?;
-    ensure!(
-        path.is_absolute(),
-        "Backup password file must use an absolute path"
-    );
-    let mut file = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
-        .context("Cannot open the configured backup password file")?;
-    let meta = file.metadata()?;
-    ensure!(
-        meta.is_file() && meta.uid() == unsafe { libc::geteuid() } && meta.mode() & 0o077 == 0,
-        "Backup password file must be a regular file owned by you with no group or other access (0600)"
-    );
-    ensure!(meta.len() <= 65536, "Backup password file exceeds 64 KiB");
-    let mut secret = Zeroizing::new(String::new());
-    (&mut file).take(65537).read_to_string(&mut secret)?;
-    ensure!(secret.len() <= 65536, "Backup password file exceeds 64 KiB");
-    if secret.ends_with('\n') {
-        secret.pop();
-        if secret.ends_with('\r') {
-            secret.pop();
-        }
-    }
-    ensure!(
-        !secret.is_empty() && !secret.contains(['\n', '\r', '\0']),
-        "Backup password file must contain one nonempty line"
-    );
-    Ok(secret)
+    vaultbox::password_file::read(path)
 }
 fn supported(config: &Config) -> Result<()> {
     ensure!(
@@ -474,6 +443,7 @@ pub fn run(home: &Path, config_path: PathBuf) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use std::os::unix::fs::PermissionsExt;
     #[test]
     fn in_flight_worker_policy_survives_desktop_adoption() {

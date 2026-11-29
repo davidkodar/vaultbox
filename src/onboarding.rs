@@ -92,7 +92,7 @@ pub const PROVIDERS: &[Provider] = &[
     Provider {
         name: "Nextcloud / WebDAV",
         backend: "webdav",
-        guide: "Use your server's WebDAV URL and an app password if two-factor authentication is enabled. Choose Nextcloud as the vendor when asked.",
+        guide: "Use your server's HTTPS WebDAV URL and an app password if two-factor authentication is enabled. Choose Nextcloud as the vendor when asked.",
         url: "https://rclone.org/webdav/",
     },
     Provider {
@@ -419,6 +419,17 @@ impl Wizard {
                     let result = (|| -> Result<()> {
                         match request {
                             Input::Answer(answer) => {
+                                if provider.backend == "webdav"
+                                    && current_question.as_ref().is_some_and(|q| q.name == "url")
+                                {
+                                    crate::transport_security::webdav_url(&answer)?;
+                                    if url::Url::parse(&answer)?.scheme() == "https" {
+                                        crate::tool_checks::require_rclone_security(
+                                            Path::new("rclone"),
+                                            &cancel,
+                                        )?;
+                                    }
+                                }
                                 ensure!(
                                     current_question
                                         .as_ref()
@@ -436,6 +447,13 @@ impl Wizard {
                                     state.is_empty(),
                                     "Finish signing in before testing the account"
                                 );
+                                let staged = crate::rclone_document::read(&session.config)?
+                                    .context("Missing staged connection")?;
+                                crate::transport_security::check_document(
+                                    &staged,
+                                    &[format!("{remote}:")],
+                                    &Command::new("rclone"),
+                                )?;
                                 session.call("operations/list",json!({"fs":format!("{remote}:"),"remote":"","opt":{"dirsOnly":true,"noModTime":true,"noMimeType":true,"recurse":false}}))?;
                                 verified = true;
                                 events.send(Message::Verified).ok();

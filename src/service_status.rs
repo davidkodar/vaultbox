@@ -10,6 +10,7 @@ pub struct ServiceStatus {
     pub result: String,
     pub exit_code: Option<i32>,
     pub exit_status: Option<i32>,
+    pub core_limit: Option<String>,
 }
 impl ServiceStatus {
     pub fn read(unit: &str, cancel: &AtomicBool) -> Result<Self> {
@@ -17,7 +18,7 @@ impl ServiceStatus {
             !unit.starts_with('-') && unit.ends_with(".service"),
             "Invalid mount service name"
         );
-        let text=crate::process::capture(Command::new("systemctl").args(["--user", "show", "--property=LoadState,ActiveState,SubState,UnitFileState,Result,ExecMainCode,ExecMainStatus", "--", unit]),Duration::from_secs(20),cancel)?;
+        let text=crate::process::capture(Command::new("systemctl").args(["--user", "show", "--property=LoadState,ActiveState,SubState,UnitFileState,Result,ExecMainCode,ExecMainStatus,LimitCORE", "--", unit]),Duration::from_secs(20),cancel)?;
         Self::parse(&text)
     }
     fn parse(text: &str) -> Result<Self> {
@@ -50,6 +51,7 @@ impl ServiceStatus {
                 .to_string(),
             exit_code: number("ExecMainCode")?,
             exit_status: number("ExecMainStatus")?,
+            core_limit: values.get("LimitCORE").map(|v| v.to_string()),
         })
     }
     pub fn installed(&self) -> bool {
@@ -91,14 +93,15 @@ impl ServiceStatus {
             None => "Unavailable".into(),
         };
         format!(
-            "Service: {}\nLoad: {}\nState: {} / {}\nLogin startup: {}\nLast result: {}\nLast process: {}",
+            "Service: {}\nLoad: {}\nState: {} / {}\nLogin startup: {}\nLast result: {}\nLast process: {}\nConfigured core-dump limit: {} (restart required after changes)",
             self.label(),
             self.load,
             self.active,
             self.sub,
             self.startup,
             self.result,
-            termination
+            termination,
+            self.core_limit.as_deref().unwrap_or("unknown")
         )
     }
 }
@@ -120,5 +123,11 @@ mod tests {
             assert!(s.report().contains("23"));
         }
         assert!(ServiceStatus::parse("LoadState=loaded").is_err());
+        let status = ServiceStatus::parse(
+            "LoadState=loaded\nActiveState=active\nSubState=running\nLimitCORE=0",
+        )
+        .unwrap();
+        assert_eq!(status.core_limit.as_deref(), Some("0"));
+        assert!(status.report().contains("Configured core-dump limit: 0"));
     }
 }

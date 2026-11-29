@@ -28,3 +28,4 @@ crypto_secretbox = "0.1"
 sha2 = "0.10"
 base64 = "0.22"
 argon2 = { version = "0.5", features = ["zeroize"] }
+url = "2"

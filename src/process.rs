@@ -114,12 +114,12 @@ fn execute(
         "Operation cancelled before starting"
     );
     let program = cmd.get_program().to_string_lossy().into_owned();
-    let secret = diagnostic_password(cmd, std::env::var_os("RESTIC_PASSWORD"));
     cmd.process_group(0)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut child = crate::storage_process::spawn(cmd, cancel)?;
+    let secret = diagnostic_password(cmd, std::env::var_os("RESTIC_PASSWORD"));
     let output = Arc::new(output);
     let finished = Arc::new(AtomicBool::new(false));
     let out = reader(

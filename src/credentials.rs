@@ -14,6 +14,8 @@ use std::{
 };
 use zeroize::Zeroizing;
 
+static WALLET_MUTATIONS: Mutex<()> = Mutex::new(());
+
 const IDLE: Duration = Duration::from_secs(15 * 60);
 #[derive(Clone, Copy, Default, PartialEq)]
 pub enum Retention {
@@ -117,7 +119,7 @@ impl Credentials {
     /// Must be called off the UI thread: the desktop may ask to unlock its wallet.
     pub fn resolve(&self, repo: &str, cancel: &AtomicBool) -> Result<Zeroizing<String>> {
         self.expire();
-        {
+        let generation = {
             let mut s = self.state.lock().unwrap();
             ensure!(
                 !s.locked.contains(repo),
@@ -135,15 +137,27 @@ impl Credentials {
                 s.remembered.contains(repo),
                 "No saved credential. Enter the backup password."
             );
-        }
-        self.finish_lookup(repo, keyring("lookup", repo, None, cancel), cancel)
+            *s.generation.get(repo).unwrap_or(&0)
+        };
+        self.finish_lookup(
+            repo,
+            generation,
+            keyring("lookup", repo, None, cancel),
+            cancel,
+        )
     }
     fn finish_lookup(
         &self,
         repo: &str,
+        generation: u64,
         result: Result<Zeroizing<String>>,
         cancel: &AtomicBool,
     ) -> Result<Zeroizing<String>> {
+        let mut state = self.state.lock().unwrap();
+        ensure!(
+            *state.generation.get(repo).unwrap_or(&0) == generation && !state.locked.contains(repo),
+            "Repository unlock state changed; the earlier wallet response was discarded. Unlock backups again."
+        );
         let result = result.and_then(|secret| {
             ensure!(!secret.is_empty(), "No password was returned by the desktop keyring. Unlock backups and enter it again.");
             Ok(secret)
@@ -152,7 +166,8 @@ impl Credentials {
         // failed lookup. Keep the saved keyring preference; an explicit unlock
         // with a validated password restores access. Cancellation is not rejection.
         if result.is_err() && !cancel.load(Ordering::Relaxed) {
-            self.reject(repo);
+            state.cache.remove(repo);
+            state.rejected.insert(repo.into());
         }
         result
     }
@@ -168,9 +183,25 @@ impl Credentials {
         if secret.is_empty() {
             return Ok(());
         }
+        let _mutation = if retention == Retention::Keyring {
+            Some(WALLET_MUTATIONS.lock().unwrap())
+        } else {
+            None
+        };
+        {
+            let s = self.state.lock().unwrap();
+            if *s.generation.get(repo).unwrap_or(&0) != generation || s.locked.contains(repo) {
+                return Ok(());
+            }
+        }
         if retention == Retention::Keyring {
             keyring("store", repo, Some(secret), cancel)?;
             let mut s = self.state.lock().unwrap();
+            // Forget first revokes the generation, then waits for this mutation.
+            // Never republish its preference while it waits to clear the wallet.
+            if *s.generation.get(repo).unwrap_or(&0) != generation || s.locked.contains(repo) {
+                return Ok(());
+            }
             let mut remembered = s.remembered.clone();
             remembered.insert(repo.into());
             self.persist(&remembered)?;
@@ -180,6 +211,7 @@ impl Credentials {
         // Explicit Lock must win even if an earlier job finishes afterwards.
         if *s.generation.get(repo).unwrap_or(&0) == generation && !s.locked.contains(repo) {
             s.rejected.remove(repo);
+            *s.generation.entry(repo.into()).or_default() += 1;
             if retention == Retention::Once {
                 s.cache.remove(repo);
             }
@@ -197,6 +229,7 @@ impl Credentials {
     }
     pub fn forget(&self, repo: &str, cancel: &AtomicBool) -> Result<()> {
         self.lock(repo);
+        let _mutation = WALLET_MUTATIONS.lock().unwrap();
         keyring("clear", repo, None, cancel)?;
         let mut s = self.state.lock().unwrap();
         let mut remembered = s.remembered.clone();
@@ -428,8 +461,13 @@ mod tests {
         assert!(c.available("repo"));
         let cancel = std::sync::atomic::AtomicBool::new(false);
         assert!(
-            c.finish_lookup("repo", Err(anyhow::anyhow!("Wallet unavailable")), &cancel)
-                .is_err()
+            c.finish_lookup(
+                "repo",
+                c.generation("repo"),
+                Err(anyhow::anyhow!("Wallet unavailable")),
+                &cancel
+            )
+            .is_err()
         );
         assert!(!c.available("repo"));
         assert!(c.remembered("repo"));
@@ -444,19 +482,129 @@ mod tests {
         assert!(c.available("repo"));
         cancel.store(true, std::sync::atomic::Ordering::Relaxed);
         assert!(
-            c.finish_lookup("repo", Err(anyhow::anyhow!("Cancelled")), &cancel)
-                .is_err()
+            c.finish_lookup(
+                "repo",
+                c.generation("repo"),
+                Err(anyhow::anyhow!("Cancelled")),
+                &cancel
+            )
+            .is_err()
         );
         assert!(c.available("repo"));
         cancel.store(false, std::sync::atomic::Ordering::Relaxed);
         assert!(
-            c.finish_lookup("repo", Ok(zeroize::Zeroizing::new(String::new())), &cancel)
-                .is_err()
+            c.finish_lookup(
+                "repo",
+                c.generation("repo"),
+                Ok(zeroize::Zeroizing::new(String::new())),
+                &cancel
+            )
+            .is_err()
         );
         assert!(!c.available("repo"));
     }
 
     use super::*;
+    #[test]
+    fn forget_serializes_with_earlier_store_and_stale_lookups_are_rejected() {
+        const MARKER: &str = "VAULTBOX_REPOSITORY_WALLET_RACE";
+        if std::env::var_os(MARKER).is_none() {
+            use std::os::unix::fs::PermissionsExt;
+            let root = tempfile::tempdir().unwrap();
+            let helper = root.path().join("secret-tool");
+            std::fs::write(
+                &helper,
+                r#"#!/bin/sh
+case "$1" in
+store)
+ /usr/bin/touch "$HOME/entered"
+ n=0
+ while [ ! -f "$HOME/release" ]; do n=$((n+1)); [ "$n" -lt 1000 ] || exit 1; /bin/sleep 0.01; done
+ /usr/bin/cat > "$HOME/wallet" ;;
+clear) /bin/rm -f "$HOME/wallet" ;;
+esac
+"#,
+            )
+            .unwrap();
+            std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let result=Command::new(std::env::current_exe().unwrap()).args(["--exact","credentials::tests::forget_serializes_with_earlier_store_and_stale_lookups_are_rejected"])
+                .env_clear().env("HOME",root.path()).env("PATH",root.path()).env(MARKER,"1").output().unwrap();
+            assert!(
+                result.status.success(),
+                "{} {}",
+                String::from_utf8_lossy(&result.stdout),
+                String::from_utf8_lossy(&result.stderr)
+            );
+            return;
+        }
+        let root = PathBuf::from(std::env::var_os("HOME").unwrap());
+        let c = Credentials::new(root.join("preferences.json"));
+        let store = c.clone();
+        let writer = thread::spawn(move || {
+            store.validated(
+                "repo",
+                "fixture",
+                Retention::Keyring,
+                0,
+                &AtomicBool::new(false),
+            )
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !root.join("entered").exists() {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(5));
+        }
+        let forget = c.clone();
+        let remover = thread::spawn(move || forget.forget("repo", &AtomicBool::new(false)));
+        while c.generation("repo") == 0 {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(5));
+        }
+        std::fs::write(root.join("release"), "").unwrap();
+        writer.join().unwrap().unwrap();
+        remover.join().unwrap().unwrap();
+        assert!(!c.remembered("repo"));
+        assert!(!root.join("wallet").exists());
+        std::fs::remove_file(root.join("entered")).unwrap();
+        c.validated(
+            "repo",
+            "fixture",
+            Retention::Keyring,
+            0,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert!(!root.join("entered").exists());
+        assert!(
+            c.finish_lookup(
+                "repo",
+                0,
+                Ok(Zeroizing::new("old".into())),
+                &AtomicBool::new(false)
+            )
+            .is_err()
+        );
+        c.allow_unlock("repo");
+        let previous = c.generation("repo");
+        c.validated(
+            "repo",
+            "new",
+            Retention::Session,
+            previous,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert!(
+            c.finish_lookup(
+                "repo",
+                previous,
+                Err(anyhow::anyhow!("late failure")),
+                &AtomicBool::new(false)
+            )
+            .is_err()
+        );
+        assert!(c.available("repo"));
+    }
     #[test]
     fn wallet_backpressure_remains_cancellable() {
         use std::os::unix::fs::PermissionsExt;
@@ -547,8 +695,14 @@ esac
             .unwrap();
         assert!(!c.available("repo-a"));
         c.allow_unlock("repo-a");
-        c.validated("repo-a", "new", Retention::Session, 1, &cancel)
-            .unwrap();
+        c.validated(
+            "repo-a",
+            "new",
+            Retention::Session,
+            c.generation("repo-a"),
+            &cancel,
+        )
+        .unwrap();
         c.state
             .lock()
             .unwrap()
@@ -567,8 +721,14 @@ esac
         c.validated("repo", "secret", Retention::Once, 0, &cancel)
             .unwrap();
         assert!(!c.available("repo"));
-        c.validated("repo", "secret", Retention::Session, 0, &cancel)
-            .unwrap();
+        c.validated(
+            "repo",
+            "secret",
+            Retention::Session,
+            c.generation("repo"),
+            &cancel,
+        )
+        .unwrap();
         c.reject("repo");
         assert!(!c.available("repo"));
     }

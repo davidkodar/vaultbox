@@ -138,6 +138,10 @@ pub fn status(c: &Config, cancel: &AtomicBool) -> Status {
                         details.result
                     ));
                 }
+                if details.installed() {
+                    s.checks.push((details.core_limit.as_deref() == Some("0"),
+                        "Mount service crash protection: set LimitCORE=0 in its [Service] section. Existing services are not changed automatically; restart only after cached uploads finish.".into()));
+                }
                 s.service = Some(details.label().into());
                 s.service_details = Some(details);
             }

@@ -22,7 +22,11 @@ replace crypt/restic recovery secrets. Keep those secrets in a separate password
 manager and test recovery independently.
 
 Rclone stores crypt secrets using reversible obscuring, not a secure credential
-vault. Optional backup password files are plaintext with mode 0600. Vaultbox can
+vault. Optional backup password files are plaintext. Desktop and worker reads require an
+absolute, non-symlink regular file owned by the current user, with no group/other
+permissions, bounded size and one nonempty line. Vaultbox reads from the validated
+file descriptor and supplies the secret in memory; it does not silently change
+permissions or let the child reopen that path. Vaultbox can
 retain a validated restic password in zeroizing memory for a 15-minute idle
 session, or optionally in the desktop Secret Service keyring using secret-tool.
 Only repository addresses are persisted in credential preferences. Keyring values
@@ -77,8 +81,13 @@ password-command helper. Command arguments and environment contain only the file
 descriptor location, not the key. New managed systemd mounts use a password-command
 helper that obtains the key from the wallet; those independent processes require
 remembered access and do not share the GUI's session-only unlock. Locking the GUI
-does not terminate an already-running mount. Core dumps are disabled for Vaultbox
-and its children. This is not protection against live process inspection by the
+does not terminate an already-running mount. Vaultbox requires a successful zero core-size limit at startup; its children inherit
+that limit. Newly generated mount services explicitly set `LimitCORE=0`, and
+service diagnostics flag missing protection on existing services. Reviewed edits
+of stopped, unchanged legacy Vaultbox services add the limit; custom services are
+not rewritten. Restart a changed service only after pending uploads finish.
+Systemd's collector honors the limit; alternative piped core collectors must be
+checked because the kernel itself does not enforce RLIMIT_CORE for piped dumps. This is not protection against live process inspection by the
 same user/root, a keylogger, swap/hibernation exposure, or a compromised wallet.
 Full-disk/swap encryption and a trustworthy OS remain separate requirements.
 
@@ -97,7 +106,7 @@ remain. Concurrent external writers still require coordination.
 
 Google Drive, OneDrive and Dropbox use browser authorization. iCloud uses Apple
 Account credentials and two-factor verification through local rclone, with consent
-before setup. Rclone v1.75.2 can reuse valid cookies but needs the password when it
+before setup. Rclone can reuse valid cookies but needs the password when it
 must establish a new session; Vaultbox therefore retains it inside the encrypted
 configuration rather than promising password-free reconnects. Removing a Vaultbox
 profile does not revoke provider access. Existing externally managed rclone
@@ -136,3 +145,28 @@ retaining its live runtime and locks. Normal interactive credential access then
 resumes locally; IPC carries no secrets. Existing unattended jobs retain their
 transport restrictions. No systemd service or logout persistence is enabled automatically. See
 [worker limits](docs/HEADLESS_WORKER.md).
+
+## Transport and dependency policy
+
+WebDAV requires HTTPS with certificate verification. Numeric loopback HTTP addresses
+(127.0.0.0/8 and ::1) are permitted for services on this computer; ordinary LAN or
+Internet HTTP addresses are rejected before credentials are submitted. Imported
+named connections are checked at process launch, including crypt/alias wrappers.
+Inline remote overrides are rejected where transport policy cannot be inspected.
+Existing independently managed mounts are not intercepted; inspect and restart
+those deliberately after correcting their configuration.
+
+The reviewed rclone baseline is **1.76.0**. Diagnostics warn for older/unrecognized
+versions; HTTPS WebDAV and the redirect-sensitive Swift, NetStorage, Seafile and
+Ulozto backends require that baseline before new operations. Vaultbox disables
+HTTPS downgrades for its storage children. This does not upgrade the system package
+or interrupt an existing mount. Distributions backporting fixes require explicit
+maintainer review; a version string alone is not evidence of a backport.
+
+Repository keyring writes and Forget operations are serialized. Forget revokes old
+requests before clearing the wallet, and stale lookup results cannot unlock or
+invalidate a newer session. Lock still does not terminate already-authorized jobs.
+
+Dependency advisories are checked on pushes, pull requests and weekly, including
+unsoundness notices. See [dependency security policy](docs/SECURITY_MAINTENANCE.md)
+for narrowly scoped, expiring maintenance notices; vulnerabilities are not ignored.

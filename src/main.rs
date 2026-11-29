@@ -62,6 +62,7 @@ mod support_report;
 mod terminal;
 mod theme;
 mod tool_checks;
+mod transport_security;
 mod update_status;
 mod user_directories;
 mod workbench;
@@ -349,7 +350,11 @@ fn main() -> Result<()> {
             rlim_cur: 0,
             rlim_max: 0,
         };
-        libc::setrlimit(libc::RLIMIT_CORE, &limit);
+        anyhow::ensure!(
+            libc::setrlimit(libc::RLIMIT_CORE, &limit) == 0,
+            "Cannot disable core dumps: {}",
+            std::io::Error::last_os_error()
+        );
     }
     cloud_store::configure(
         env::var_os("XDG_CONFIG_HOME")

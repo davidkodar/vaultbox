@@ -38,7 +38,13 @@ fn status_exit_code_matches_failed_tool_checks_even_when_quota_succeeds() {
     assert_eq!(report["capacity_bytes"]["free"], 900);
     assert_eq!(report["errors"].as_array().unwrap().len(), 0);
     assert_eq!(report["failed_checks"].as_array().unwrap().len(), 1);
-    fixture("echo 'rclone fixture 1.0'");
+    fixture("echo 'rclone v1.75.2'");
+    let outdated = run();
+    assert!(!outdated.status.success());
+    let report: serde_json::Value = serde_json::from_slice(&outdated.stdout).unwrap();
+    assert_eq!(report["healthy"], false);
+    assert!(String::from_utf8_lossy(&outdated.stdout).contains("1.76.0"));
+    fixture("echo 'rclone v1.76.0'");
     let lock = fs::File::open(root).unwrap();
     lock.try_lock().unwrap();
     let passed = run();

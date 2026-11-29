@@ -7,7 +7,7 @@ arch=('x86_64')
 url='https://github.com/davidkodar/vaultbox'
 license=('GPL-3.0-only')
 depends=('gcc-libs' 'glibc' 'libglvnd' 'libxkbcommon' 'wayland' 'libx11'
-         'libxcursor' 'libxi' 'libxrandr' 'rclone' 'restic>=0.17.1' 'util-linux'
+         'libxcursor' 'libxi' 'libxrandr' 'rclone>=1.76.0' 'restic>=0.17.1' 'util-linux'
          'glib2' 'xdg-utils')
 makedepends=('rust' 'cargo' 'git' 'pkgconf' 'python')
 checkdepends=('desktop-file-utils')

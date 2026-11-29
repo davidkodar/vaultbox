@@ -24,8 +24,11 @@ pub fn spawn(command: &mut Command, cancel: &AtomicBool) -> Result<Child> {
         !cancel.load(Ordering::Relaxed),
         "Operation cancelled before starting"
     );
+    prepare_password(command)?;
     let destination = crate::local_backup::prepare(command, cancel)?;
     let cloud_key = crate::cloud_store::prepare(command, cancel)?;
+    crate::transport_security::prepare(command, cancel)?;
+    command.env("RCLONE_ALLOW_HTTPS_DOWNGRADE", "false");
     ensure!(
         !cancel.load(Ordering::Relaxed),
         "Operation cancelled before starting"
@@ -41,6 +44,43 @@ pub fn spawn(command: &mut Command, cancel: &AtomicBool) -> Result<Child> {
         _destination: destination,
         _cloud_key: cloud_key,
     })
+}
+
+fn prepare_password(command: &mut Command) -> Result<()> {
+    if std::path::Path::new(command.get_program())
+        .file_name()
+        .is_none_or(|p| p != "restic")
+    {
+        return Ok(());
+    }
+    let guard = command
+        .get_envs()
+        .find(|(k, _)| *k == "VAULTBOX_PASSWORD_FILE")
+        .and_then(|(_, v)| v)
+        .map(std::path::PathBuf::from);
+    let explicit_password = command
+        .get_envs()
+        .any(|(k, v)| k == "RESTIC_PASSWORD" && v.is_some());
+    if explicit_password {
+        command.env_remove("VAULTBOX_PASSWORD_FILE");
+        return Ok(());
+    }
+    let inherited = match command
+        .get_envs()
+        .find(|(k, _)| *k == "RESTIC_PASSWORD_FILE")
+    {
+        Some((_, v)) => v.map(std::path::PathBuf::from),
+        None => std::env::var_os("RESTIC_PASSWORD_FILE").map(std::path::PathBuf::from),
+    };
+    if let Some(path) = guard.or(inherited) {
+        let secret = vaultbox::password_file::read(&path)?;
+        command
+            .env_remove("VAULTBOX_PASSWORD_FILE")
+            .env_remove("RESTIC_PASSWORD_FILE")
+            .env_remove("RESTIC_PASSWORD_COMMAND")
+            .env("RESTIC_PASSWORD", secret.as_str());
+    }
+    Ok(())
 }
 
 impl Child {
@@ -79,6 +119,93 @@ mod tests {
     use super::*;
     use std::{fs, io::Read, os::unix::fs::PermissionsExt, path::PathBuf, process::Stdio};
 
+    #[test]
+    fn private_password_is_validated_before_launch_and_redacted_after_reading() {
+        let d = tempfile::tempdir().unwrap();
+        let file = d.path().join("password");
+        fs::write(&file, "private-fixture-secret\n").unwrap();
+        let helper = d.path().join("restic");
+        fs::write(
+            &helper,
+            "#!/bin/sh\necho \"$RESTIC_PASSWORD\" >&2\nexit 7\n",
+        )
+        .unwrap();
+        fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
+        let command = || {
+            let mut c = Command::new(&helper);
+            c.env("VAULTBOX_PASSWORD_FILE", &file);
+            c
+        };
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(
+            spawn(&mut command(), &AtomicBool::new(false))
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("0600")
+        );
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+        let error = crate::process::run(
+            &mut command(),
+            std::time::Duration::from_secs(2),
+            &AtomicBool::new(false),
+            |_| {},
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("[redacted]"));
+        assert!(!error.contains("private-fixture-secret"));
+    }
+    #[test]
+    fn insecure_imported_webdav_never_starts_the_storage_child() {
+        let d = tempfile::tempdir().unwrap();
+        let config = d.path().join("rclone.conf");
+        let marker = d.path().join("started");
+        let helper = d.path().join("rclone");
+        fs::write(&config,"[dav]\ntype=webdav\nurl=http://example.org/dav\n[wrapped]\ntype=crypt\nremote=dav:files\n").unwrap();
+        fs::write(&helper, "#!/bin/sh\ntouch \"$MARKER\"\n").unwrap();
+        fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut command = Command::new(&helper);
+        command
+            .args(["lsjson", "wrapped:", "--config"])
+            .arg(&config)
+            .env("MARKER", &marker);
+        assert!(spawn(&mut command, &AtomicBool::new(false)).is_err());
+        assert!(!marker.exists());
+    }
+    #[test]
+    fn https_webdav_waits_for_patched_rclone_before_accessing_the_server() {
+        let d = tempfile::tempdir().unwrap();
+        let config = d.path().join("rclone.conf");
+        let marker = d.path().join("started");
+        let helper = d.path().join("rclone");
+        fs::write(
+            &config,
+            "[dav]\ntype=webdav\nurl=https://example.invalid/dav\n",
+        )
+        .unwrap();
+        let write_tool = |version: &str| {
+            fs::write(&helper,format!("#!/bin/sh\nif [ \"$1\" = version ]; then echo 'rclone v{version}'; else /usr/bin/touch \"$MARKER\"; fi\n")).unwrap();
+            fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
+        };
+        let command = || {
+            let mut c = Command::new(&helper);
+            c.args(["lsjson", "dav:", "--config"])
+                .arg(&config)
+                .env("MARKER", &marker);
+            c
+        };
+        write_tool("1.75.2");
+        let error = spawn(&mut command(), &AtomicBool::new(false))
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("1.76.0"));
+        assert!(!marker.exists());
+        write_tool("1.76.0");
+        let mut child = spawn(&mut command(), &AtomicBool::new(false)).unwrap();
+        assert!(child.wait().unwrap().success());
+        assert!(marker.exists());
+    }
     #[test]
     fn cloud_channel_lives_with_child_and_failed_launches_release_it() {
         const MARKER: &str = "VAULTBOX_STORAGE_LAUNCH_FIXTURE";

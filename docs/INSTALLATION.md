@@ -17,7 +17,7 @@ Install the tools needed for your workflows using your distribution's package ma
 
 | Tool | Used for |
 | --- | --- |
-| `rclone` | Provider configuration, quota, file operations, crypt and live mounts |
+| `rclone` 1.76.0 or newer | Provider configuration, quota, file operations, crypt and live mounts |
 | `restic` 0.17.1 or newer | Backup repositories, snapshots, verified restores, retention and checks |
 | `ssh` | Existing SSH/SFTP setup and Hetzner capacity checks |
 | `mountpoint` | Mount-state inspection |
@@ -253,3 +253,20 @@ instead of an Arch upgrade command. Keep using the user installer for source bui
 follow the documented migration before switching to pacman. Package-revision-only
 changes and unreleased development commits remain available through the release
 page/source workflow; the in-app check reports newer numbered releases.
+
+### Security checks after upgrading
+
+Run Vaultbox's connection checks after upgrading runtime tools. Older rclone versions
+are flagged; connections requiring fixed redirect handling wait for 1.76.0 or newer.
+Use your distribution's supported package source. Installing Vaultbox does not update
+an already-running rclone mount process: let uploads finish before restarting it.
+
+New Vaultbox mount units include `LimitCORE=0`. Existing units are inspected rather
+than silently changed. For an unchanged Vaultbox-generated unit, stop it after uploads
+finish and save its reviewed mount settings to add the limit. For a custom service,
+add `LimitCORE=0` under `[Service]`, reload the user manager, and restart deliberately.
+A reported configured limit is not proof that an already-running process inherited it.
+
+Backup password files must be private (0600), owned by you, regular and not symlinks.
+Vaultbox rejects unsafe files and keeps their permissions unchanged. You can instead
+enter the password and choose session or desktop-keyring retention.

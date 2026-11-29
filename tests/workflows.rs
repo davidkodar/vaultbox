@@ -29,6 +29,7 @@ esac
     config.excludes = home.join("excludes");
     config.password_file = Some(home.join("password"));
     fs::write(home.join("password"), "fixture").unwrap();
+    fs::set_permissions(home.join("password"), fs::Permissions::from_mode(0o600)).unwrap();
     fs::write(&config.excludes, "target\n").unwrap();
     fs::write(home.join("mounted"), "").unwrap();
     let path = home.join("config.toml");

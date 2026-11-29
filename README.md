@@ -236,6 +236,8 @@ on the installed rclone version. SSH-key generation and scheduling after logout 
 while the computer is off are not implemented. Tray visibility depends on desktop
 StatusNotifier support. Credential encryption protects stored files; it cannot
 protect an unlocked computer from malware running as the same user or administrator.
+Connection safeguards include HTTPS WebDAV checks, private password-file validation,
+rclone security-version diagnostics and scheduled dependency advisory checks.
 See [Security](SECURITY.md) for the precise limits and the
 [provider support matrix](docs/PROVIDER_SUPPORT.md) for tested workflows and remaining gaps.
 

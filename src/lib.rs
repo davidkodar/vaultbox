@@ -2,6 +2,7 @@ pub mod backup_sources;
 pub mod capacity;
 pub mod catalog;
 pub mod file_manager;
+pub mod password_file;
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -200,7 +201,10 @@ impl Config {
         if let Some(path) = &self.password_file
             && path.is_file()
         {
-            cmd.arg("--password-file").arg(path);
+            // Direct execution without the storage adapter fails closed. The adapter
+            // validates and reads this file once, then supplies the secret in memory.
+            cmd.env("VAULTBOX_PASSWORD_FILE", path)
+                .env("RESTIC_PASSWORD_COMMAND", "/bin/false");
         }
         cmd
     }
@@ -320,11 +324,13 @@ mod tests {
         let path = d.path().join("password");
         fs::write(&path, "fixture-only").unwrap();
         config.password_file = Some(path.clone());
-        let args: Vec<_> = config.restic().get_args().map(|s| s.to_owned()).collect();
+        let command = config.restic();
         assert!(
-            args.windows(2)
-                .any(|pair| pair[0] == "--password-file" && pair[1] == path.as_os_str())
+            command
+                .get_envs()
+                .any(|(k, v)| k == "VAULTBOX_PASSWORD_FILE" && v == Some(path.as_os_str()))
         );
+        assert!(!command.get_args().any(|a| a == "--password-file"));
     }
     #[test]
     fn parses_capacity() {

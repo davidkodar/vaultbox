@@ -863,7 +863,7 @@ impl Workbench {
             if let Some(path) = &p.config.password_file {
                 if !path.is_file() {
                     ui.colored_label(ui.visuals().warn_fg_color, format!("Configured password file is missing: {}. Session or keyring unlock can be used instead.", path.display()));
-                } else { ui.label("A password file stores the password on disk. Keep it private (permissions 0600)."); }
+                } else { ui.label("A password file stores the password on disk. Vaultbox checks ownership, private permissions (0600), file type and contents before use. Unsafe files are rejected without changing them."); }
             }
             let access = self.runtime.jobs().iter().rev().find(|j| j.config.repository == *repo && j.task.needs_password() && j.state == State::Succeeded);
             ui.label(match access {
