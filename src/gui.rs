@@ -545,6 +545,8 @@ pub(crate) struct Gui {
     credential_guide: bool,
     activity_section: usize,
     show_output: bool,
+    preference_exit: Option<PreferenceExit>,
+    preference_exit_saving: bool,
     security_detail: Option<SecuritySection>,
     legacy_permit: Option<crate::execution::Permit>,
     execution: crate::execution::Execution,
@@ -580,6 +582,13 @@ pub(crate) struct Gui {
     refresh_after: bool,
     last_refresh: Instant,
 }
+enum PreferenceExit {
+    Page(Page),
+    Provider(String),
+    AddStorage,
+    Quit,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum SecuritySection {
     Issues,
@@ -888,6 +897,8 @@ impl Gui {
             credential_guide: false,
             activity_section: 0,
             show_output: false,
+            preference_exit: None,
+            preference_exit_saving: false,
             security_detail: None,
             legacy_permit: None,
             execution,
@@ -2697,10 +2708,77 @@ impl Gui {
         }
     }
 
+    fn request_preference_exit(&mut self, action: PreferenceExit) {
+        if self.navigation.page() == Page::Settings as usize
+            && self.settings != self.catalog.settings
+            && !matches!(action, PreferenceExit::Page(Page::Settings))
+        {
+            self.preference_exit = Some(action);
+        } else {
+            self.finish_preference_exit(action);
+        }
+    }
+
+    fn finish_preference_exit(&mut self, action: PreferenceExit) {
+        match action {
+            PreferenceExit::Page(page) => self.navigation.go(page),
+            PreferenceExit::Provider(id) => {
+                let mut catalog = self.catalog.clone();
+                catalog.active = id;
+                self.save_catalog(catalog);
+                self.navigation.go(Page::Overview);
+            }
+            PreferenceExit::AddStorage => self.new_provider(),
+            PreferenceExit::Quit => self.quit = true,
+        }
+    }
+
+    fn preference_exit_dialog(&mut self, ctx: &egui::Context) {
+        if self.preference_exit.is_none() {
+            return;
+        }
+        let mut choice = 0;
+        crate::dialog::window(ctx, "Save your preference changes?")
+            .id(egui::Id::new("unsaved-preferences"))
+            .show(ctx, |ui| {
+                ui.label("You have unsaved preferences. Save them before leaving, discard them, or keep editing.");
+                ui.small("Immediate actions, such as locking credentials or changing login startup, are not undone by Discard changes.");
+                let idle = self.legacy_permit.is_none() && !self.preference_exit_saving;
+                if self.preference_exit_saving { ui.spinner(); ui.label("Saving preferences…"); }
+                if let Some(error) = &self.error { ui.colored_label(ui.visuals().error_fg_color, error); }
+                if self.workbench.active() { ui.label("Wait for current storage jobs to finish before saving."); }
+                if self.excludes != self.original { ui.label("Save or discard exclusion edits before saving preferences."); }
+                ui.horizontal_wrapped(|ui| {
+                    if ui.add_enabled_ui(idle && !self.workbench.active() && self.excludes == self.original, |ui| crate::design::primary(ui, "Save changes")).inner.clicked() { choice = 1; }
+                    if ui.add_enabled(idle, egui::Button::new("Discard changes")).clicked() { choice = 2; }
+                    if ui.add_enabled(idle, egui::Button::new("Keep editing")).clicked()
+                        || (idle && ui.input(|i| i.key_pressed(egui::Key::Escape))) { choice = 3; }
+                });
+            });
+        match choice {
+            1 => {
+                self.error = None;
+                let mut catalog = self.catalog.clone();
+                catalog.settings = self.settings.clone();
+                self.save_catalog(catalog);
+                self.preference_exit_saving = self.legacy_permit.is_some();
+            }
+            2 => {
+                self.settings = self.catalog.settings.clone();
+                if let Some(action) = self.preference_exit.take() {
+                    self.finish_preference_exit(action);
+                }
+            }
+            3 => {
+                self.preference_exit = None;
+            }
+            _ => {}
+        }
+    }
+
     fn settings_actions(&mut self, ui: &mut egui::Ui) {
         let changed = self.settings != self.catalog.settings;
-        let action_only = matches!(self.navigation.settings(), 2 | 4 | 5);
-        if action_only && !changed {
+        if !changed {
             return;
         }
         let blocked = if self.legacy_permit.is_some() {
@@ -2769,11 +2847,9 @@ impl Gui {
                         ui.label(format!("Changed: {}", groups.join(", ")));
                     }
 
-                    if action_only {
-                        ui.small("These pending changes belong to your preference tabs. Actions on this tab take effect immediately.");
-                    } else {
-                        ui.small("Changes stay in this window until saved. Appearance previews immediately.");
-                    }
+                    ui.small(
+                        "Changes stay in this window until saved. Appearance previews immediately.",
+                    );
                     if let Some(reason) = blocked {
                         ui.label(reason);
                     }
@@ -2782,7 +2858,7 @@ impl Gui {
         ui.add_space(12.);
     }
 
-    fn settings_page(&mut self, ui: &mut egui::Ui) {
+    fn settings_header(&mut self, ui: &mut egui::Ui) {
         Self::heading(
             ui,
             "Settings",
@@ -2807,6 +2883,9 @@ impl Gui {
         });
         ui.separator();
         ui.add_space(12.);
+    }
+
+    fn settings_page(&mut self, ui: &mut egui::Ui) {
         if self.navigation.settings() == 5 {
             let idle =
                 !self.workbench.running() && self.legacy_permit.is_none() && self.wizard.is_none();
@@ -4142,6 +4221,22 @@ impl Gui {
         self.theme = Theme::new();
     }
     pub(crate) fn draw(&mut self, ctx: &egui::Context) {
+        if self.preference_exit_saving && self.legacy_permit.is_none() {
+            self.preference_exit_saving = false;
+            if self.settings == self.catalog.settings
+                && let Some(action) = self.preference_exit.take()
+            {
+                self.finish_preference_exit(action);
+            }
+        }
+        if self.quit
+            && self.navigation.page() == Page::Settings as usize
+            && self.settings != self.catalog.settings
+        {
+            self.quit = false;
+            self.request_preference_exit(PreferenceExit::Quit);
+        }
+
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::Num0)) {
             self.settings.text_scale = 1.;
         }
@@ -4180,7 +4275,8 @@ impl Gui {
             ctx.request_repaint_after(Duration::from_millis(100));
             return;
         }
-        let modal = self.support_report.is_some()
+        let modal = self.preference_exit.is_some()
+            || self.support_report.is_some()
             || self.recovery_bundle.is_some()
             || (self.backup_review.is_some() || self.computer_recovery.is_some())
             || self.support_pending.is_some()
@@ -4250,15 +4346,14 @@ impl Gui {
                                                 .clicked()
                                                     && !selected
                                                 {
-                                                    let mut c = self.catalog.clone();
-                                                    c.active = p.id;
-                                                    self.save_catalog(c);
-                                                    self.navigation.go(Page::Overview);
+                                                    self.request_preference_exit(
+                                                        PreferenceExit::Provider(p.id),
+                                                    );
                                                 }
                                             }
                                         });
                                     if nav(ui, "Add storage", Icon::Add, false).clicked() {
-                                        self.new_provider();
+                                        self.request_preference_exit(PreferenceExit::AddStorage);
                                     }
                                 },
                             );
@@ -4285,7 +4380,7 @@ impl Gui {
                                     )
                                     .clicked()
                                     {
-                                        self.navigation.go(page);
+                                        self.request_preference_exit(PreferenceExit::Page(page));
                                     }
                                 }
                             });
@@ -4302,7 +4397,7 @@ impl Gui {
                             )
                             .clicked()
                             {
-                                self.navigation.go(Page::Activity);
+                                self.request_preference_exit(PreferenceExit::Page(Page::Activity));
                             }
                             if nav(ui, "Settings", Icon::Settings, self.navigation.page() == 6)
                                 .clicked()
@@ -4317,11 +4412,17 @@ impl Gui {
                             )
                             .clicked()
                             {
-                                self.navigation.go(Page::Guide);
+                                self.request_preference_exit(PreferenceExit::Page(Page::Guide));
                             }
                         });
-                        if nav(ui, "Quit Vaultbox", Icon::Quit, false).clicked() {
-                            self.quit = true;
+                        if ui
+                            .add_enabled_ui(!modal, |ui| {
+                                nav(ui, "Quit Vaultbox", Icon::Quit, false)
+                            })
+                            .inner
+                            .clicked()
+                        {
+                            self.request_preference_exit(PreferenceExit::Quit);
                         }
                         if ui
                             .add_enabled(
@@ -4369,7 +4470,7 @@ impl Gui {
                             self.show_output = !self.show_output;
                         }
                         if self.workbench.active() && ui.small_button("View activity").clicked() {
-                            self.navigation.go(Page::Activity);
+                            self.request_preference_exit(PreferenceExit::Page(Page::Activity));
                         }
                         if self.workbench.waiting_for_cloud_unlock()
                             && ui.small_button("Unlock cloud credentials")
@@ -4421,11 +4522,14 @@ impl Gui {
             )
             .show(ctx, |ui| {
                 if self.navigation.page() == 6 {
-                    ui.add_enabled_ui(!modal, |ui| self.settings_actions(ui));
+                    ui.add_enabled_ui(!modal, |ui| {
+                        self.settings_actions(ui);
+                        self.settings_header(ui);
+                    });
                 }
                 let content_width = ui.available_width();
                 egui::ScrollArea::vertical()
-                    .id_salt(("main-scroll", self.navigation.page(), &self.catalog.active))
+                    .id_salt(("main-scroll", self.navigation.page(), if self.navigation.page() == Page::Settings as usize { self.navigation.settings() } else { 0 }, &self.catalog.active))
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         ui.set_width(content_width);
@@ -4551,6 +4655,7 @@ impl Gui {
         }
         self.modals(ctx);
         self.wizard_ui(ctx);
+        self.preference_exit_dialog(ctx);
         ctx.request_repaint_after(Duration::from_millis(if self.legacy_permit.is_some() {
             80
         } else {

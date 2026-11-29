@@ -489,7 +489,7 @@ fn settings_changes_remain_reviewable_across_tabs_and_discard_restores_preview()
         |root| {
             let mut h = Harness::new(root, egui::vec2(780., 600.));
             h.app.navigation.go(Page::Settings);
-            h.wait_for("Preferences saved");
+            h.wait_for("Storage display");
             h.app.settings.binary_units = !h.app.catalog.settings.binary_units;
             h.app.settings.background_opacity = 0.8;
             h.wait_for("Unsaved preferences");
@@ -506,7 +506,7 @@ fn settings_changes_remain_reviewable_across_tabs_and_discard_restores_preview()
             let labels = Harness::labels(&h.frame(vec![]));
             assert!(!labels.iter().any(|label| label == "Save settings"));
             h.click("General");
-            h.wait_for("Preferences saved");
+            h.wait_for("Storage display");
             assert_eq!(h.app.settings, h.app.catalog.settings);
             h.app.settings.notifications = !h.app.catalog.settings.notifications;
             h.app.excludes.push_str("unsaved-pattern\n");
@@ -1694,6 +1694,143 @@ fn security_cards_explain_check_scope_and_open_specific_details() {
             h.size = egui::vec2(680., 1000.);
             h.click("Manage storage accounts");
             assert_eq!(h.app.navigation.page(), Page::Providers as usize);
+        },
+    );
+}
+
+#[test]
+fn switching_settings_tabs_keeps_clean_and_dirty_navigation_stable() {
+    isolated(
+        "gui::workflow_tests::switching_settings_tabs_keeps_clean_and_dirty_navigation_stable",
+        |root| {
+            for size in [egui::vec2(780., 600.), egui::vec2(1440., 1000.)] {
+                let mut h = Harness::new(root, size);
+                h.app.navigation.preferences(Preferences::General);
+                for dirty in [false, true] {
+                    if dirty {
+                        h.app.settings.binary_units = !h.app.catalog.settings.binary_units;
+                    }
+                    let mut baseline: Option<f32> = None;
+                    for tab in [
+                        "General",
+                        "Appearance",
+                        "Background",
+                        "Notifications",
+                        "Credentials",
+                        "About",
+                        "General",
+                    ] {
+                        h.click(tab);
+                        for _ in 0..3 {
+                            h.frame(vec![]);
+                        }
+                        let output = h.frame(vec![]);
+                        let labels = Harness::labels(&output);
+                        assert!(
+                            !labels.iter().any(|label| label == "Preferences saved"),
+                            "Clean status must not occupy space merely because a tab contains preferences"
+                        );
+                        assert_eq!(labels.iter().any(|label| label == "Save settings"), dirty);
+                        assert_eq!(
+                            labels.iter().any(|label| label == "Unsaved preferences"),
+                            dirty
+                        );
+                        let y = output
+                            .shapes
+                            .iter()
+                            .find_map(|shape| match &shape.shape {
+                                egui::epaint::Shape::Text(text)
+                                    if text.galley.text() == "General" =>
+                                {
+                                    Some(text.pos.y)
+                                }
+                                _ => None,
+                            })
+                            .expect("Settings tabs visible");
+                        if let Some(previous) = baseline {
+                            assert!(
+                                (y - previous).abs() < 0.1,
+                                "Tab {tab} moved navigation from {previous} to {y} at {size:?}, dirty={dirty}"
+                            );
+                        } else {
+                            baseline = Some(y);
+                        }
+                        assert_eq!(
+                            h.app.settings.binary_units != h.app.catalog.settings.binary_units,
+                            dirty
+                        );
+                    }
+                }
+            }
+        },
+    );
+}
+
+#[test]
+fn unsaved_preferences_require_a_decision_before_leaving_settings() {
+    isolated(
+        "gui::workflow_tests::unsaved_preferences_require_a_decision_before_leaving_settings",
+        |root| {
+            let mut h = Harness::new(root, egui::vec2(1100., 900.));
+            h.app.navigation.preferences(Preferences::General);
+            let saved = h.app.catalog.settings.clone();
+            h.app.settings.binary_units = !saved.binary_units;
+            h.click("Activity");
+            h.wait_for("Save your preference changes?");
+            assert_eq!(h.app.navigation.page(), Page::Settings as usize);
+            h.click("Keep editing");
+            assert!(h.app.preference_exit.is_none());
+            assert_ne!(h.app.settings, saved);
+            h.click("Activity");
+            h.wait_for("Save your preference changes?");
+            // Choose the dialog's button, not the disabled save strip underneath.
+            for _ in 0..3 {
+                h.frame(vec![]);
+            }
+            let output = h.frame(vec![]);
+            let position = output
+                .shapes
+                .iter()
+                .rev()
+                .find_map(|shape| match &shape.shape {
+                    egui::epaint::Shape::Text(text) if text.galley.text() == "Discard changes" => {
+                        Some(text.pos + text.galley.size() * 0.5)
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            for pressed in [true, false] {
+                h.frame(vec![
+                    egui::Event::PointerMoved(position),
+                    egui::Event::PointerButton {
+                        pos: position,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ]);
+            }
+            assert_eq!(h.app.settings, saved);
+            assert_eq!(h.app.navigation.page(), Page::Activity as usize);
+            h.click("Settings");
+            h.app.settings.binary_units = !saved.binary_units;
+            h.click("Activity");
+            h.wait_for("Save your preference changes?");
+            h.click("Save changes");
+            let deadline = Instant::now() + Duration::from_secs(8);
+            while h.app.navigation.page() != Page::Activity as usize {
+                h.frame(vec![]);
+                assert!(
+                    Instant::now() < deadline,
+                    "Save did not complete: {:?}",
+                    h.app.error
+                );
+                thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(h.app.settings, h.app.catalog.settings);
+            assert_ne!(h.app.catalog.settings.binary_units, saved.binary_units);
+            let persisted = Catalog::load(&h.app.path, h.app.c.clone()).unwrap().0;
+            assert_eq!(persisted.settings, h.app.settings);
         },
     );
 }
