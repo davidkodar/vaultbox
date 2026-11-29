@@ -199,6 +199,34 @@ normal confirmation and administrator password prompt. Native `firefox` is neede
 to open a recovered separate profile through Vaultbox. Staged file recovery and
 reviewed file application do not require these optional launch helpers.
 
+## OmaStore
+
+Open [Vaultbox in OmaStore](omastore://davidkodar/vaultbox), or search for
+**Vaultbox** after refreshing the store catalog. To index it directly:
+
+```sh
+omastore index davidkodar/vaultbox
+omastore install davidkodar/vaultbox
+```
+
+OmaStore installs the verified x86_64 release into your home directory and creates
+its own launcher. It does not run the archive installer or enable Vaultbox's
+optional background worker, backup schedules or storage mounts. Configure those
+inside Vaultbox after installation. Keep one installation method active to avoid
+conflicting launchers or an older `~/.local/bin/vaultbox` shadowing the store copy.
+
+Runtime tools are still required, including rclone 1.76.0+ and restic. Check
+`omastore deps davidkodar/vaultbox` and Vaultbox's tool checks before connecting
+storage. See the Arch instructions below if your distribution still ships an older
+rclone. The store selects the Vaultbox asset explicitly, not the optional rclone
+bridge package shipped alongside it.
+
+The current release has checksums but no GitHub Actions build-provenance
+attestation, so it does not meet OmaStore's optional require-provenance policy.
+ARM builds are not currently provided. GitHub marks 0.3.0 as a regular release
+so OmaStore can discover it; Vaultbox's documented early-product limitations
+still apply.
+
 ## Arch Linux, Omarchy and CachyOS
 
 Vaultbox provides a native pacman package recipe in `packaging/arch/PKGBUILD`.

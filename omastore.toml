@@ -1,0 +1,18 @@
+kind = "app"
+name = "Vaultbox"
+summary = "Manage cloud storage, encrypted backups and guided computer-settings recovery in one native Linux app."
+categories = ["Utility", "Archiving"]
+icon = "packaging/vaultbox.svg"
+screenshots = [
+  "docs/images/01-overview.png",
+  "docs/images/02-files.png",
+  "docs/images/03-backups.png",
+  "docs/images/04-activity.png",
+  "docs/images/05-connect.png",
+  "docs/images/06-credentials.png",
+]
+
+# Select Vaultbox explicitly: the release also contains a rclone bridge package.
+[linux.x86_64]
+asset = "vaultbox-{version}-*-x86_64.pkg.tar.zst"
+exec = "usr/bin/vaultbox"
