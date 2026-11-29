@@ -162,7 +162,7 @@ configuration or credentials:
 
 ```sh
 cargo build --release --locked
-python3 bin/package-release.py --version 0.3.2 --arch x86_64
+python3 bin/package-release.py --version 0.3.3 --arch x86_64
 ```
 
 Use the exact version reported by `target/release/vaultbox --version`, built from
@@ -218,12 +218,12 @@ conflicting launchers or an older `~/.local/bin/vaultbox` shadowing the store co
 Runtime tools are still required, including rclone 1.76.0+ and restic. Check
 `omastore deps davidkodar/vaultbox` and Vaultbox's tool checks before connecting
 storage. See the Arch instructions below if your distribution still ships an older
-rclone. The store selects the Vaultbox asset explicitly, not the optional rclone
-bridge package shipped alongside it.
+rclone. The store selects the Vaultbox asset explicitly.
 
-The current release has checksums but no GitHub Actions build-provenance
-attestation, so it does not meet OmaStore's optional require-provenance policy.
-ARM builds are not currently provided. GitHub marks 0.3.2 as a regular release
+The 0.3.3 release has checksums and GitHub Actions build-provenance attestations
+for both its Arch package and portable archive. Verify downloaded artifacts with
+`gh attestation verify <artifact> --repo davidkodar/vaultbox`.
+ARM builds are not currently provided. GitHub marks 0.3.3 as a regular release
 so OmaStore can discover it; Vaultbox's documented early-product limitations
 still apply.
 
@@ -236,10 +236,11 @@ create accounts, modify user configuration or enable background services.
 
 The Arch package requires **rclone 1.76.0 or newer**. Update Omarchy with
 `omarchy update` (other Arch installations use their normal full-system update).
-If your repository still supplies an older rclone, the 0.3.2 release includes an
+If your repository still supplies an older rclone, the
+[0.3.2 release](https://github.com/davidkodar/vaultbox/releases/tag/v0.3.2) includes an
 optional `rclone-1.76.0-0.1-x86_64.pkg.tar.zst` bridge package, containing the
 unmodified official upstream executable, documentation and MIT license. Download
-it from the same release, verify it against `SHA256SUMS`, then install it with
+it from that 0.3.2 release, verify it against its `SHA256SUMS`, then install it with
 `sudo pacman -U ./rclone-1.76.0-0.1-x86_64.pkg.tar.zst` before installing Vaultbox.
 It uses the normal package name and a lower package revision, so a future official
 `1.76.0-1` or newer package replaces it during normal updates. It does not alter
@@ -261,7 +262,7 @@ then install with pacman:
 
 ```sh
 sha256sum --check --ignore-missing SHA256SUMS
-sudo pacman -U ./vaultbox-0.3.2-1-x86_64.pkg.tar.zst
+sudo pacman -U ./vaultbox-0.3.3-1-x86_64.pkg.tar.zst
 ```
 
 The initial package is built and checked on x86_64 Arch/Omarchy. It targets current
