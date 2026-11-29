@@ -1115,11 +1115,11 @@ fn cloud_protection_setup_preserves_the_selected_connection() {
             h.click("Back to connection");
             assert_eq!(h.app.wizard.as_ref().unwrap().remote, "my-google-drive");
             h.click("Set up protection");
-            h.click("Credential-store recovery passphrase");
+            h.click("Enter your credential-store passphrase");
             h.frame(vec![egui::Event::Text(
                 "fixture recovery phrase only".into(),
             )]);
-            h.click("Repeat your recovery passphrase");
+            h.click("Enter the same passphrase again");
             h.frame(vec![egui::Event::Text(
                 "fixture recovery phrase only".into(),
             )]);
@@ -1145,11 +1145,11 @@ fn cloud_protection_setup_preserves_the_selected_connection() {
             assert!(!crate::cloud_store::unlocked());
             assert!(h.app.wizard.is_some());
             // Retry with explicit session-only access; passwords are cleared after submission.
-            h.click("Credential-store recovery passphrase");
+            h.click("Enter your credential-store passphrase");
             h.frame(vec![egui::Event::Text(
                 "fixture recovery phrase only".into(),
             )]);
-            h.click("Repeat your recovery passphrase");
+            h.click("Enter the same passphrase again");
             h.frame(vec![egui::Event::Text(
                 "fixture recovery phrase only".into(),
             )]);
