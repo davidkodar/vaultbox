@@ -156,6 +156,12 @@ Inline remote overrides are rejected where transport policy cannot be inspected.
 Existing independently managed mounts are not intercepted; inspect and restart
 those deliberately after correcting their configuration.
 
+Imported connections are checked through their named wrapper and composite
+upstreams, including environment-defined accounts. Vaultbox rejects per-remote
+`global`/`override` options that disable certificate checks or permit HTTPS
+downgrades. Inline backend overrides and composite quoting that cannot be safely
+inspected are rejected; use simple named upstream connections instead.
+
 The reviewed rclone baseline is **1.76.0**. Diagnostics warn for older/unrecognized
 versions; HTTPS WebDAV and the redirect-sensitive Swift, NetStorage, Seafile and
 Ulozto backends require that baseline before new operations. Vaultbox disables

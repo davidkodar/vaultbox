@@ -37,6 +37,37 @@ pub enum Settings {
     About,
     Credentials,
 }
+/// Every page-changing intent, including commands from the resident tray.
+pub enum Route {
+    Page(Page),
+    Backup(Backup),
+    Focus(Focus),
+    Preferences(Settings),
+    Open(String),
+}
+impl Route {
+    pub fn leaves_preferences(&self) -> bool {
+        match self {
+            Self::Page(Page::Settings) | Self::Preferences(_) => false,
+            Self::Open(name) => matches!(
+                name.as_str(),
+                "backups"
+                    | "restore"
+                    | "plans"
+                    | "maintenance"
+                    | "files"
+                    | "security"
+                    | "providers"
+                    | "activity"
+                    | "jobs"
+                    | "getting-started"
+                    | "edit-provider"
+                    | "add-provider"
+            ),
+            _ => true,
+        }
+    }
+}
 pub struct Navigation {
     settings: Settings,
     page: Page,
@@ -54,6 +85,16 @@ impl Default for Navigation {
     }
 }
 impl Navigation {
+    pub fn apply(&mut self, route: Route) {
+        match route {
+            Route::Page(page) => self.go(page),
+            Route::Backup(section) => self.backups(section),
+            Route::Focus(focus) => self.focus(focus),
+            Route::Preferences(section) => self.preferences(section),
+            Route::Open(name) => self.open(&name),
+        }
+    }
+
     pub fn settings(&self) -> usize {
         self.settings as usize
     }

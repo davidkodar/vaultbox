@@ -1,4 +1,6 @@
 //! Reviewed storage workflows and their rendering surfaces.
+mod destination;
+mod plan_editor;
 #[cfg(test)]
 use crate::{job_runtime::Message, jobs::Journal};
 
@@ -410,6 +412,8 @@ pub struct Workbench {
     file_picker: crate::file_picker::Picker,
     destination_picker: crate::file_picker::Picker,
     destination_target: Option<(Profile, Task)>,
+    destination_pending: Option<(Profile, Task, PathBuf, String)>,
+    destination_inspection: crate::inspection::Cache<PathBuf, Result<(), String>>,
     destination: String,
     review: Option<Review>,
     recovery_apply: Option<(Profile, crate::recovery_ui::Wizard)>,
@@ -433,6 +437,9 @@ pub struct Workbench {
     plan_remove: Option<crate::plans::Plan>,
     plan_folders: String,
     source_capture: Option<SourceCapture>,
+    file_inspection: crate::inspection::Files,
+    exclude_inspection: crate::inspection::Text,
+    plan_excludes_pending: Option<(String, PathBuf)>,
     retention_confirmation: String,
     notifications: bool,
     scheduling_paused: bool,
@@ -466,6 +473,9 @@ impl Workbench {
             plan_remove: None,
             plan_folders: String::new(),
             source_capture: None,
+            file_inspection: crate::inspection::files(),
+            exclude_inspection: crate::inspection::text(),
+            plan_excludes_pending: None,
             retention_confirmation: String::new(),
             runtime,
             path: path.clone(),
@@ -476,6 +486,11 @@ impl Workbench {
             file_picker: Default::default(),
             destination_picker: Default::default(),
             destination_target: None,
+            destination_pending: None,
+            destination_inspection: crate::inspection::Cache::new(
+                std::time::Duration::from_secs(60),
+                |path: PathBuf| destination::validate(&path).map_err(|e| format!("{e:#}")),
+            ),
             destination: String::new(),
             review: None,
             recovery_apply: None,
@@ -851,7 +866,12 @@ impl Workbench {
         let repo = &p.config.repository;
         let unlocked = self.credentials.unlocked(repo);
         let remembered = self.credentials.remembered(repo);
-        let file = p.config.password_file.as_ref().is_some_and(|p| p.is_file());
+        let file_state = p
+            .config
+            .password_file
+            .as_ref()
+            .and_then(|path| self.file_inspection.get(path.clone(), ui.ctx()).copied());
+        let file = file_state == Some(true);
         ui.horizontal_wrapped(|ui| {
             ui.strong("Encrypted backups · restic");
             ui.label(if unlocked {
@@ -862,6 +882,8 @@ impl Workbench {
                 "Desktop keyring configured"
             } else if file {
                 "Password file configured"
+            } else if p.config.password_file.is_some() && file_state.is_none() {
+                "Checking password file…"
             } else {
                 "Password required"
             });
@@ -917,9 +939,10 @@ impl Workbench {
             ui.small("Encryption describes the restic format, not a completed integrity check. Restoring creates decrypted local files.");
             ui.hyperlink_to("Restic encryption specification", "https://restic.readthedocs.io/en/stable/100_references.html");
             if let Some(path) = &p.config.password_file {
-                if !path.is_file() {
+                if file_state == Some(false) {
                     ui.colored_label(ui.visuals().warn_fg_color, format!("Configured password file is missing: {}. Session or keyring unlock can be used instead.", path.display()));
-                } else { ui.label("A password file stores the password on disk. Vaultbox checks ownership, private permissions (0600), file type and contents before use. Unsafe files are rejected without changing them."); }
+                } else if file_state.is_none() { ui.label("Checking password file availability…"); }
+                else { ui.label("A password file stores the password on disk. Vaultbox checks ownership, private permissions (0600), file type and contents before use. Unsafe files are rejected without changing them."); }
             }
             let access = self.runtime.jobs().iter().rev().find(|j| j.config.repository == *repo && j.task.needs_password() && j.state == State::Succeeded);
             ui.label(match access {
@@ -1024,9 +1047,28 @@ impl Workbench {
         if job.automatic && matches!(job.task, Task::Backup { .. }) && self.scheduling_paused {
             return Some("Automatic backup waiting — scheduling is paused");
         }
+        if job.task.needs_password()
+            && !self.credentials.available(&job.config.repository)
+            && job
+                .config
+                .password_file
+                .as_ref()
+                .is_some_and(|path| self.file_inspection.peek(path).is_none())
+        {
+            return Some("Checking backup password file…");
+        }
         if job.automatic
             && job.task.needs_password()
-            && crate::repository_access::needs_prompt(&job.config, &self.credentials)
+            && crate::repository_access::needs_prompt_with_file(
+                &job.config,
+                &self.credentials,
+                job.config
+                    .password_file
+                    .as_ref()
+                    .and_then(|path| self.file_inspection.peek(path))
+                    .copied()
+                    .unwrap_or(false),
+            )
         {
             return Some(
                 "Automatic backup waiting — choose Unlock backups to restore password access",
@@ -1331,63 +1373,6 @@ impl Workbench {
         );
         self.runtime_error();
     }
-    fn apply_destination_pick(
-        &mut self,
-        profile: &Profile,
-        task: &Task,
-        parent: PathBuf,
-    ) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            parent.is_absolute() && parent.is_dir(),
-            "Choose an existing local parent folder"
-        );
-        let restore = matches!(task, Task::Restore { .. });
-        let name = match task {
-            Task::Restore { snapshot, .. } => {
-                anyhow::ensure!(
-                    profile.id == self.browser.provider
-                        && self.browser.config.as_ref() == Some(&profile.config)
-                        && snapshot == &self.browser.backup.view().snapshot,
-                    "The provider or snapshot changed. Choose the destination again"
-                );
-                format!("restored-{}", snapshot.chars().take(8).collect::<String>())
-            }
-            Task::Download { path, .. } => {
-                anyhow::ensure!(
-                    self.compose
-                        .as_ref()
-                        .is_some_and(|(p, current)| p.id == profile.id
-                            && p.config == profile.config
-                            && current == task),
-                    "The download form changed. Choose the destination again"
-                );
-                path.rsplit('/').next().unwrap_or("").into()
-            }
-            _ => anyhow::bail!("Unsupported destination selection"),
-        };
-        anyhow::ensure!(
-            !name.is_empty() && name != "." && name != ".." && !name.contains('/'),
-            "Invalid destination name"
-        );
-        let destination = parent.join(name);
-        match std::fs::symlink_metadata(&destination) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-            Ok(_) => anyhow::bail!(
-                "The proposed destination already exists. Enter a different new destination path"
-            ),
-        }
-        let destination = destination.into_os_string().into_string().map_err(|_| {
-            anyhow::anyhow!("The destination path must be valid UTF-8 for this editor")
-        })?;
-        if restore {
-            self.destination = destination;
-        } else {
-            self.input = destination;
-        }
-        Ok(())
-    }
-
     pub fn advance(
         &mut self,
         ctx: &egui::Context,
@@ -1400,6 +1385,16 @@ impl Workbench {
     }
 
     pub fn tick(&mut self, ctx: &egui::Context, paused: bool) {
+        let files: Vec<_> = self
+            .runtime
+            .jobs()
+            .iter()
+            .filter(|job| job.state == State::Queued && job.task.needs_password())
+            .filter_map(|job| job.config.password_file.clone())
+            .collect();
+        for path in files {
+            self.file_inspection.get(path, ctx);
+        }
         self.credentials.expire();
         if let Some(rx) = &self.credential_task {
             match rx.try_recv() {
@@ -1421,10 +1416,19 @@ impl Workbench {
             let target = self.destination_target.take();
             match result {
                 Ok(Some(parent)) => {
-                    if let Some((profile, task)) = target
-                        && let Err(error) = self.apply_destination_pick(&profile, &task, parent)
-                    {
-                        self.error = Some(error.to_string());
+                    if let Some((profile, task)) = target {
+                        match self.destination_candidate(&profile, &task, parent) {
+                            Ok(path) => {
+                                self.destination_inspection.invalidate();
+                                let expected = if matches!(task, Task::Restore { .. }) {
+                                    self.destination.clone()
+                                } else {
+                                    self.input.clone()
+                                };
+                                self.destination_pending = Some((profile, task, path, expected));
+                            }
+                            Err(error) => self.error = Some(error.to_string()),
+                        }
                     }
                 }
                 Ok(None) => {}
@@ -1432,6 +1436,7 @@ impl Workbench {
             }
         }
 
+        self.poll_destination(ctx);
         if let Some(result) = self.file_picker.poll() {
             match result {
                 Ok(Some(path)) if matches!(self.compose, Some((_, Task::Upload { .. }))) => {
@@ -1621,7 +1626,16 @@ impl Workbench {
         {
             let job = &self.runtime.jobs()[index];
             let prompt = job.task.needs_password()
-                && crate::repository_access::needs_prompt(&job.config, &self.credentials);
+                && crate::repository_access::needs_prompt_with_file(
+                    &job.config,
+                    &self.credentials,
+                    job.config
+                        .password_file
+                        .as_ref()
+                        .and_then(|path| self.file_inspection.peek(path))
+                        .copied()
+                        .unwrap_or(false),
+                );
             if prompt {
                 self.password_job = Some(job.id.clone());
             } else {
@@ -3994,116 +4008,7 @@ wait_for_network: true, conditions: Default::default(),
                 None => self.recovery_apply = Some((profile, wizard)),
             }
         }
-        if let Some(mut plan) = self.plan_edit.take() {
-            let mut keep = true;
-            if let Some(rx) = &self.source_capture {
-                match rx.try_recv() {
-                    Ok((folders, result)) => {
-                        self.source_capture = None;
-                        let current: Vec<PathBuf> = self
-                            .plan_folders
-                            .split('\n')
-                            .filter(|s| !s.is_empty())
-                            .map(PathBuf::from)
-                            .collect();
-                        if current != folders {
-                            self.error = Some("Folders changed during detection. Remember the connected drives again.".into());
-                        } else {
-                            match result {
-                                Ok(guards) => plan.source_mounts = Some(guards),
-                                Err(error) => self.error = Some(error),
-                            }
-                        }
-                    }
-                    Err(mpsc::TryRecvError::Disconnected) => {
-                        self.source_capture = None;
-                        self.error = Some("Source-drive detection stopped. Try again.".into());
-                    }
-                    Err(mpsc::TryRecvError::Empty) => {
-                        ctx.request_repaint_after(std::time::Duration::from_millis(100));
-                    }
-                }
-            }
-            crate::dialog::window(ctx, if self.plan_new && plan.computer.is_some() {"Create computer backup plan"} else if self.plan_new {"Create plan from existing backup"} else {"Edit backup plan"}).default_width(560.).max_height(ctx.available_rect().height() * 0.85).show(ctx,|ui| {
-                ui.label("Use the existing repository; saved snapshots are kept. No retention deletion runs automatically.");
-                if let Some(recipe) = &mut plan.computer {
-                    ui.strong("Recurring computer setup");
-                    ui.label("Every run refreshes the app inventory and shell files before backing up these folders. No application is closed automatically. Fresh kits remain locally for inspection.");
-                    ui.collapsing("Reviewed computer-backup exclusions", |ui| {
-                        for pattern in &recipe.extra_excludes { ui.label(pattern); }
-                        ui.monospace(&recipe.expected_excludes);
-                        if ui.button("Review current exclusion file for this plan").clicked() { match std::fs::read_to_string(&plan.config.excludes) { Ok(text) => recipe.expected_excludes = text, Err(e) => self.error = Some(e.to_string()) } }
-                        ui.small("Review the displayed rules before saving. Changes apply to future runs only.");
-                    });
-                }
-                ui.label("Plan name");ui.text_edit_singleline(&mut plan.name);
-                ui.label("Source folders — one absolute path per line");ui.add(egui::TextEdit::multiline(&mut self.plan_folders).desired_rows(3).desired_width(f32::INFINITY));
-                ui.separator();
-                ui.strong("Source-drive protection");
-                ui.small("Connect ALL intended source drives before remembering them. Vaultbox cannot tell whether an empty mount folder is intentional during setup. Only UUID-backed local filesystems are supported.");
-                if let Some(guards) = &plan.source_mounts {
-                    egui::ScrollArea::vertical().id_salt("source-drives").max_height(90.).show(ui, |ui| {
-                        for guard in guards { ui.label(format!("{} · Mounted at {} · UUID {}", guard.folder.display(), guard.target.display(), guard.uuid)); }
-                    });
-                } else { ui.label("Not configured — folders are checked for access only."); }
-                if ui.add_enabled(self.source_capture.is_none(), egui::Button::new("Remember connected source drives")).clicked() {
-                    let folders: Vec<PathBuf> = self.plan_folders.split('\n').filter(|s| !s.is_empty()).map(PathBuf::from).collect();
-                    let (tx, rx) = mpsc::channel(); self.source_capture = Some(rx);
-                    let repaint = ctx.clone();
-                    std::thread::spawn(move || { let result = crate::source_mounts::capture(&folders).map_err(|e| format!("{e:#}")); let _ = tx.send((folders, result)); repaint.request_repaint(); });
-                }
-                if self.source_capture.is_some() { ui.label("Detecting source filesystems…"); }
-                if plan.source_mounts.is_some() && ui.add_enabled(self.source_capture.is_none(), egui::Button::new("Remove drive protection")).clicked() { plan.source_mounts = None; }
-                ui.small("Review the detected filesystems, then Save plan. Already queued jobs retain their original protection.");
-                ui.separator();
-                let credentials=plan.config.password_file.as_ref().is_some_and(|p|p.is_file()) || self.credentials.remembered(&plan.config.repository);
-                ui.add_enabled(credentials || plan.enabled,egui::Checkbox::new(&mut plan.enabled,"Enable scheduled backups"));
-                ui.checkbox(&mut plan.wait_for_network, "Wait for a network connection before automatic remote backups");
-                ui.collapsing("Laptop and bandwidth preferences", |ui| {
-                    ui.checkbox(&mut plan.conditions.ac_only, "Start automatic backups only on AC power");
-                    ui.checkbox(&mut plan.conditions.avoid_metered, "Wait for an unmetered connection for automatic remote backups");
-                    ui.small("Unknown readings wait. Metered detection requires NetworkManager/nmcli. These checks apply before starting; an ongoing backup is not cancelled when power or network changes.");
-                    ui.horizontal_wrapped(|ui| { ui.label("Upload KiB/s"); ui.add(egui::DragValue::new(&mut plan.conditions.upload_kib).range(0..=1_000_000)); ui.label("Download KiB/s"); ui.add(egui::DragValue::new(&mut plan.conditions.download_kib).range(0..=1_000_000)); });
-                    ui.small("0 means unlimited. Limits apply to this plan's restic backups, including manual Run anyway. Local filesystem traffic may not be throttled by the backend.");
-                });
-                ui.small("Manual Run now and local repositories remain available. No external connectivity probe is sent. Turn this off for loopback services or unusual network setups.");
-                if !credentials{ui.small("Remember a validated password in the desktop keyring, or configure a private password file, before enabling unattended backups.");}
-                ui.horizontal(|ui|{ui.label("Every");ui.add(egui::DragValue::new(&mut plan.interval_hours).range(1..=8760).suffix(" hours"));});
-                ui.label("Retention policy — preview and review are required before deleting snapshots");
-                ui.horizontal_wrapped(|ui|{for (label,value) in [("Latest",&mut plan.retention.last),("Daily",&mut plan.retention.daily),("Weekly",&mut plan.retention.weekly),("Monthly",&mut plan.retention.monthly)]{ui.label(label);ui.add(egui::DragValue::new(value).range(0..=10000));}});
-                ui.small("Changing folders preserves this plan's snapshot tag. Retention previews include its earlier backups. Already queued jobs keep their original settings.");
-                if ui.add_enabled(self.source_capture.is_none(), egui::Button::new("Save plan")).clicked(){
-                    plan.folders=self.plan_folders.split('\n').filter(|s|!s.is_empty()).map(PathBuf::from).collect();
-                    match plan_folder_text(&plan.folders).and_then(|_|plan.validate()){Err(e)=>self.error=Some(e.to_string()),Ok(())=>{
-                        let mut next=self.plans.clone();
-                        if let Some(old)=next.items.iter_mut().find(|p|p.id==plan.id){
-                            if plan.interval_hours!=old.interval_hours || (plan.enabled && !old.enabled){plan.advance(history::now());}
-                            *old=plan.clone();if self.commit_plans(next,"Update backup plan",&plan){keep=false;}
-                        }else if self.plan_new {
-                            if plan.folders.iter().all(|path| path.is_dir()) {
-                                plan.advance(history::now()); next.items.push(plan.clone());
-                                if self.commit_plans(next,"Create backup plan",&plan){keep=false;self.plan_new=false;}
-                            } else {self.error=Some("Some snapshot source folders do not exist on this computer. Review the paths before saving this plan.".into());}
-                        }else{self.error=Some("Plan no longer exists".into());}
-                    }}
-                }
-                if ui.button("Cancel").clicked(){keep=false;}
-            });
-            if keep {
-                self.plan_edit = Some(plan);
-            } else {
-                self.source_capture = None;
-            }
-        }
-        if let Some(plan) = self.plan_remove.clone() {
-            crate::dialog::window(ctx, "Remove backup plan?").show(ctx,|ui|{
-                ui.strong(&plan.name);ui.label("Remove this schedule and its saved policy. Existing snapshots, restored files and activity history are kept.");
-                let pending=self.runtime.jobs().iter().any(|j|j.state.unfinished() && matches!(&j.task,Task::Backup{tag:Some(tag),..} if *tag==plan.tag()));
-                if pending{ui.label("Finish or cancel this plan's queued and running backups before removing it.");}
-                if ui.add_enabled(!pending,egui::Button::new("Remove plan")).clicked(){let mut next=self.plans.clone();next.items.retain(|p|p.id!=plan.id);if self.commit_plans(next,"Remove backup plan",&plan){self.plan_remove=None;}}
-                if ui.button("Keep plan").clicked(){self.plan_remove=None;}
-            });
-        }
+        self.plan_dialogs(ctx);
         if let Some(error) = self.error.clone() {
             crate::dialog::window(ctx, "Storage job needs attention")
                 .default_width(560.)

@@ -85,11 +85,23 @@ impl Access {
 }
 
 pub fn needs_prompt(config: &Config, credentials: &Credentials) -> bool {
-    !credentials.available(&config.repository)
-        && !config
+    needs_prompt_with_file(
+        config,
+        credentials,
+        config
             .password_file
             .as_ref()
-            .is_some_and(|path| path.is_file())
+            .is_some_and(|path| path.is_file()),
+    )
+}
+/// UI callers pass background-inspected file availability; never probe disk here.
+pub fn needs_prompt_with_file(
+    config: &Config,
+    credentials: &Credentials,
+    file_available: bool,
+) -> bool {
+    !credentials.available(&config.repository)
+        && !file_available
         && [
             "RESTIC_PASSWORD",
             "RESTIC_PASSWORD_FILE",

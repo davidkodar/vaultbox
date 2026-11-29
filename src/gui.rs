@@ -1,4 +1,7 @@
-use crate::navigation::{Backup, Focus, Navigation, Page, Settings as Preferences};
+mod inspections;
+mod preferences;
+mod settings;
+use crate::navigation::{Backup, Focus, Navigation, Page, Route, Settings as Preferences};
 use crate::status::{Status, status};
 use crate::{
     history::{self, Entry},
@@ -555,10 +558,18 @@ pub(crate) struct Gui {
     logs: VecDeque<String>,
     entries: Vec<Entry>,
     history_path: PathBuf,
+    history_inspection: crate::inspection::Cache<PathBuf, Result<Vec<Entry>, String>>,
+    history_loading: bool,
+    exclude_inspection: crate::inspection::Text,
+    excludes_loading: bool,
+    file_inspection: crate::inspection::Files,
+    access_pending: Option<(Config, Action)>,
     history_all: bool,
     history_filter: usize,
     history_source: usize,
     file_managers: Vec<vaultbox::file_manager::DesktopApp>,
+    file_manager_inspection: crate::inspection::Cache<(), Vec<vaultbox::file_manager::DesktopApp>>,
+    file_managers_loading: bool,
     wizard: Option<crate::onboarding::Wizard>,
     local_backup: Option<crate::local_backup::Wizard>,
     account_types: Option<std::collections::BTreeMap<String, String>>,
@@ -583,6 +594,7 @@ pub(crate) struct Gui {
     last_refresh: Instant,
 }
 enum PreferenceExit {
+    Route(Route),
     Page(Page),
     Provider(String),
     AddStorage,
@@ -757,10 +769,8 @@ impl Gui {
             .map(PathBuf::from)
             .unwrap_or_else(|| home.join(".local/state"))
             .join("vaultbox/history.jsonl");
-        let (entries, error) = match history::load(&history_path) {
-            Ok(e) => (e, None),
-            Err(e) => (Vec::new(), Some(format!("Activity history: {e:#}"))),
-        };
+        let entries = Vec::new();
+        let error = None;
         let (tx, requests) = mpsc::channel::<Request>();
         let (events, rx) = mpsc::sync_channel(512);
         let cancel = Arc::new(AtomicBool::new(false));
@@ -844,21 +854,8 @@ impl Gui {
                 let _ = worker.unmount();
             }
         });
-        let (original, exclude_error) = match if c.backup_enabled {
-            fs::read_to_string(&c.excludes)
-        } else {
-            Ok(String::new())
-        } {
-            Ok(s) => (s, None),
-            Err(e) => (
-                String::new(),
-                Some(format!(
-                    "Cannot load exclude file {}: {e}",
-                    c.excludes.display()
-                )),
-            ),
-        };
-        let folders = c.folders.iter().map(|p| (p.clone(), p.is_dir())).collect();
+        let original = String::new();
+        let folders = c.folders.iter().map(|p| (p.clone(), true)).collect();
         let settings = catalog.settings.clone();
         let mut app = Self {
             provision: None,
@@ -903,14 +900,28 @@ impl Gui {
             legacy_permit: None,
             execution,
             notice: "Ready".into(),
-            error: error.or(exclude_error),
+            error,
             logs: VecDeque::new(),
             entries,
             history_path,
+            history_inspection: crate::inspection::Cache::new(
+                Duration::from_secs(3600),
+                |path: PathBuf| history::load(&path).map_err(|e| format!("{e:#}")),
+            ),
+            history_loading: true,
+            exclude_inspection: crate::inspection::text(),
+            excludes_loading: true,
+            file_inspection: crate::inspection::files(),
+            access_pending: None,
             history_all: false,
             history_filter: 0,
             history_source: 0,
-            file_managers: vaultbox::file_manager::installed(),
+            file_managers: Vec::new(),
+            file_manager_inspection: crate::inspection::Cache::new(
+                Duration::from_secs(3600),
+                |()| vaultbox::file_manager::installed(),
+            ),
+            file_managers_loading: true,
             wizard: None,
             local_backup: None,
             account_types: None,
@@ -1012,7 +1023,28 @@ impl Gui {
             return;
         }
         if action.needs_password()
-            && crate::repository_access::needs_prompt(&self.c, &self.workbench.credentials)
+            && !self.workbench.credentials.available(&self.c.repository)
+            && self
+                .c
+                .password_file
+                .as_ref()
+                .is_some_and(|path| self.file_inspection.peek(path).is_none())
+        {
+            self.notice = "Checking backup password file…".into();
+            self.access_pending = Some((self.c.clone(), action));
+            return;
+        }
+        if action.needs_password()
+            && crate::repository_access::needs_prompt_with_file(
+                &self.c,
+                &self.workbench.credentials,
+                self.c
+                    .password_file
+                    .as_ref()
+                    .and_then(|path| self.file_inspection.peek(path))
+                    .copied()
+                    .unwrap_or(false),
+            )
         {
             self.pending = Some(action);
         } else {
@@ -1158,9 +1190,9 @@ impl Gui {
             return;
         }
         if !backups {
-            self.navigation.go(Page::Files);
+            self.navigate(Route::Page(Page::Files));
         } else if self.c.backup_enabled {
-            self.navigation.backups(Backup::Snapshots);
+            self.navigate(Route::Backup(Backup::Snapshots));
         } else {
             let profile = self
                 .catalog
@@ -1261,7 +1293,8 @@ impl Gui {
                 .status
                 .errors
                 .iter()
-                .find(|error| error.starts_with("Capacity:"));
+                .find(|error| error.starts_with("Capacity:"))
+                .cloned();
             if stale {
                 ui.colored_label(
                     ui.visuals().warn_fg_color,
@@ -1330,7 +1363,7 @@ impl Gui {
             });
             } else {
                 let (title, explanation) = capacity_empty_message(
-                    capacity_error.map(String::as_str),
+                    capacity_error.as_deref(),
                     self.status.checked == 0,
                     self.status_refresh.is_some(),
                 );
@@ -1347,7 +1380,7 @@ impl Gui {
                         )
                         .clicked();
                     if capacity_error.is_some() && ui.button("Review connection").clicked() {
-                        self.navigation.go(Page::Security);
+                        self.navigate(Route::Page(Page::Security));
                     }
                 });
                 if let Some(error) = capacity_error {
@@ -1374,6 +1407,7 @@ impl Gui {
             .errors
             .iter()
             .filter(|error| !error.starts_with("Capacity:"))
+            .cloned()
             .collect();
         if !other_errors.is_empty() {
             Self::card(ui, |ui| {
@@ -1383,7 +1417,7 @@ impl Gui {
                         status_attention_message(other_errors.len()),
                     );
                     if ui.button("Review connection").clicked() {
-                        self.navigation.go(Page::Security);
+                        self.navigate(Route::Page(Page::Security));
                     }
                 });
                 ui.collapsing("Show check errors", |ui| {
@@ -1432,7 +1466,7 @@ impl Gui {
             });
         }
         if ui.button("View all activity").clicked() {
-            self.navigation.go(Page::History);
+            self.navigate(Route::Page(Page::History));
         }
     }
     fn not_configured(&mut self, ui: &mut egui::Ui, name: &str) {
@@ -1461,7 +1495,7 @@ impl Gui {
                 "Browse saved files through Backups. The repository on disk contains encrypted restic data, not ordinary copies of your files.",
             );
             if ui.button("Browse saved backups").clicked() {
-                self.navigation.backups(Backup::Snapshots);
+                self.navigate(Route::Backup(Backup::Snapshots));
             }
             return;
         }
@@ -1497,7 +1531,7 @@ impl Gui {
                 }
             }
             if self.c.backup_enabled && ui.button("Browse saved backups").clicked() {
-                self.navigation.backups(Backup::Snapshots);
+                self.navigate(Route::Backup(Backup::Snapshots));
             }
         });
         ui.add_space(16.);
@@ -1622,7 +1656,7 @@ impl Gui {
                     .selectable_label(self.navigation.backup() == index as usize, label)
                     .clicked()
                 {
-                    self.navigation.backups(index);
+                    self.navigate(Route::Backup(index));
                 }
             }
         });
@@ -1635,12 +1669,12 @@ impl Gui {
                 self.review_backup(&profile);
             }
             if ui.button("Check my backup…").on_hover_text("Restore one small file into a private test folder and verify its saved contents").clicked() {
-                self.navigation.backups(Backup::Snapshots);
+                self.navigate(Route::Backup(Backup::Snapshots));
                 self.workbench.start_rehearsal(&profile);
             }
             ui.menu_button("More", |ui| {
                 if ui.button("Manage recovery copies").clicked() {
-                    self.navigation.backups(Backup::RecoveryCopies);
+                    self.navigate(Route::Backup(Backup::RecoveryCopies));
                     ui.close_menu();
                 }
                 if ui.button("Protect this computer…").clicked() {
@@ -1661,7 +1695,7 @@ impl Gui {
                 }
 
                 if ui.button("Repository maintenance").clicked() {
-                    self.navigation.backups(Backup::Maintenance);
+                    self.navigate(Route::Backup(Backup::Maintenance));
                     ui.close_menu();
                 }
             });
@@ -1696,10 +1730,10 @@ impl Gui {
             self.workbench.backup_health(ui, &profile);
             ui.horizontal_wrapped(|ui| {
                 if ui.button("Browse and restore files").clicked() {
-                    self.navigation.backups(Backup::Snapshots);
+                    self.navigate(Route::Backup(Backup::Snapshots));
                 }
                 if ui.button("Manage backup plans").clicked() {
-                    self.navigation.backups(Backup::Plans);
+                    self.navigate(Route::Backup(Backup::Plans));
                 }
             });
         });
@@ -1728,7 +1762,7 @@ impl Gui {
                     selected.len()
                 ));
                 if ui.button("Choose folders").clicked() {
-                    self.navigation.backups(Backup::Settings);
+                    self.navigate(Route::Backup(Backup::Settings));
                 }
             });
             ui.horizontal_wrapped(|ui| {
@@ -1738,7 +1772,7 @@ impl Gui {
                     "Vaultbox login startup is disabled."
                 });
                 if ui.button("Configure background startup").clicked() {
-                    self.navigation.preferences(Preferences::Background);
+                    self.navigate(Route::Preferences(Preferences::Background));
                 }
             });
             self.workbench.plans(ui, &profile, &selected);
@@ -1801,13 +1835,13 @@ impl Gui {
             ui.collapsing("Excluded files and folders", |ui| self.exclusions(ui));
             ui.horizontal_wrapped(|ui| {
                 if ui.button("Create or manage backup plans").clicked() {
-                    self.navigation.backups(Backup::Plans);
+                    self.navigate(Route::Backup(Backup::Plans));
                 }
                 if ui.button("Browse saved backups").clicked() {
-                    self.navigation.backups(Backup::Snapshots);
+                    self.navigate(Route::Backup(Backup::Snapshots));
                 }
                 if ui.button("View backup jobs").clicked() {
-                    self.navigation.go(Page::Activity);
+                    self.navigate(Route::Page(Page::Activity));
                 }
             });
             return;
@@ -1837,6 +1871,12 @@ impl Gui {
         Self::card(ui, |ui| self.workbench.repository_stats(ui, &profile));
     }
     fn exclusions(&mut self, ui: &mut egui::Ui) {
+        if self.excludes_loading {
+            ui.spinner();
+            ui.label("Loading exclusions…");
+            return;
+        }
+
         if !self.c.backup_enabled {
             self.not_configured(ui, "Backup exclusions");
             return;
@@ -1957,10 +1997,8 @@ impl Gui {
     fn activity(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
             if ui.button("Reload history").clicked() {
-                match history::load(&self.history_path) {
-                    Ok(entries) => self.entries = entries,
-                    Err(e) => self.error = Some(format!("Activity history: {e:#}")),
-                }
+                self.history_inspection.invalidate();
+                self.history_loading = true;
             }
             ui.checkbox(&mut self.history_all, "All providers");
             egui::ComboBox::from_id_salt("result_filter")
@@ -2049,14 +2087,14 @@ impl Gui {
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
                     if ui.button("Manage storage accounts").clicked() {
-                        self.navigation.go(Page::Providers);
+                        self.navigate(Route::Page(Page::Providers));
                     }
                 });
             });
         } else {
             Self::heading(ui, "Connection & security", &subtitle);
             if ui.button("Manage storage accounts").clicked() {
-                self.navigation.go(Page::Providers);
+                self.navigate(Route::Page(Page::Providers));
             }
             ui.add_space(8.);
         }
@@ -2079,7 +2117,7 @@ impl Gui {
                     crate::error_help::Destination::Credentials
                         if ui.button("Unlock connection credentials").clicked() =>
                     {
-                        self.navigation.preferences(Preferences::Credentials);
+                        self.navigate(Route::Preferences(Preferences::Credentials));
                     }
                     _ => {}
                 }
@@ -2332,9 +2370,8 @@ impl Gui {
                                 } else if self.workbench.credentials.remembered(&self.c.repository)
                                 {
                                     "Desktop keyring configured"
-                                } else if self.c.password_file.as_ref().is_some_and(|p| p.is_file())
-                                {
-                                    "Password file configured"
+                                } else if self.c.password_file.is_some() {
+                                    "Password file configured · checked when used"
                                 } else {
                                     "Prompt or existing environment"
                                 }
@@ -2659,14 +2696,14 @@ impl Gui {
                         matches!(action, GuideAction::RecoverComputer),
                     ));
                 } else {
-                    self.navigation.go(Page::Providers);
+                    self.navigate(Route::Page(Page::Providers));
                 }
             }
             Some(GuideAction::ReconnectBackup) => self.import_recovery_provider(),
             Some(GuideAction::FindComputer) => {
                 if profile.config.backup_enabled {
                     self.workbench.find_computer_backups(&profile);
-                    self.navigation.backups(Backup::Snapshots);
+                    self.navigate(Route::Backup(Backup::Snapshots));
                 } else {
                     self.import_recovery_provider();
                 }
@@ -2677,539 +2714,35 @@ impl Gui {
             }
             Some(GuideAction::Connect) => self.new_provider(),
             Some(GuideAction::Import) => self.import_provider(),
-            Some(GuideAction::Security) => self.navigation.go(Page::Security),
-            Some(GuideAction::Encryption) => self.navigation.go(Page::Providers),
+            Some(GuideAction::Security) => self.navigate(Route::Page(Page::Security)),
+            Some(GuideAction::Encryption) => self.navigate(Route::Page(Page::Providers)),
             Some(GuideAction::ReviewBackup) => {
                 if profile.config.backup_enabled {
-                    self.navigation.backups(Backup::Settings);
+                    self.navigate(Route::Backup(Backup::Settings));
                     self.review_backup(&profile);
                 } else {
-                    self.navigation.go(Page::Providers);
+                    self.navigate(Route::Page(Page::Providers));
                 }
             }
             Some(GuideAction::CheckBackup) => {
                 if profile.config.backup_enabled {
-                    self.navigation.backups(Backup::Snapshots);
+                    self.navigate(Route::Backup(Backup::Snapshots));
                     self.workbench.start_rehearsal(&profile);
                 } else {
-                    self.navigation.go(Page::Providers);
+                    self.navigate(Route::Page(Page::Providers));
                 }
             }
             Some(GuideAction::Restore) => {
-                self.navigation.backups(Backup::Snapshots);
+                self.navigate(Route::Backup(Backup::Snapshots));
             }
             Some(GuideAction::Dismiss) => {
                 let mut catalog = self.catalog.clone();
                 catalog.settings.guide_dismissed = true;
                 self.save_catalog(catalog);
-                self.navigation.go(Page::Overview);
+                self.navigate(Route::Page(Page::Overview));
             }
             None => {}
         }
-    }
-
-    fn request_preference_exit(&mut self, action: PreferenceExit) {
-        if self.navigation.page() == Page::Settings as usize
-            && self.settings != self.catalog.settings
-            && !matches!(action, PreferenceExit::Page(Page::Settings))
-        {
-            self.preference_exit = Some(action);
-        } else {
-            self.finish_preference_exit(action);
-        }
-    }
-
-    fn finish_preference_exit(&mut self, action: PreferenceExit) {
-        match action {
-            PreferenceExit::Page(page) => self.navigation.go(page),
-            PreferenceExit::Provider(id) => {
-                let mut catalog = self.catalog.clone();
-                catalog.active = id;
-                self.save_catalog(catalog);
-                self.navigation.go(Page::Overview);
-            }
-            PreferenceExit::AddStorage => self.new_provider(),
-            PreferenceExit::Quit => self.quit = true,
-        }
-    }
-
-    fn preference_exit_dialog(&mut self, ctx: &egui::Context) {
-        if self.preference_exit.is_none() {
-            return;
-        }
-        let mut choice = 0;
-        crate::dialog::window(ctx, "Save your preference changes?")
-            .id(egui::Id::new("unsaved-preferences"))
-            .show(ctx, |ui| {
-                ui.label("You have unsaved preferences. Save them before leaving, discard them, or keep editing.");
-                ui.small("Immediate actions, such as locking credentials or changing login startup, are not undone by Discard changes.");
-                let idle = self.legacy_permit.is_none() && !self.preference_exit_saving;
-                if self.preference_exit_saving { ui.spinner(); ui.label("Saving preferences…"); }
-                if let Some(error) = &self.error { ui.colored_label(ui.visuals().error_fg_color, error); }
-                if self.workbench.active() { ui.label("Wait for current storage jobs to finish before saving."); }
-                if self.excludes != self.original { ui.label("Save or discard exclusion edits before saving preferences."); }
-                ui.horizontal_wrapped(|ui| {
-                    if ui.add_enabled_ui(idle && !self.workbench.active() && self.excludes == self.original, |ui| crate::design::primary(ui, "Save changes")).inner.clicked() { choice = 1; }
-                    if ui.add_enabled(idle, egui::Button::new("Discard changes")).clicked() { choice = 2; }
-                    if ui.add_enabled(idle, egui::Button::new("Keep editing")).clicked()
-                        || (idle && ui.input(|i| i.key_pressed(egui::Key::Escape))) { choice = 3; }
-                });
-            });
-        match choice {
-            1 => {
-                self.error = None;
-                let mut catalog = self.catalog.clone();
-                catalog.settings = self.settings.clone();
-                self.save_catalog(catalog);
-                self.preference_exit_saving = self.legacy_permit.is_some();
-            }
-            2 => {
-                self.settings = self.catalog.settings.clone();
-                if let Some(action) = self.preference_exit.take() {
-                    self.finish_preference_exit(action);
-                }
-            }
-            3 => {
-                self.preference_exit = None;
-            }
-            _ => {}
-        }
-    }
-
-    fn settings_actions(&mut self, ui: &mut egui::Ui) {
-        let changed = self.settings != self.catalog.settings;
-        if !changed {
-            return;
-        }
-        let blocked = if self.legacy_permit.is_some() {
-            Some("Wait for the current operation to finish before saving.")
-        } else if self.workbench.active() {
-            Some("Save becomes available when the current storage jobs finish.")
-        } else if self.excludes != self.original {
-            Some("Save or discard your exclusion edits before saving preferences.")
-        } else {
-            None
-        };
-        egui::Frame::group(ui.style())
-            .inner_margin(12.)
-            .show(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.strong(if changed {
-                        "Unsaved preferences"
-                    } else {
-                        "Preferences saved"
-                    });
-                    if ui
-                        .add_enabled_ui(changed && blocked.is_none(), |ui| {
-                            if changed {
-                                crate::design::primary(ui, "Save settings")
-                            } else {
-                                ui.button("Save settings")
-                            }
-                        })
-                        .inner
-                        .clicked()
-                    {
-                        let mut catalog = self.catalog.clone();
-                        catalog.settings = self.settings.clone();
-                        self.save_catalog(catalog);
-                    }
-                    if ui
-                        .add_enabled(
-                            changed && self.legacy_permit.is_none(),
-                            egui::Button::new("Discard changes"),
-                        )
-                        .clicked()
-                    {
-                        self.settings = self.catalog.settings.clone();
-                    }
-                });
-                if changed {
-                    let saved = &self.catalog.settings;
-                    let draft = &self.settings;
-                    let mut groups = Vec::new();
-                    if draft.binary_units != saved.binary_units
-                        || draft.file_manager != saved.file_manager
-                        || draft.refresh_seconds != saved.refresh_seconds
-                    {
-                        groups.push("General");
-                    }
-                    if draft.appearance != saved.appearance
-                        || draft.text_scale != saved.text_scale
-                        || draft.background_opacity != saved.background_opacity
-                    {
-                        groups.push("Appearance");
-                    }
-                    if draft.notifications != saved.notifications {
-                        groups.push("Notifications");
-                    }
-                    if !groups.is_empty() {
-                        ui.label(format!("Changed: {}", groups.join(", ")));
-                    }
-
-                    ui.small(
-                        "Changes stay in this window until saved. Appearance previews immediately.",
-                    );
-                    if let Some(reason) = blocked {
-                        ui.label(reason);
-                    }
-                }
-            });
-        ui.add_space(12.);
-    }
-
-    fn settings_header(&mut self, ui: &mut egui::Ui) {
-        Self::heading(
-            ui,
-            "Settings",
-            "Preferences for this installation of Vaultbox.",
-        );
-        ui.horizontal_wrapped(|ui| {
-            for (index, label) in [
-                (Preferences::General, "General"),
-                (Preferences::Appearance, "Appearance"),
-                (Preferences::Background, "Background"),
-                (Preferences::Notifications, "Notifications"),
-                (Preferences::Credentials, "Credentials"),
-                (Preferences::About, "About"),
-            ] {
-                if ui
-                    .selectable_label(self.navigation.settings() == index as usize, label)
-                    .clicked()
-                {
-                    self.navigation.preferences(index);
-                }
-            }
-        });
-        ui.separator();
-        ui.add_space(12.);
-    }
-
-    fn settings_page(&mut self, ui: &mut egui::Ui) {
-        if self.navigation.settings() == 5 {
-            let idle =
-                !self.workbench.running() && self.legacy_permit.is_none() && self.wizard.is_none();
-            self.cloud_credentials.show(ui, idle);
-            return;
-        }
-        if self.navigation.settings() == 4 {
-            self.about(ui);
-            return;
-        }
-        if self.navigation.settings() == 1 {
-            Self::card(ui, |ui| {
-                ui.heading("Appearance");
-                egui::ComboBox::from_id_salt("appearance")
-                    .width(ui.available_width().min(280.))
-                    .selected_text(appearance_name(self.settings.appearance))
-                    .show_ui(ui, |ui| {
-                        for a in [
-                            Appearance::Automatic,
-                            Appearance::System,
-                            Appearance::Light,
-                            Appearance::Dark,
-                        ] {
-                            ui.selectable_value(
-                                &mut self.settings.appearance,
-                                a,
-                                appearance_name(a),
-                            );
-                        }
-                    });
-                ui.label(format!("Currently using: {}", self.theme.source));
-                ui.add_space(12.);
-                ui.strong("Interface size");
-                ui.label("Scale text, icons and controls together. This is in addition to your desktop's display scaling.");
-                let mut percent = (self.settings.text_scale * 100.).round();
-                if ui
-                    .add(
-                        egui::Slider::new(&mut percent, 50.0..=400.0)
-                            .step_by(5.)
-                            .suffix("%")
-                            .text("UI scale"),
-                    )
-                    .changed()
-                {
-                    self.settings.text_scale = percent / 100.;
-                }
-                ui.horizontal_wrapped(|ui| {
-                    for (label, value) in [
-                        ("0.5×", 0.5),
-                        ("0.8×", 0.8),
-                        ("1×", 1.0),
-                        ("1.25×", 1.25),
-                        ("1.6×", 1.6),
-                        ("2×", 2.0),
-                        ("3×", 3.0),
-                        ("4×", 4.0),
-                    ] {
-                        if ui
-                            .selectable_label(
-                                (self.settings.text_scale - value).abs() < 0.001,
-                                label,
-                            )
-                            .clicked()
-                        {
-                            self.settings.text_scale = value;
-                        }
-                    }
-                });
-                ui.small("Preview changes immediately. Ctrl+0 resets to 1×. Save settings remembers the size; Discard changes restores the saved size.");
-                ui.add_space(12.);
-                ui.strong("Background transparency");
-                ui.add_enabled_ui(self.transparency_supported, |ui| {
-                    let mut opacity = self.settings.background_opacity * 100.;
-                    if ui
-                        .add(
-                            egui::Slider::new(&mut opacity, 70.0..=100.0)
-                                .step_by(1.)
-                                .suffix("%")
-                                .text("Background opacity"),
-                        )
-                        .changed()
-                    {
-                        self.settings.background_opacity = opacity / 100.;
-                    }
-                    if ui.button("Opaque background").clicked() {
-                        self.settings.background_opacity = 1.;
-                    }
-                });
-                if !self.transparency_supported {
-                    ui.small(
-                        "This display configuration does not support a transparent window surface.",
-                    );
-                }
-                ui.small("100% is opaque. Text, cards and dialogs stay solid. Wallpaper visibility and blur depend on your desktop compositor; desktop window-opacity rules also apply.");
-                ui.label("Automatic follows the active Omarchy palette. Other desktops use the appearance portal or window-system light/dark preference; arbitrary GTK/Qt widget themes are not reproduced.");
-            });
-        }
-        if self.navigation.settings() == 2 {
-            Self::card(ui, |ui| {
-                ui.heading("Start at login");
-                ui.weak("Applies immediately");
-                ui.horizontal_wrapped(|ui| {
-                    ui.strong(if self.startup_enabled {
-                        "Login startup: enabled"
-                    } else {
-                        "Login startup: disabled"
-                    });
-                    if ui
-                        .add_enabled(
-                            self.startup_error.is_none(),
-                            egui::Button::new(if self.startup_enabled {
-                                "Disable login startup"
-                            } else {
-                                "Enable login startup"
-                            }),
-                        )
-                        .clicked()
-                        && let Some(setup) = self.startup.clone()
-                    {
-                        self.start(Action::Startup(
-                            Box::new(setup),
-                            !self.startup_enabled,
-                            self.startup_revision.clone(),
-                        ));
-                    }
-                    if ui.button("Refresh startup status").clicked() {
-                        self.refresh_startup();
-                    }
-                });
-                ui.small("Starts Vaultbox without a window after you sign in. Takes effect immediately; other preferences use Save settings.");
-                if let Some(error) = &self.startup_error {
-                    ui.colored_label(ui.visuals().error_fg_color, error);
-                }
-            });
-            Self::card(ui, |ui| {
-                ui.heading("Scheduled backups");
-                ui.weak("Applies immediately · this session");
-                ui.checkbox(
-                    &mut self.schedules_paused,
-                    "Pause scheduled backups for this session",
-                );
-                ui.label("Pausing prevents new scheduled backups. Existing transfers continue. This control takes effect immediately for this session.");
-            });
-            Self::card(ui, |ui| {
-                ui.heading("Window and tray");
-                ui.label(
-                    "Closing the window asks whether to quit or keep running in the background.",
-                );
-                ui.label("The Vaultbox icon appears in your desktop's tray area, including the Omarchy top bar. Click it to reopen Vaultbox; its menu offers Activity, Backups, Settings and schedule controls.");
-                ui.small("Requires a desktop with StatusNotifier tray support. If your desktop does not show a tray, reopen Vaultbox from the launcher. Background jobs require your computer to stay on and your session active.");
-                if let Some(error) = self.host.as_ref().and_then(|h| h.tray_error.as_ref()) {
-                    ui.colored_label(ui.visuals().warn_fg_color, error);
-                }
-                if ui.button("Quit Vaultbox…").clicked() {
-                    self.quit = true;
-                }
-            });
-        }
-        if self.navigation.settings() == 3 {
-            Self::card(ui, |ui| {
-                ui.heading("Notifications");
-                ui.checkbox(
-                    &mut self.settings.notifications,
-                    "Desktop notifications when storage jobs finish",
-                );
-                ui.small("Notifications show the provider and operation, without paths or error details. Requires notify-send and a desktop notification service.");
-            });
-        }
-        if self.navigation.settings() == 0 {
-            Self::card(ui, |ui| {
-                ui.heading("Storage display");
-                ui.radio_value(
-                    &mut self.settings.binary_units,
-                    false,
-                    "Decimal · GB / TB (1 GB = 1,000,000,000 bytes)",
-                );
-                ui.radio_value(
-                    &mut self.settings.binary_units,
-                    true,
-                    "Binary · GiB / TiB (1 GiB = 1,073,741,824 bytes)",
-                );
-                ui.add(
-                    egui::Slider::new(&mut self.settings.refresh_seconds, 15..=3600)
-                        .text("Refresh interval")
-                        .suffix(" s")
-                        .logarithmic(true),
-                );
-                ui.horizontal_wrapped(|ui| {
-                    ui.label("Presets");
-                    for (label, seconds) in [
-                        ("30 seconds", 30),
-                        ("1 minute", 60),
-                        ("5 minutes", 300),
-                        ("15 minutes", 900),
-                    ] {
-                        ui.selectable_value(&mut self.settings.refresh_seconds, seconds, label);
-                    }
-                });
-            });
-            Self::card(ui, |ui| {
-                ui.heading("Opening files");
-                let selected = match self.settings.file_manager.as_str() {
-                    "system" => "System default file manager".to_owned(),
-                    "yazi" => "Yazi in a terminal".to_owned(),
-                    value => self
-                        .file_managers
-                        .iter()
-                        .find(|app| format!("desktop:{}", app.id) == value)
-                        .map(|app| app.name.clone())
-                        .unwrap_or_else(|| value.to_owned()),
-                };
-                egui::ComboBox::from_id_salt("preferred-file-manager")
-                    .selected_text(selected)
-                    .width(ui.available_width().min(280.))
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(
-                            &mut self.settings.file_manager,
-                            "system".into(),
-                            "System default file manager",
-                        );
-                        for app in &self.file_managers {
-                            ui.selectable_value(
-                                &mut self.settings.file_manager,
-                                format!("desktop:{}", app.id),
-                                &app.name,
-                            );
-                        }
-                        ui.selectable_value(
-                            &mut self.settings.file_manager,
-                            "yazi".into(),
-                            "Yazi in a terminal",
-                        );
-                    });
-                if self.settings.file_manager == "nautilus" {
-                    ui.label("Saved legacy preference: Nautilus. Select System default or an installed app above to change it.");
-                }
-                ui.label("System default follows your desktop's folder association. An explicit selection applies only to Vaultbox.");
-                if ui.button("Refresh installed file managers").clicked() {
-                    self.file_managers = vaultbox::file_manager::installed();
-                }
-            });
-        }
-        Self::card(ui, |ui| {
-            ui.collapsing("Local configuration and privacy", |ui| {
-                crate::design::path_field(ui, "Settings file", &self.path);
-                crate::design::path_field(ui, "Private local activity", &self.history_path);
-                ui.small("These local files can contain storage names and paths. Review them before sharing.");
-            });
-        });
-    }
-    fn provider_brand(&self, profile: &Profile) -> Option<crate::provider_logo::Brand> {
-        if profile.config.destination_drive.is_some() {
-            return None;
-        }
-        let remote = profile.config.quota_remote.split(':').next().unwrap_or("");
-        crate::provider_logo::resolve(
-            self.catalog
-                .settings
-                .provider_logos
-                .get(&profile.id)
-                .map(String::as_str),
-            self.account_types
-                .as_ref()
-                .and_then(|types| types.get(remote))
-                .map(String::as_str),
-            &profile.config.name,
-        )
-    }
-
-    fn recheck_after_reconnection(&mut self) {
-        self.status_cancel.store(true, Ordering::Relaxed);
-        self.status_refresh = None;
-        self.status = Status::default();
-        self.last_capacity = None;
-        self.refresh_status();
-    }
-
-    fn reconnect_account(&mut self, profile: Profile) {
-        if !self
-            .catalog
-            .profiles
-            .iter()
-            .any(|p| p.id == profile.id && p.config == profile.config)
-        {
-            self.error = Some(
-                "The provider settings changed. Reopen reconnection for the current setup.".into(),
-            );
-            return;
-        }
-        if self.legacy_permit.is_some()
-            || self.pending.is_some()
-            || self.workbench.active()
-            || self.wizard.is_some()
-            || self.local_backup.is_some()
-        {
-            self.error = Some(
-                "Wait for the current operation to finish before reconnecting this account.".into(),
-            );
-            return;
-        }
-        let Some(types) = &self.account_types else {
-            self.reconnect_pending = Some(profile);
-            self.start(Action::AccountTypes);
-            return;
-        };
-        let remote = profile.config.quota_remote.split(':').next().unwrap_or("");
-        let provider = types.get(remote).and_then(|kind| {
-            crate::onboarding::PROVIDERS
-                .iter()
-                .position(|provider| provider.backend == kind && provider.oauth())
-        });
-        let Some(provider) = provider else {
-            self.error = Some("Guided reconnection is available for named Google Drive, OneDrive and Dropbox accounts. Review this provider in Manage storage accounts.".into());
-            return;
-        };
-        let mut wizard = crate::onboarding::Wizard::new(remote.into());
-        wizard.audit = Some(crate::onboarding::Audit {
-            path: self.history_path.clone(),
-            provider_id: profile.id,
-        });
-        wizard.name = profile.config.name;
-        wizard.provider = provider;
-        wizard.renewal = true;
-        self.wizard = Some(wizard);
     }
 
     fn providers(&mut self, ui: &mut egui::Ui) {
@@ -3263,7 +2796,7 @@ impl Gui {
                         catalog.active = p.id.clone();
                         self.save_catalog(catalog);
                     }
-                    if p.id == self.catalog.active && ui.button("Open overview").clicked() { self.navigation.go(Page::Overview); }
+                    if p.id == self.catalog.active && ui.button("Open overview").clicked() { self.navigate(Route::Page(Page::Overview)); }
                     if ui.button("Add encrypted workflow…").clicked() {
                         match crate::provision::Wizard::new(p.clone()) {
                             Ok(w) => self.provision = Some(w),
@@ -3365,7 +2898,7 @@ impl Gui {
             .cloned()
         {
             self.edit(profile, false);
-            self.navigation.go(Page::Providers);
+            self.navigate(Route::Page(Page::Providers));
         }
     }
     fn edit(&mut self, p: Profile, new: bool) {
@@ -3503,7 +3036,7 @@ impl Gui {
                     self.register_completed(crate::registration::Completed::profile(
                         *profile, None,
                     ));
-                    self.navigation.backups(Backup::Settings);
+                    self.navigate(Route::Backup(Backup::Settings));
                 }
                 Some(crate::local_backup::Choice::Close) => keep = false,
                 None => {}
@@ -3533,16 +3066,16 @@ impl Gui {
                             conditions: Default::default(),
                         },
                     ) {
-                        self.navigation.focus(Focus::Progress);
+                        self.navigate(Route::Focus(Focus::Progress));
                     }
                 }
                 Some(crate::computer_recovery::Outcome::Schedule(plan)) => {
                     self.workbench.review_computer_plan(*plan);
-                    self.navigation.backups(Backup::Plans);
+                    self.navigate(Route::Backup(Backup::Plans));
                 }
                 Some(crate::computer_recovery::Outcome::Browse) => {
                     self.workbench.browse_computer_backups(&wizard.profile);
-                    self.navigation.backups(Backup::Snapshots);
+                    self.navigate(Route::Backup(Backup::Snapshots));
                 }
                 Some(crate::computer_recovery::Outcome::Cancel) => {}
                 None => self.computer_recovery = Some(wizard),
@@ -3564,14 +3097,14 @@ impl Gui {
                             source_mounts: None,
                         },
                     ) {
-                        self.navigation.focus(Focus::Progress);
+                        self.navigate(Route::Focus(Focus::Progress));
                     }
                 }
                 Some(crate::backup_review::Choice::Edit) => {
-                    self.navigation.focus(Focus::Sources);
+                    self.navigate(Route::Focus(Focus::Sources));
                 }
                 Some(crate::backup_review::Choice::Exclusions) => {
-                    self.navigation.go(Page::Exclusions);
+                    self.navigate(Route::Page(Page::Exclusions));
                 }
                 Some(crate::backup_review::Choice::Cancel) => {}
                 None => self.backup_review = Some((profile, folders)),
@@ -3688,7 +3221,7 @@ impl Gui {
                             let mut catalog = self.catalog.clone();
                             catalog.active = id.clone();
                             self.save_catalog(catalog);
-                            self.navigation.backups(Backup::Plans);
+                            self.navigate(Route::Backup(Backup::Plans));
                             self.remove = None;
                         }
                     }
@@ -3890,6 +3423,7 @@ impl Gui {
         ));
     }
     pub(crate) fn poll(&mut self, ctx: &egui::Context) {
+        self.poll_inspections(ctx);
         if let Some(report) = &mut self.support_report {
             report.poll();
         }
@@ -3977,13 +3511,7 @@ impl Gui {
                 }
                 crate::background::Control::Open(page) => {
                     self.hidden = false;
-                    self.navigation.open(&page);
-                    if page == "edit-provider" {
-                        self.edit_selected();
-                    }
-                    if page == "add-provider" {
-                        self.new_provider();
-                    }
+                    self.navigate(Route::Open(page));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 }
                 crate::background::Control::TogglePause => {
@@ -4087,6 +3615,8 @@ impl Gui {
                 }
                 Event::Status(s) => self.accept_status(s),
                 Event::Exclusions(text) => {
+                    self.excludes_loading = false;
+                    self.exclude_inspection.invalidate();
                     self.original = text.clone();
                     self.excludes = text;
                 }
@@ -4109,21 +3639,10 @@ impl Gui {
                     self.status = Status::default();
                     self.last_capacity = None;
                     self.logs.clear();
-                    match if self.c.backup_enabled {
-                        fs::read_to_string(&self.c.excludes)
-                    } else {
-                        Ok(String::new())
-                    } {
-                        Ok(s) => {
-                            self.original = s.clone();
-                            self.excludes = s;
-                        }
-                        Err(e) => {
-                            self.original.clear();
-                            self.excludes.clear();
-                            self.error = Some(format!("Cannot read exclude file: {e}"));
-                        }
-                    }
+                    self.exclude_inspection.invalidate();
+                    self.excludes_loading = true;
+                    self.original.clear();
+                    self.excludes.clear();
                     self.folders = self.c.folders.iter().map(|p| (p.clone(), true)).collect();
                 }
                 Event::Done(result) => {
@@ -4229,10 +3748,7 @@ impl Gui {
                 self.finish_preference_exit(action);
             }
         }
-        if self.quit
-            && self.navigation.page() == Page::Settings as usize
-            && self.settings != self.catalog.settings
-        {
+        if self.quit && self.settings != self.catalog.settings {
             self.quit = false;
             self.request_preference_exit(PreferenceExit::Quit);
         }
@@ -4402,7 +3918,7 @@ impl Gui {
                             if nav(ui, "Settings", Icon::Settings, self.navigation.page() == 6)
                                 .clicked()
                             {
-                                self.navigation.go(Page::Settings);
+                                self.navigate(Route::Page(Page::Settings));
                             }
                             if nav(
                                 ui,
@@ -4433,7 +3949,7 @@ impl Gui {
                             .on_hover_text("Version, credits and project links")
                             .clicked()
                         {
-                            self.navigation.preferences(Preferences::About);
+                            self.navigate(Route::Preferences(Preferences::About));
                         }
                     });
             });
@@ -4477,7 +3993,7 @@ impl Gui {
                                 .on_hover_text("Open the encrypted cloud credential store in Settings. Waiting jobs continue when their requirements are met.")
                                 .clicked()
                         {
-                            self.navigation.preferences(Preferences::Credentials);
+                            self.navigate(Route::Preferences(Preferences::Credentials));
                         }
                         if self.schedules_paused
                             && ui.small_button("Resume schedules")
@@ -4546,7 +4062,7 @@ impl Gui {
                             ui.add_space(12.);
                         }
                         if crate::cloud_store::waiting() {
-                            ui.group(|ui|{ui.strong("Cloud credentials are locked");ui.label("Cloud jobs wait until you unlock credentials. Existing mount processes must be stopped separately.");if ui.button("Unlock cloud credentials").clicked(){self.navigation.preferences(Preferences::Credentials);}});
+                            ui.group(|ui|{ui.strong("Cloud credentials are locked");ui.label("Cloud jobs wait until you unlock credentials. Existing mount processes must be stopped separately.");if ui.button("Unlock cloud credentials").clicked(){self.navigate(Route::Preferences(Preferences::Credentials));}});
                             ui.add_space(12.);
                         }
                         let interrupted = self.workbench.recovery_count();
@@ -4555,7 +4071,7 @@ impl Gui {
                                 ui.colored_label(ui.visuals().warn_fg_color, RichText::new(if interrupted == 1 { "1 interrupted storage job needs review".to_owned() } else { format!("{interrupted} interrupted storage jobs need review") }).strong());
                                 ui.label("Completion could not be confirmed. Automatic backups for affected storage are held; interrupted operations are never replayed automatically.");
                                 if ui.button("Review interrupted jobs").clicked() {
-                                    self.navigation.go(Page::Activity);
+                                    self.navigate(Route::Page(Page::Activity));
                                     self.activity_section = 2;
                                     self.workbench.show_recovery();
                                 }
@@ -4569,7 +4085,7 @@ impl Gui {
                                     crate::error_help::show(ui, &error, false);
                                     ui.horizontal(|ui| {
                                         if ui.add_enabled(!modal, egui::Button::new("Review activity")).clicked() {
-                                            self.navigation.go(Page::Activity);
+                                            self.navigate(Route::Page(Page::Activity));
                                         }
                                         if ui.button("Dismiss").clicked() {
                                             self.error = None;
@@ -4606,9 +4122,11 @@ impl Gui {
         }
         if let Some(destination) = self.workbench.take_error_destination() {
             match destination {
-                crate::error_help::Destination::Connection => self.navigation.go(Page::Security),
+                crate::error_help::Destination::Connection => {
+                    self.navigate(Route::Page(Page::Security))
+                }
                 crate::error_help::Destination::Reconnect => {
-                    self.navigation.go(Page::Security);
+                    self.navigate(Route::Page(Page::Security));
                     if let Some(profile) = self
                         .catalog
                         .profiles
@@ -4620,12 +4138,14 @@ impl Gui {
                     }
                 }
                 crate::error_help::Destination::Backups => {
-                    self.navigation.backups(Backup::Snapshots);
+                    self.navigate(Route::Backup(Backup::Snapshots));
                 }
                 crate::error_help::Destination::Credentials => {
-                    self.navigation.preferences(Preferences::Credentials);
+                    self.navigate(Route::Preferences(Preferences::Credentials));
                 }
-                crate::error_help::Destination::Activity => self.navigation.go(Page::Activity),
+                crate::error_help::Destination::Activity => {
+                    self.navigate(Route::Page(Page::Activity))
+                }
             }
         }
         let p = self
@@ -4793,7 +4313,7 @@ impl Gui {
                 &wizard.remote,
                 brand,
             ));
-            self.navigation.go(Page::Overview);
+            self.navigate(Route::Page(Page::Overview));
         }
         if !outcome.close {
             self.wizard = Some(wizard);

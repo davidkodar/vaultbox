@@ -7,7 +7,7 @@ use std::{
     path::Path,
     time::{SystemTime, UNIX_EPOCH},
 };
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Entry {
     pub time: u64,
     pub provider_id: String,
@@ -25,10 +25,15 @@ pub fn now() -> u64 {
         .as_secs()
 }
 pub fn load(path: &Path) -> Result<Vec<Entry>> {
-    let text = match fs::read_to_string(path) {
+    let text = match crate::inspection::read_text(path, 8 * 1024 * 1024) {
         Ok(s) => s,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(e.into()),
+        Err(e)
+            if e.downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            return Ok(Vec::new());
+        }
+        Err(e) => return Err(e),
     };
     ensure!(
         text.len() < 8 * 1024 * 1024,

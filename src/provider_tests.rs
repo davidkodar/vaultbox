@@ -592,3 +592,90 @@ fn interrupted_webdav(cancel: bool) {
         data
     );
 }
+
+#[test]
+#[ignore = "Real loopback TLS server; requires rclone 1.76+, openssl and local TCP sockets"]
+fn webdav_tls_policy_rejects_certificate_and_downgrade_overrides() {
+    if isolated("webdav_tls_policy_rejects_certificate_and_downgrade_overrides") {
+        return;
+    }
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path();
+    fs::create_dir(root.join("remote")).unwrap();
+    let cert = root.join("cert.pem");
+    let key = root.join("key.pem");
+    command(
+        Command::new("openssl")
+            .args([
+                "req",
+                "-x509",
+                "-newkey",
+                "rsa:2048",
+                "-nodes",
+                "-days",
+                "1",
+                "-subj",
+                "/CN=localhost",
+                "-keyout",
+            ])
+            .arg(&key)
+            .arg("-out")
+            .arg(&cert),
+    );
+    let server = Server::start(
+        root,
+        "webdav",
+        &[
+            "--cert",
+            cert.to_str().unwrap(),
+            "--key",
+            key.to_str().unwrap(),
+        ],
+    );
+    let config = format!("[fixture]\ntype=webdav\nurl=https://{}/\n", server.address);
+    fs::write(root.join("client.conf"), &config).unwrap();
+    let error = run(
+        root,
+        Task::List {
+            directory: String::new(),
+        },
+    )
+    .err()
+    .unwrap();
+    assert!(format!("{error:#}").contains("certificate"), "{error:#}");
+    for prefix in ["override", "global"] {
+        for flag in ["no_check_certificate", "allow_https_downgrade"] {
+            fs::write(
+                root.join("client.conf"),
+                format!("{config}{prefix}.{flag}=true\n"),
+            )
+            .unwrap();
+            let error = run(
+                root,
+                Task::List {
+                    directory: String::new(),
+                },
+            )
+            .err()
+            .unwrap();
+            assert!(
+                format!("{error:#}").contains("unsafe override"),
+                "{error:#}"
+            );
+        }
+    }
+    fs::write(
+        root.join("client.conf"),
+        "[fixture]\ntype=union\nupstreams=:webdav,url=http://example.org: /tmp/unused\n",
+    )
+    .unwrap();
+    let error = run(
+        root,
+        Task::List {
+            directory: String::new(),
+        },
+    )
+    .err()
+    .unwrap();
+    assert!(format!("{error:#}").contains("inline backend"), "{error:#}");
+}

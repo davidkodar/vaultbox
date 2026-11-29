@@ -21,6 +21,7 @@ mod folder_history;
 mod getting_started;
 mod gui;
 mod history;
+mod inspection;
 mod job_runtime;
 mod jobs;
 mod local_backup;

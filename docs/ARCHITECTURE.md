@@ -334,3 +334,26 @@ with version, revision, architecture and binary checksum. Replacing the executab
 between verification and archive creation is rejected. This verifies consistency,
 not publisher authenticity; it does not replace signing or a trusted download.
 Updating source does not automatically change the published preview or its digest.
+
+## UI inspection and navigation
+
+`inspection::Cache` provides bounded single-flight filesystem inspection for the
+GUI. Each cache has at most one in-flight read and 16 retained keys. Requests
+never wait on disk; invalidation generations prevent old reads from replacing
+new selections. Cached observations are presentation hints: execution still
+validates password files, source folders and destinations before use. A hung
+filesystem can hold its worker, but cannot create unlimited replacement threads.
+Text inspection rejects non-regular and oversized files.
+
+`gui/preferences.rs` is the admission point for navigation intents, including
+tray commands, deep links and automatic page changes. Dirty preferences require
+an explicit save/discard decision independently of the current page. Preference
+rendering, asynchronous inspection adoption, backup-plan editing and destination
+selection live in focused modules under `gui/` and `workbench/`. The established
+execution permit and durable job runtime retain ownership of storage operations.
+
+Transport admission resolves the selected remote's named wrapper/upstream graph,
+including environment-defined accounts. Certificate and HTTPS-downgrade overrides
+are rejected. Composite quoting or inline connection syntax that cannot be
+inspected is rejected with guidance rather than silently accepted. Unrelated
+remote sections do not affect the selected connection's result.

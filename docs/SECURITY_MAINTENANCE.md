@@ -30,3 +30,25 @@ the distribution's supported package sources and validate provider compatibility
 Checksums verify agreement with a release record; they are not an independent
 signature or a guarantee against compromise of the release publisher. This policy
 also does not replace security review, negative testing, or recovery rehearsals.
+
+## Integration and release gates
+
+The normal Checks workflow installs a checksum-pinned rclone 1.76.0 test binary
+without replacing the runner's system executable. It runs the complete loopback
+provider suite, including SSH host pinning and negative TLS/override checks, plus
+mount lifecycle tests against the runner's systemd user manager. No real cloud
+accounts or user credentials are needed.
+
+The Release artifacts workflow builds the exact checked-out commit in an Arch
+container using the existing PKGBUILD, checks the package, and prepares both Arch
+and portable archives. On a matching version tag it attests the exact artifacts
+and creates a draft GitHub release. A manual branch run builds and checks artifacts
+without publishing a release. The container's system packages are rolling; build
+provenance is evidence of source and workflow identity, not a claim of bit-for-bit
+reproducibility across dates.
+
+Before publishing the draft, review its assets and smoke-test OmaStore, then update
+`packaging/published-release.json` and regenerate the download documentation as
+usual. Existing published releases are not retroactively attested by this change.
+Users can verify future artifacts with `gh attestation verify <artifact> --repo
+davidkodar/vaultbox`. The installed artifact must be the exact attested file.

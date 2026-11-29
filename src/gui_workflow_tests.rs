@@ -1834,3 +1834,86 @@ fn unsaved_preferences_require_a_decision_before_leaving_settings() {
         },
     );
 }
+
+#[test]
+fn every_navigation_route_guards_dirty_preferences_and_quit_is_page_independent() {
+    isolated(
+        "gui::workflow_tests::every_navigation_route_guards_dirty_preferences_and_quit_is_page_independent",
+        |root| {
+            let mut h = Harness::new(root, egui::vec2(1440., 1000.));
+            h.wait_idle();
+            h.app.navigation.preferences(Preferences::General);
+            h.app.settings.binary_units = !h.app.catalog.settings.binary_units;
+            for route in [
+                Route::Open("backups".into()),
+                Route::Open("jobs".into()),
+                Route::Backup(Backup::Plans),
+                Route::Page(Page::Security),
+                Route::Focus(Focus::Sources),
+                Route::Open("add-provider".into()),
+                Route::Open("edit-provider".into()),
+            ] {
+                h.app.navigate(route);
+                assert!(h.app.preference_exit.is_some());
+                assert_eq!(h.app.navigation.page(), Page::Settings as usize);
+                assert!(h.app.editor.is_none());
+                h.app.preference_exit = None;
+            }
+            h.app.navigate(Route::Preferences(Preferences::Appearance));
+            assert!(h.app.preference_exit.is_none());
+            assert_eq!(
+                h.app.navigation.settings(),
+                Preferences::Appearance as usize
+            );
+            // A dirty draft can also exist outside Settings (e.g. keyboard scale reset).
+            h.app.navigation.go(Page::Overview);
+            h.app.quit = true;
+            h.frame(vec![]);
+            assert!(!h.app.quit);
+            assert!(matches!(h.app.preference_exit, Some(PreferenceExit::Quit)));
+            h.app.preference_exit = None;
+            h.app.settings = h.app.catalog.settings.clone();
+        },
+    );
+}
+
+#[test]
+fn blocked_exclusion_inspection_keeps_navigation_responsive() {
+    isolated(
+        "gui::workflow_tests::blocked_exclusion_inspection_keeps_navigation_responsive",
+        |root| {
+            let mut h = Harness::new(root, egui::vec2(1440., 1000.));
+            h.wait_idle();
+            let (tx, rx) = mpsc::channel();
+            let rx = std::sync::Mutex::new(rx);
+            h.app.exclude_inspection =
+                crate::inspection::Cache::new(Duration::from_secs(60), move |_| {
+                    rx.lock().unwrap().recv().unwrap();
+                    Ok("fixture-exclusion".to_owned())
+                });
+            h.app.excludes_loading = true;
+            h.app.navigation.go(Page::Exclusions);
+            let output = h.frame(vec![]);
+            assert!(
+                Harness::labels(&output)
+                    .iter()
+                    .any(|label| label == "Loading exclusions…")
+            );
+            h.click("Settings");
+            h.click("Appearance");
+            assert_eq!(
+                h.app.navigation.settings(),
+                Preferences::Appearance as usize
+            );
+            assert!(h.app.excludes_loading);
+            tx.send(()).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while h.app.excludes_loading {
+                h.frame(vec![]);
+                assert!(Instant::now() < deadline);
+                thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(h.app.original, "fixture-exclusion");
+        },
+    );
+}

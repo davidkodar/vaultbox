@@ -585,7 +585,18 @@ impl Runtime {
         self.dispatching = Some(rx);
         self.permit = Some(permit);
         self.dispatch_worker = Some(thread::spawn(move || {
-            let result = match store(&mut plans, &path) {
+            let result = match (|| -> anyhow::Result<()> {
+                let previous = crate::plans::Plans::load(&path)?;
+                for plan in &plans.items {
+                    if !previous.items.iter().any(|old| old.id == plan.id) {
+                        anyhow::ensure!(
+                            plan.folders.iter().all(|folder| folder.is_dir()),
+                            "Some source folders do not exist on this computer. Review the paths before saving this plan"
+                        );
+                    }
+                }
+                store(&mut plans, &path)
+            })() {
                 Ok(()) => {
                     let warning = history::append(&history_path, &entry)
                         .err()

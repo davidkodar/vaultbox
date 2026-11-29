@@ -1,6 +1,5 @@
 use eframe::egui::{self, Color32};
 use std::{
-    fs,
     path::PathBuf,
     sync::{
         Arc,
@@ -12,6 +11,7 @@ use vaultbox::catalog::Appearance;
 
 pub struct Theme {
     last: Instant,
+    palette: crate::inspection::Cache<Vec<PathBuf>, Option<toml::Value>>,
     signature: String,
     pub source: String,
     system: Arc<AtomicU8>,
@@ -60,6 +60,15 @@ impl Theme {
             }
         });
         Self {
+            palette: crate::inspection::Cache::new(
+                Duration::from_secs(1),
+                |paths: Vec<PathBuf>| {
+                    paths
+                        .iter()
+                        .find_map(|p| crate::inspection::read_text(p, 65536).ok())
+                        .and_then(|s| toml::from_str(&s).ok())
+                },
+            ),
             last: Instant::now() - Duration::from_secs(5),
             signature: String::new(),
             source: String::new(),
@@ -79,13 +88,16 @@ impl Theme {
         self.last = Instant::now();
         let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
         let palette = if choice == Appearance::Automatic {
-            [
-                home.join(".local/state/omarchy/current/theme/colors.toml"),
-                home.join(".config/omarchy/current/theme/colors.toml"),
-            ]
-            .iter()
-            .find_map(|p| fs::read_to_string(p).ok())
-            .and_then(|s| toml::from_str::<toml::Value>(&s).ok())
+            self.palette
+                .get(
+                    vec![
+                        home.join(".local/state/omarchy/current/theme/colors.toml"),
+                        home.join(".config/omarchy/current/theme/colors.toml"),
+                    ],
+                    ctx,
+                )
+                .cloned()
+                .flatten()
         } else {
             None
         };
