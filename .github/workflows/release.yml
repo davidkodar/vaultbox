@@ -55,9 +55,15 @@ jobs:
       - name: Install and smoke-test the Arch package
         shell: bash
         run: |
+          # The minimal Arch image excludes documentation by default. Test the
+          # complete package payload, as installed on a normal desktop.
+          sed -i '/^NoExtract[[:space:]]*=/d' /etc/pacman.conf
           pacman -U --noconfirm dist/vaultbox-*.pkg.tar.zst
           vaultbox --version
           pacman -Qkk vaultbox
+          test -s /usr/share/doc/vaultbox/README.md
+          test -s /usr/share/doc/vaultbox/SECURITY.md
+          test -s /usr/share/doc/vaultbox/INSTALLATION.md
           desktop-file-validate /usr/share/applications/vaultbox.desktop
           pacman -R --noconfirm vaultbox
           (cd dist && sha256sum ./*.pkg.tar.zst ./*.tar.gz > SHA256SUMS)
