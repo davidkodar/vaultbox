@@ -35,6 +35,7 @@ mod path_edit;
 mod plan_monitor;
 mod plans;
 mod process;
+mod project_updates;
 mod provider_logo;
 #[cfg(test)]
 mod provider_tests;

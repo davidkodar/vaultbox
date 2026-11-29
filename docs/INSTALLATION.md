@@ -234,3 +234,22 @@ entry can shadow the system package. Fully quit Vaultbox, move those old files
 out of the launcher/PATH locations, then launch `/usr/bin/vaultbox open`. Keep
 your settings and credential directories. Do not use `bin/install` to update a
 pacman-managed installation; use a newer package with `pacman -U`.
+
+## Check for a published update
+
+Open **Settings → About → Check published updates**. This explicit action contacts
+the Vaultbox project on GitHub; it sends no storage configuration or credentials.
+The result compares numbered releases, not individual development commits.
+
+For a pacman-owned Vaultbox installation and a newer matching Arch release, choose
+a download folder and **Download and verify package**. Vaultbox verifies SHA256
+against the project's published release record and then provides an installation
+command for you to review. It does not run pacman, replace the app or stop jobs.
+Finish active work before upgrading and restart when convenient. Checksums verify
+agreement with the project's record, not independent publisher authenticity.
+
+User-level and unrecognized installations receive installation-specific guidance
+instead of an Arch upgrade command. Keep using the user installer for source builds;
+follow the documented migration before switching to pacman. Package-revision-only
+changes and unreleased development commits remain available through the release
+page/source workflow; the in-app check reports newer numbered releases.

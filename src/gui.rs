@@ -520,6 +520,7 @@ pub(crate) struct Gui {
     pub(crate) transparency_supported: bool,
     schedules_paused: bool,
     update_status: crate::update_status::Monitor,
+    project_updates: crate::project_updates::Panel,
     workbench: crate::workbench::Workbench,
     catalog: Catalog,
     c: Config,
@@ -843,6 +844,7 @@ impl Gui {
             transparency_supported: false,
             schedules_paused: false,
             update_status: crate::update_status::Monitor::new(),
+            project_updates: Default::default(),
             workbench,
             catalog,
             c,
@@ -2270,7 +2272,7 @@ impl Gui {
             SecuritySection::Tools => self.status.tool_checks.clone(),
         }
     }
-    fn about(&self, ui: &mut egui::Ui) {
+    fn about(&mut self, ui: &mut egui::Ui) {
         const REPOSITORY: &str = "https://github.com/davidkodar/vaultbox";
         Self::card(ui, |ui| {
             ui.heading("Vaultbox");
@@ -2300,6 +2302,9 @@ impl Gui {
         Self::card(ui, |ui| {
             ui.heading("Project & updates");
             ui.label(self.update_status.description());
+            if let Some(path) = self.project_updates.ui(ui) {
+                self.start(Action::Open(path));
+            }
             ui.label("Get the source, installation instructions and project updates on GitHub.");
             ui.horizontal_wrapped(|ui| {
                 ui.hyperlink_to("GitHub repository", REPOSITORY);
@@ -2311,7 +2316,7 @@ impl Gui {
                 );
                 ui.hyperlink_to("Report an issue", format!("{REPOSITORY}/issues"));
             });
-            ui.small("The repository is currently private. These project links require a GitHub account with access. Updates are installed manually.");
+            ui.small("Vaultbox is open source. Updates are reviewed and installed explicitly; active jobs are not stopped by update checks or downloads.");
         });
         ui.add_space(8.);
         Self::card(ui, |ui| {
@@ -2357,7 +2362,7 @@ impl Gui {
                     format!("{REPOSITORY}/blob/main/SECURITY.md"),
                 );
             });
-            ui.small("These summaries work offline. Linked guides currently require repository access. No independent security audit is claimed.");
+            ui.small("These summaries work offline. Linked guides are public. No independent security audit is claimed.");
         });
         ui.add_space(8.);
         Self::card(ui, |ui| {
@@ -3442,7 +3447,7 @@ if ui.button("Cancel").clicked(){self.cleanup=false;}});});
                         }
                         if ui.button("Keep Vaultbox open").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) { self.quit = false; }
                     });
-                    if self.setup_running() { ui.small("Finish or close storage setup before quitting."); }
+                    if self.setup_running() { ui.small("Finish or cancel setup and update tasks before quitting."); }
                 });
         }
     }
@@ -3490,6 +3495,7 @@ impl Gui {
     }
     fn setup_running(&self) -> bool {
         self.cloud_credentials.busy()
+            || self.project_updates.busy()
             || self
                 .recovery_bundle
                 .as_ref()
@@ -3512,6 +3518,10 @@ impl Gui {
             self.execution.stop();
         }
         self.update_status.poll();
+        self.project_updates.poll();
+        if self.execution.stopping() {
+            self.project_updates.cancel();
+        }
         self.cloud_credentials.poll(ctx);
         if let Some(rx) = &self.status_refresh {
             match rx.try_recv() {

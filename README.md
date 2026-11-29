@@ -34,6 +34,9 @@ Backups, without copying credentials. Keep it outside the computer you protect.
 **Laptop-friendly plans:** optional AC-power and unmetered-network checks, explicit
 Run anyway, and per-plan upload/download limits.
 
+**Reviewed updates:** explicit published-release checks and checksum-verified Arch
+downloads for pacman installations, with guidance for other installation methods.
+
 ## Local and USB backups
 
 Choose **Add storage → Local or USB drive…** to create an encrypted restic backup
