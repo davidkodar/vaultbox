@@ -223,16 +223,22 @@ fn question(ui: &mut egui::Ui, wizard: &mut Wizard) {
                         ui.radio_value(&mut wizard.answer, example.value.clone(), &example.help);
                     }
                 } else {
-                    let response = ui.add(
-                        egui::TextEdit::singleline(&mut wizard.answer)
-                            .password(sensitive)
-                            .hint_text(if sensitive {
-                                "Enter credential"
-                            } else {
-                                "Enter value"
-                            })
-                            .desired_width(f32::INFINITY),
-                    );
+                    let response = if sensitive {
+                        crate::password_prompt::field(
+                            ui,
+                            ("provider-secret", &q.name),
+                            "Connection credential",
+                            "Enter the requested password or access key",
+                            &mut wizard.answer,
+                            true,
+                        )
+                    } else {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut wizard.answer)
+                                .hint_text("Enter value")
+                                .desired_width(f32::INFINITY),
+                        )
+                    };
                     if sensitive {
                         response.on_hover_text("This value is passed locally to rclone and is excluded from Activity history.");
                     }

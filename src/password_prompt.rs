@@ -2,6 +2,53 @@
 use eframe::egui;
 use zeroize::Zeroize;
 
+/// A clearly identifiable secret input, shared by setup and unlock screens.
+/// Visibility is controlled by the caller; no secret is copied into UI state.
+pub fn field(
+    ui: &mut egui::Ui,
+    id: impl std::hash::Hash,
+    label: &str,
+    hint: &str,
+    value: &mut String,
+    masked: bool,
+) -> egui::Response {
+    let id = ui.make_persistent_id(id);
+    ui.strong(label);
+    ui.add_space(4.);
+    let focused = ui.memory(|memory| memory.has_focus(id));
+    let response = ui
+        .scope(|ui| {
+            let text = ui.visuals().text_color();
+            let border = text.gamma_multiply(0.55);
+            let focus = ui.visuals().selection.bg_fill;
+            let visuals = ui.visuals_mut();
+            visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.2_f32, border);
+            visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.5_f32, text);
+            visuals.selection.stroke = egui::Stroke::new(2_f32, focus);
+            ui.add(
+                egui::TextEdit::singleline(value)
+                    .id(id)
+                    .password(masked)
+                    .hint_text(hint)
+                    .desired_width(f32::INFINITY)
+                    .margin(egui::vec2(12., 12.)),
+            )
+        })
+        .inner;
+    if focused {
+        ui.painter().rect_stroke(
+            response.rect.expand(2.),
+            4.,
+            egui::Stroke::new(2_f32, ui.visuals().selection.bg_fill),
+        );
+    }
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::TextEdit, ui.is_enabled(), label)
+    });
+    ui.add_space(6.);
+    response
+}
+
 #[derive(Default)]
 pub struct Prompt {
     request: Option<String>,
@@ -54,29 +101,9 @@ impl Prompt {
                             });
                     });
                 ui.add_space(12.);
-                ui.strong("Backup repository password");
                 ui.label("Use the password chosen when this backup repository was created.");
-                let outline = if self.focused {
-                    ui.visuals().selection.stroke.color
-                } else {
-                    ui.visuals().text_color()
-                };
-                let field = egui::Frame::none()
-                    .fill(ui.visuals().extreme_bg_color)
-                    .stroke(egui::Stroke::new(1.5_f32, outline))
-                    .rounding(4.)
-                    .inner_margin(12.)
-                    .show(ui, |ui| {
-                        ui.add(
-                            egui::TextEdit::singleline(password)
-                                .id_source(("backup-password-field", request))
-                                .password(!self.reveal)
-                                .hint_text("Enter backup password here")
-                                .desired_width(f32::INFINITY)
-                                .frame(false),
-                        )
-                    })
-                    .inner;
+                let field = field(ui, ("backup-password-field", request),
+                    "Backup repository password", "Enter your backup password", password, !self.reveal);
                 if !self.focused {
                     field.request_focus();
                     self.focused = true;

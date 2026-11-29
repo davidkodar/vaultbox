@@ -163,12 +163,9 @@ impl Panel {
                 egui::Frame::group(ui.style()).rounding(10.).inner_margin(14.).show(ui, |ui| {
                     ui.strong(if enabled { "Unlock this computer's credential store" } else { "1. Save your recovery passphrase" });
                     ui.label(if enabled { "Recovery passphrase · leave empty to use your desktop keyring" } else { "Create a unique recovery passphrase · at least 16 characters" });
-                    ui.add(egui::TextEdit::singleline(&mut self.password).password(true)
-                        .hint_text("Credential-store recovery passphrase").desired_width(f32::INFINITY));
+                    crate::password_prompt::field(ui, "store-password", "Recovery passphrase", "Enter your credential-store passphrase", &mut self.password, true);
                     if !enabled {
-                        ui.label("Confirm recovery passphrase");
-                        ui.add(egui::TextEdit::singleline(&mut self.confirm).password(true)
-                            .hint_text("Repeat your recovery passphrase").desired_width(f32::INFINITY));
+                        crate::password_prompt::field(ui, "store-confirm", "Confirm recovery passphrase", "Enter the same passphrase again", &mut self.confirm, true);
                         ui.checkbox(&mut self.recovery, "I saved this recovery passphrase in a separate password manager");
                         if !self.confirm.is_empty() && self.password != self.confirm {
                             ui.colored_label(ui.visuals().warn_fg_color, "The passphrases do not match yet.");

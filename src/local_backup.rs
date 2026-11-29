@@ -282,8 +282,8 @@ impl Wizard {
                         ui.separator(); ui.strong(if self.existing { "Unlock your existing backup" } else { "Choose a backup encryption password" });
                         if !self.existing { ui.small("Use a password or passphrase of at least 16 characters."); }
                         ui.label("Requested by restic to encrypt or unlock this repository. No cloud password is needed. The password is used for setup only; configure remembering it in Backups afterward.");
-                        ui.add(egui::TextEdit::singleline(&mut self.password).password(true).hint_text("Backup repository password"));
-                        if !self.existing { ui.add(egui::TextEdit::singleline(&mut self.confirm).password(true).hint_text("Confirm backup password")); ui.checkbox(&mut self.recovery, "I saved this password somewhere outside this computer"); }
+                        crate::password_prompt::field(ui, "local-password", "Backup repository password", "Enter your backup password", &mut self.password, true);
+                        if !self.existing { crate::password_prompt::field(ui, "local-confirm", "Confirm backup password", "Enter the same password again", &mut self.confirm, true); ui.checkbox(&mut self.recovery, "I saved this password somewhere outside this computer"); }
                     });
                 });
                 if self.inspection.is_some() { ui.spinner(); ui.label("Checking mounted filesystem…"); }
