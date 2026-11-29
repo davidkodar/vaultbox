@@ -70,6 +70,7 @@ enum Action {
     Snapshots,
     Save(String, String),
     Catalog(Box<Catalog>),
+    Register(Box<crate::registration::Completed>),
     Shutdown,
 }
 impl Action {
@@ -99,6 +100,7 @@ impl Action {
             Self::Service(s) => s,
             Self::Snapshots => "List snapshots",
             Self::Save(..) => "Save exclusions",
+            Self::Register(_) => "Add completed storage",
             Self::Catalog(_) => "Save providers and settings",
             Self::Shutdown => "Close Vaultbox",
         }
@@ -370,6 +372,25 @@ impl Worker {
             Action::ReloadExclusions => {
                 let text = fs::read_to_string(&self.c.excludes)?;
                 let _ = self.tx.send(Event::Exclusions(text));
+                Ok(())
+            }
+            Action::Register(completed) => {
+                let registration = completed.prepare(&self.catalog)?;
+                if *registration.active_config() != self.c && self.c.backup_enabled {
+                    if self.mount.is_some() {
+                        self.unmount()?;
+                    }
+                    ensure!(
+                        !mounted(&self.c.backup_mount)?,
+                        "Unmount the existing backup browser before changing providers"
+                    );
+                }
+                let (catalog, revision) =
+                    registration.persist(&self.path, self.revision.as_deref())?;
+                self.revision = Some(revision);
+                self.c = catalog.active_config().clone();
+                self.catalog = catalog;
+                let _ = self.tx.send(Event::Catalog(self.catalog.clone()));
                 Ok(())
             }
             Action::Catalog(catalog) => {
@@ -918,6 +939,7 @@ impl Gui {
                 | Action::Service(_)
                 | Action::InstallMount(_)
                 | Action::Catalog(_)
+                | Action::Register(_)
         );
         if matches!(action, Action::Refresh) {
             self.last_refresh = Instant::now();
@@ -958,6 +980,16 @@ impl Gui {
             self.pending = Some(action);
         } else {
             self.send(action, String::new(), false);
+        }
+    }
+    fn register_completed(&mut self, completed: crate::registration::Completed) {
+        if self.excludes != self.original {
+            self.error = Some("Save or discard your exclude edits before adding storage. Your completed setup remains available to retry.".into());
+            return;
+        }
+        match completed.prepare(&self.catalog) {
+            Ok(_) => self.start(Action::Register(Box::new(completed))),
+            Err(error) => self.error = Some(format!("Cannot add storage: {error:#}")),
         }
     }
     fn save_catalog(&mut self, mut catalog: Catalog) {
@@ -3115,10 +3147,9 @@ impl Gui {
                     }
                 }
                 Some(crate::local_backup::Choice::Add(profile)) => {
-                    let mut catalog = self.catalog.clone();
-                    catalog.active = profile.id.clone();
-                    catalog.profiles.push(*profile);
-                    self.save_catalog(catalog);
+                    self.register_completed(crate::registration::Completed::profile(
+                        *profile, None,
+                    ));
                     self.navigation.backups(Backup::Settings);
                 }
                 Some(crate::local_backup::Choice::Close) => keep = false,
@@ -4286,33 +4317,17 @@ impl Gui {
                 }
             };
             let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
-            let mut c = Config::defaults(&home);
-            c.name = wizard.name.clone();
-            c.capacity_source = CapacitySource::Rclone;
-            c.quota_remote = format!("{}:", wizard.remote);
-            c.vault_remote = c.quota_remote.clone();
-            c.vault_enabled = false;
-            c.backup_enabled = false;
-            c.password_file = None;
-            c.ssh_alias.clear();
-            c.repository.clear();
-            c.vault_mount = home.join("mnt").join(&id).join("files");
-            c.backup_mount = home.join("mnt").join(&id).join("snapshots");
-            let mut catalog = self.catalog.clone();
-            catalog.active = id.clone();
             let provider = crate::onboarding::PROVIDERS[wizard.provider];
             let brand = crate::provider_logo::Brand::from_backend(provider.backend)
-                .or_else(|| crate::provider_logo::Brand::from_name(provider.name));
-            if let Some(brand) = brand {
-                catalog
-                    .settings
-                    .provider_logos
-                    .insert(id.clone(), brand.key().into());
-            }
-            if !catalog.profiles.iter().any(|p| p.id == id) {
-                catalog.profiles.push(Profile { id, config: c });
-            }
-            self.save_catalog(catalog);
+                .or_else(|| crate::provider_logo::Brand::from_name(provider.name))
+                .map(|brand| brand.key().to_string());
+            self.register_completed(crate::registration::Completed::cloud(
+                &home,
+                id,
+                wizard.name.clone(),
+                &wizard.remote,
+                brand,
+            ));
             self.navigation.go(Page::Overview);
         }
         if !outcome.close {
@@ -4342,7 +4357,7 @@ impl Gui {
                 ui.heading("Encrypted storage created");
                 ui.label(if wizard.kind==crate::provision::Kind::Live {"The encrypted remote is ready for file browsing. Mount setup is a separate step."}else{"The encrypted backup repository is ready. Add it to Vaultbox, then create a backup plan."});
                 ui.label(if wizard.kind==crate::provision::Kind::Live {profile.config.vault_remote.clone()}else{profile.config.repository.clone()});
-                if ui.add_enabled(!self.legacy_permit.is_some(),egui::Button::new("Add workflow to Vaultbox")).clicked(){let mut catalog=self.catalog.clone();if let Some(brand) = self.provider_brand(&wizard.source) { catalog.settings.provider_logos.insert(profile.id.clone(), brand.key().into()); }catalog.profiles.push(profile.clone());catalog.active=profile.id.clone();self.save_catalog(catalog);}
+                if ui.add_enabled(!self.legacy_permit.is_some(),egui::Button::new("Add workflow to Vaultbox")).clicked(){let brand = self.provider_brand(&wizard.source).map(|brand| brand.key().to_string());self.register_completed(crate::registration::Completed::profile(profile.clone(), brand));}
                 ui.small("If adding the workflow fails, retry or close this window and import it later using the identifier above. Closing does not delete the created storage.");
             } else {
                 ui.label(format!("Step {} of 3",wizard.step+1));

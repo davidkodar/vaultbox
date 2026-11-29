@@ -305,3 +305,14 @@ transitions instead of coordinating separate numeric fields. Explicit backup and
 credential destinations choose their subsection and clear stale focus; sidebar
 page changes retain the previously chosen subsection. Unknown existing-window
 messages preserve the current route, while fresh startup still honors the guide.
+
+## Completed setup registration
+
+Cloud authorization, local repository setup and encrypted-workflow creation hand
+completed profiles to `registration::Completed`. Registration owns cloud profile
+defaults, exact-identity retry checks, branding preservation, validation and
+revision-checked catalog persistence. A retry of the same identity/configuration
+is idempotent; an existing identity with different configuration is rejected.
+The desktop storage worker still owns mount cleanup before changing the active
+provider, and adopts the returned catalog only after persistence succeeds.
+Setup dialogs retain completed storage on failure so retry never recreates it.

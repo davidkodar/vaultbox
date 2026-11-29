@@ -42,6 +42,7 @@ mod rclone_document;
 mod recovery_apply;
 mod recovery_copies_ui;
 mod recovery_ui;
+mod registration;
 mod rehearsal;
 mod repository_access;
 mod retention;
