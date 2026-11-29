@@ -322,10 +322,65 @@ struct JobFilter {
     selected_provider: bool,
     automatic: Option<bool>,
     state: u8,
+    show_browsing: bool,
+    query: String,
+}
+
+fn activity_paths(task: &Task) -> String {
+    match task {
+        Task::List { directory }
+        | Task::Analyze { directory, .. }
+        | Task::SnapshotFiles { directory, .. } => directory.clone(),
+        Task::Upload { source, directory } => format!("{} {directory}", source.display()),
+        Task::Download {
+            path, destination, ..
+        } => format!("{path} {}", destination.display()),
+        Task::Mkdir { path } => path.clone(),
+        Task::Rename {
+            source,
+            destination,
+            ..
+        }
+        | Task::Trash {
+            source,
+            destination,
+            ..
+        } => format!("{source} {destination}"),
+        Task::Backup { folders, .. } => folders
+            .iter()
+            .map(|p| p.to_string_lossy())
+            .collect::<Vec<_>>()
+            .join(" "),
+        Task::Restore {
+            paths, destination, ..
+        }
+        | Task::RehearseRestore {
+            paths, destination, ..
+        } => format!("{} {}", paths.join(" "), destination.display()),
+        Task::FindBackup { query } => query.clone(),
+        _ => String::new(),
+    }
 }
 impl JobFilter {
     fn matches(&self, job: &crate::jobs::Job, provider: &str) -> bool {
-        (!self.selected_provider || job.provider_id == provider)
+        self.matches_scope(job, provider) && !self.hides_browsing(job)
+    }
+    fn hides_browsing(&self, job: &crate::jobs::Job) -> bool {
+        !self.show_browsing
+            && job.state == State::Succeeded
+            && matches!(
+                job.task,
+                Task::List { .. } | Task::Snapshots | Task::SnapshotFiles { .. }
+            )
+    }
+    fn matches_scope(&self, job: &crate::jobs::Job, provider: &str) -> bool {
+        let query = self.query.trim().to_lowercase();
+        let search_match = query.is_empty()
+            || job.task.label().to_lowercase().contains(&query)
+            || job.provider_name.to_lowercase().contains(&query)
+            || activity_paths(&job.task).to_lowercase().contains(&query);
+        search_match
+            && (!self.selected_provider || job.provider_id == provider)
             && self
                 .automatic
                 .is_none_or(|automatic| automatic == job.automatic)
@@ -334,6 +389,7 @@ impl JobFilter {
                 2 => matches!(job.state, State::Failed | State::Interrupted),
                 3 => job.state == State::Succeeded,
                 4 => job.state == State::Cancelled,
+                5 => job.state == State::Interrupted,
                 _ => true,
             }
     }
@@ -3581,20 +3637,17 @@ wait_for_network: true, conditions: Default::default(),
                     ui.selectable_value(&mut self.job_filter.automatic, Some(false), "Manual");
                     ui.selectable_value(&mut self.job_filter.automatic, Some(true), "Automatic");
                 });
-            let states = [
-                "All states",
-                "Queued or running",
-                "Needs attention",
-                "Succeeded",
-                "Cancelled",
-            ];
-            egui::ComboBox::from_id_salt("jobs-state-filter")
-                .selected_text(states[self.job_filter.state as usize])
-                .show_ui(ui, |ui| {
-                    for (index, label) in states.iter().enumerate() {
-                        ui.selectable_value(&mut self.job_filter.state, index as u8, *label);
-                    }
-                });
+            ui.add(egui::TextEdit::singleline(&mut self.job_filter.query)
+                .hint_text("Search operations, storage or paths")
+                .desired_width(260.));
+            ui.menu_button("More filters", |ui| {
+                ui.label("Job status");
+                for (index, label) in ["All states", "Queued or running", "Needs attention", "Succeeded", "Cancelled", "Interrupted"].iter().enumerate() {
+                    ui.selectable_value(&mut self.job_filter.state, index as u8, *label);
+                }
+            });
+            ui.checkbox(&mut self.job_filter.show_browsing, "Show browsing activity")
+                .on_hover_text("Include successful folder and snapshot listings. Running, failed, cancelled and interrupted jobs are never hidden by this option.");
             if ui.button("Clear filters").clicked() {
                 self.job_filter = JobFilter::default();
             }
@@ -3614,10 +3667,25 @@ wait_for_network: true, conditions: Default::default(),
             .iter()
             .filter(|job| job.state.unfinished())
             .count();
-        ui.small(format!(
-            "{visible} of {} retained jobs · {pending} queued or running across all providers",
-            self.runtime.jobs().len()
-        ));
+        let hidden = self
+            .runtime
+            .jobs()
+            .iter()
+            .filter(|job| {
+                self.job_filter.matches_scope(job, &p.id) && self.job_filter.hides_browsing(job)
+            })
+            .count();
+        ui.small(format!("{visible} operations shown · {hidden} successful browsing checks hidden · {pending} queued or running across all providers"));
+        if self.job_filter.state >= 3 {
+            ui.small(format!(
+                "Status filter: {}",
+                match self.job_filter.state {
+                    3 => "Succeeded",
+                    4 => "Cancelled",
+                    _ => "Interrupted",
+                }
+            ));
+        }
         if visible == 0 {
             let (title, description) = if self.runtime.jobs().is_empty() {
                 (
@@ -3637,7 +3705,7 @@ wait_for_network: true, conditions: Default::default(),
             } else {
                 (
                     "No matching jobs",
-                    "Try a different provider, source or state, or clear filters to see all retained jobs.",
+                    "Adjust your search or filters, or enable Show browsing activity to include successful folder and snapshot listings.",
                 )
             };
             crate::activity_ui::empty_state(ui, title, description);
@@ -5979,6 +6047,42 @@ mod tests {
         job.state = State::Cancelled;
         assert!(!filter.matches(&job, &p.id));
         filter.state = 4;
+        assert!(filter.matches(&job, &p.id));
+        filter = JobFilter::default();
+        job.state = State::Succeeded;
+        job.task = Task::List {
+            directory: "/Documents/Report".into(),
+        };
+        assert!(!filter.matches(&job, &p.id));
+        assert!(filter.hides_browsing(&job));
+        filter.show_browsing = true;
+        filter.query = "documents/report".into();
+        assert!(filter.matches(&job, &p.id));
+        filter.query = "no matching path".into();
+        assert!(!filter.matches(&job, &p.id));
+        filter.query = job.provider_name.to_lowercase();
+        assert!(filter.matches(&job, &p.id));
+        filter = JobFilter::default();
+        for state in [
+            State::Queued,
+            State::Running,
+            State::Failed,
+            State::Interrupted,
+            State::Cancelled,
+        ] {
+            job.state = state;
+            assert!(
+                filter.matches(&job, &p.id),
+                "Browsing status {state:?} must remain visible"
+            );
+        }
+        job.state = State::Succeeded;
+        job.task = Task::Check { read_data: true };
+        assert!(
+            filter.matches(&job, &p.id),
+            "Integrity checks must not be treated as browsing noise"
+        );
+        filter.query = "check".into();
         assert!(filter.matches(&job, &p.id));
         assert_eq!(
             w.runtime.fixture().jobs[0].state,

@@ -80,7 +80,16 @@ pub fn badge(ui: &mut egui::Ui, status: &str) {
 }
 
 fn widths(width: f32) -> [f32; 6] {
-    [(width - 612.).max(100.), 140., 108., 72., 178., 64.]
+    let flexible = (width - 472.).max(240.);
+    let storage = (flexible * 0.42).clamp(170., 420.);
+    [
+        (flexible - storage).max(100.),
+        storage,
+        108.,
+        72.,
+        178.,
+        64.,
+    ]
 }
 fn cell(ui: &mut egui::Ui, width: f32, body: impl FnOnce(&mut egui::Ui)) {
     ui.allocate_ui_with_layout(
