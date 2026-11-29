@@ -177,11 +177,13 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let executable = d.path().join("fixture $literal\\name");
         let output = d.path().join("received");
+        let done = d.path().join("done");
         fs::write(
             &executable,
             format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n",
-                output.display()
+                "#!/bin/sh\nset -e\n: > '{0}'\nsleep 0.1\nprintf '%s\\n' \"$@\" > '{0}'\n: > '{1}'\n",
+                output.display(),
+                done.display()
             ),
         )
         .unwrap();
@@ -199,9 +201,11 @@ mod tests {
             .unwrap();
         assert!(status.success());
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-        while !output.exists() && std::time::Instant::now() < deadline {
+        // gio launches asynchronously; an existing output file can still be empty.
+        while !done.exists() && std::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
+        assert!(done.exists(), "desktop launcher fixture did not finish");
         assert_eq!(
             fs::read_to_string(output).unwrap(),
             format!("--config\n{}\nbackground\n", setup.config.display())
