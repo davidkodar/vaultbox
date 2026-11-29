@@ -39,3 +39,41 @@ document.getElementById('copy-install').addEventListener('click', async () => {
     status.textContent = 'Select and copy the highlighted command. Clipboard access is unavailable.';
   }
 });
+
+// Progressive enhancement: all instructions remain visible without JavaScript.
+const walkTabs = [...document.querySelectorAll('[data-walk]')];
+const walkPanels = [...document.querySelectorAll('.walk-panel')];
+let walkStep = 0;
+function showWalk(index, focusTab = false) {
+  walkStep = Math.max(0, Math.min(index, walkPanels.length - 1));
+  walkTabs.forEach((tab, i) => {
+    tab.setAttribute('aria-selected', String(i === walkStep));
+    tab.tabIndex = i === walkStep ? 0 : -1;
+    walkPanels[i].hidden = i !== walkStep;
+    walkPanels[i].setAttribute('role', 'tabpanel');
+    walkPanels[i].setAttribute('aria-labelledby', tab.id);
+    walkPanels[i].tabIndex = 0;
+  });
+  document.getElementById('walk-back').disabled = walkStep === 0;
+  document.getElementById('walk-next').disabled = walkStep === walkPanels.length - 1;
+  document.getElementById('walk-count').textContent = `Step ${walkStep + 1} of ${walkPanels.length}`;
+  if (focusTab) walkTabs[walkStep].focus();
+}
+if (walkTabs.length && walkTabs.length === walkPanels.length) {
+  document.querySelector('.walk-tabs').hidden = false;
+  document.querySelector('.walk-actions').hidden = false;
+  walkTabs.forEach((tab, index) => {
+    tab.addEventListener('click', () => showWalk(index));
+    tab.addEventListener('keydown', event => {
+      let next;
+      if (event.key === 'ArrowRight') next = (index + 1) % walkTabs.length;
+      if (event.key === 'ArrowLeft') next = (index + walkTabs.length - 1) % walkTabs.length;
+      if (event.key === 'Home') next = 0;
+      if (event.key === 'End') next = walkTabs.length - 1;
+      if (next !== undefined) { event.preventDefault(); showWalk(next, true); }
+    });
+  });
+  document.getElementById('walk-back').addEventListener('click', () => showWalk(walkStep - 1, true));
+  document.getElementById('walk-next').addEventListener('click', () => showWalk(walkStep + 1, true));
+  showWalk(0);
+}
