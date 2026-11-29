@@ -25,6 +25,7 @@ pub enum Readiness {
     CheckingSources,
     SourceAttention,
     Offline,
+    Laptop(&'static str),
     Ready,
 }
 impl Readiness {
@@ -45,6 +46,7 @@ impl Readiness {
     }
     pub fn explanation(self) -> &'static str {
         match self {
+            Self::Laptop(reason) => reason,
             Self::CheckingSources => {
                 "Checking selected backup folders and exclusions in the background. No backup has started."
             }
@@ -101,6 +103,8 @@ impl Readiness {
                     "checking selected folders"
                 } else if self == Self::SourceAttention {
                     "needs attention"
+                } else if matches!(self, Self::Laptop(_)) {
+                    "waiting for laptop preferences"
                 } else if self == Self::Offline {
                     "waiting for network"
                 } else if self == Self::DestinationDrive {
@@ -182,6 +186,9 @@ pub fn readiness(
         && jobs.network_state() == crate::network_status::State::Offline
     {
         return Readiness::Offline;
+    }
+    if let Some(reason) = jobs.condition_wait(&plan.conditions, &plan.config.repository) {
+        return Readiness::Laptop(reason);
     }
     if jobs.jobs().iter().any(|j| {
         j.state.unfinished() && matches!(&j.task,Task::Backup{tag:Some(tag),..} if *tag==plan.tag())
@@ -286,6 +293,7 @@ mod tests {
         plans.items.push(Plan {
             computer: None,
             wait_for_network: true,
+            conditions: Default::default(),
             source_mounts: None,
             id: "plan".into(),
             name: "Daily".into(),
@@ -893,6 +901,7 @@ mod tests {
                 extra_excludes: Vec::new(),
                 expected_excludes: None,
                 wait_for_network: true,
+                conditions: Default::default(),
                 source_mounts: None,
                 folders: vec![d.path().into()],
                 tag: None,

@@ -70,6 +70,8 @@ pub struct Plan {
     pub source_mounts: Option<Vec<crate::source_mounts::Guard>>,
     #[serde(default = "wait_for_network_default")]
     pub wait_for_network: bool,
+    #[serde(default)]
+    pub conditions: crate::backup_conditions::Policy,
     pub interval_hours: u32,
     pub enabled: bool,
     pub next_due: u64,
@@ -94,6 +96,7 @@ impl Plan {
             tag: Some(self.tag()),
             source_mounts: self.source_mounts.clone(),
             wait_for_network: self.wait_for_network,
+            conditions: self.conditions.clone(),
             extra_excludes: vec![],
             expected_excludes: None,
         }
@@ -258,6 +261,7 @@ mod tests {
         let mut p = Plan {
             computer: None,
             wait_for_network: true,
+            conditions: Default::default(),
             source_mounts: None,
             id: "test".into(),
             name: "Documents".into(),

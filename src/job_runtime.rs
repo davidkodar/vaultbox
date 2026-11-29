@@ -24,6 +24,7 @@ pub(crate) enum Message {
     CloudLocked,
     SourceUnavailable(String),
     NetworkOffline,
+    ConditionsUnavailable(String),
     Done(Result<Output, String>),
     SourceLost(String),
 }
@@ -106,6 +107,7 @@ pub struct Runtime {
     journal: Journal,
     source_monitor: crate::source_mounts::Monitor,
     plan_monitor: crate::plan_monitor::Monitor,
+    conditions_monitor: crate::backup_conditions::Monitor,
     network_monitor: crate::network_status::Monitor,
     path: PathBuf,
     blocked: bool,
@@ -174,6 +176,13 @@ pub enum StopOutcome {
 impl Runtime {
     /// Refresh watched inputs and adopt completions once per lifecycle iteration.
     pub fn tick(&mut self, plans: &[crate::plans::Plan]) -> Vec<Event> {
+        let observe = plans.iter().any(|p| p.conditions.observed())
+            || self.journal.jobs.iter().any(|j| {
+                j.automatic
+                    && j.state.unfinished()
+                    && matches!(&j.task, Task::Backup { conditions, .. } if conditions.observed())
+            });
+        self.conditions_monitor.poll(observe);
         self.watch_plans(plans);
         self.watch_sources(
             plans
@@ -246,6 +255,7 @@ impl Runtime {
         Self {
             source_monitor: Default::default(),
             plan_monitor: Default::default(),
+            conditions_monitor: Default::default(),
             network_monitor: Default::default(),
             journal,
             plan_store: Arc::new(crate::plans::Plans::save),
@@ -698,6 +708,16 @@ impl Runtime {
         }
         self.source_monitor.watch(guards);
     }
+    pub fn condition_wait(
+        &self,
+        policy: &crate::backup_conditions::Policy,
+        repository: &str,
+    ) -> Option<&'static str> {
+        policy.waiting(
+            self.conditions_monitor.state(),
+            crate::network_status::remote_repository(repository),
+        )
+    }
     pub fn network_state(&self) -> crate::network_status::State {
         self.network_monitor.state()
     }
@@ -745,6 +765,14 @@ impl Runtime {
             return;
         }
         if waits_for_network(job) && self.network_state() == crate::network_status::State::Offline {
+            return;
+        }
+        if job.automatic
+            && let Task::Backup { conditions, .. } = &job.task
+            && self
+                .condition_wait(conditions, &job.config.repository)
+                .is_some()
+        {
             return;
         }
         let Some(permit) = self.execution.acquire(self.cancel.clone(), false) else {
@@ -799,6 +827,18 @@ impl Runtime {
                 let _ = tx.send(Message::Done(Err(
                     "Cancelled before the operation started.".into(),
                 )));
+                wake();
+                return;
+            }
+            if job.automatic
+                && let Task::Backup { conditions, .. } = &job.task
+                && conditions.observed()
+                && let Some(reason) = conditions.waiting(
+                    crate::backup_conditions::inspect(),
+                    crate::network_status::remote_repository(&job.config.repository),
+                )
+            {
+                let _ = tx.send(Message::ConditionsUnavailable(reason.into()));
                 wake();
                 return;
             }
@@ -1019,6 +1059,7 @@ impl Runtime {
                                         | Message::CloudLocked
                                         | Message::SourceUnavailable(_)
                                         | Message::NetworkOffline
+                                        | Message::ConditionsUnavailable(_)
                                 )
                             })
                         {
@@ -1070,6 +1111,7 @@ impl Runtime {
                 Message::Update(Update::Progress(progress)) => {
                     self.journal.jobs[index].progress = Some(progress)
                 }
+                Message::ConditionsUnavailable(reason) => self.hold_preflight(index, reason),
                 Message::NetworkOffline => {
                     self.network_monitor.record_offline();
                     self.hold_preflight(index, crate::network_status::WAITING.into());
@@ -1287,6 +1329,51 @@ impl Drop for Runtime {
 mod tests {
     use super::*;
     use crate::credentials::{Credentials, Retention};
+    #[test]
+    fn automatic_laptop_hold_does_not_block_an_explicit_manual_run() {
+        let root = tempfile::tempdir().unwrap();
+        let mut runtime = Runtime::new(root.path().join("jobs.json"));
+        let profile = vaultbox::catalog::Profile {
+            id: "fixture".into(),
+            config: vaultbox::Config::defaults(root.path()),
+        };
+        let task = Task::Backup {
+            folders: vec![root.path().into()],
+            computer: None,
+            tag: None,
+            source_mounts: None,
+            extra_excludes: vec![],
+            expected_excludes: None,
+            wait_for_network: false,
+            conditions: crate::backup_conditions::Policy {
+                ac_only: true,
+                ..Default::default()
+            },
+        };
+        assert!(runtime.enqueue_fixture(&profile, task, true));
+        let id = runtime.jobs()[0].id.clone();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let writes = calls.clone();
+        runtime.journal_store = Arc::new(move |_, _| {
+            writes.fetch_add(1, Ordering::Relaxed);
+            anyhow::bail!("stop before any storage tool")
+        });
+        let credentials = Credentials::ephemeral();
+        runtime.launch(&id, String::new(), &credentials, Retention::Once, || {});
+        assert!(!runtime.running());
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        runtime.journal.jobs[0].automatic = false;
+        runtime.launch(&id, String::new(), &credentials, Retention::Once, || {});
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while runtime.running() {
+            runtime.poll();
+            assert!(std::time::Instant::now() < deadline);
+            thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert!(runtime.blocked());
+    }
+
     #[test]
     fn lifecycle_stop_waits_for_adapter_and_durable_queue_cancellation() {
         for cancel_running in [false, true] {
@@ -1704,6 +1791,7 @@ mod tests {
         plans.items.push(crate::plans::Plan {
             computer: None,
             wait_for_network: false,
+            conditions: Default::default(),
             source_mounts: None,
             id: "daily".into(),
             name: "Daily".into(),
@@ -2190,6 +2278,7 @@ mod tests {
                 tag: None,
                 source_mounts: None,
                 wait_for_network: true,
+                conditions: Default::default(),
             },
             true,
         );
@@ -2230,6 +2319,7 @@ mod tests {
                 folders: vec![d.path().into()],
                 tag: Some("fixture-plan".into()),
                 wait_for_network: true,
+                conditions: Default::default(),
                 source_mounts: Some(vec![guard.clone()]),
             },
             true,
@@ -2271,6 +2361,7 @@ mod tests {
                 extra_excludes: Vec::new(),
                 expected_excludes: None,
                 wait_for_network: true,
+                conditions: Default::default(),
                 source_mounts: None,
                 folders: vec![d.path().into()],
                 tag: None

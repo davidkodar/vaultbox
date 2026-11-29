@@ -31,6 +31,9 @@ and required dependencies for confirmation. Then open **Vaultbox** from your app
 **Recovery essentials:** export a reviewed recovery checklist and printable sheet from
 Backups, without copying credentials. Keep it outside the computer you protect.
 
+**Laptop-friendly plans:** optional AC-power and unmetered-network checks, explicit
+Run anyway, and per-plan upload/download limits.
+
 ## Local and USB backups
 
 Choose **Add storage → Local or USB drive…** to create an encrypted restic backup

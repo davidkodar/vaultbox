@@ -971,6 +971,7 @@ fn adopt_live_backup(root: &Path) -> Harness {
             expected_excludes: None,
             source_mounts: Some(guards),
             wait_for_network: false,
+            conditions: Default::default(),
             folders: profile.config.folders.clone(),
             tag: None,
         },

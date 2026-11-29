@@ -696,6 +696,7 @@ pub fn execute(
             source_mounts,
             extra_excludes,
             expected_excludes,
+            conditions,
             ..
         } => {
             if let Some(guards) = source_mounts {
@@ -746,6 +747,7 @@ pub fn execute(
                 .map(|file| file.path())
                 .unwrap_or(&runtime.config.excludes);
             let mut cmd = runtime.restic();
+            conditions.apply_limits(&mut cmd);
             cmd.args(["--json", "backup", "--exclude-file"])
                 .arg(excludes_path);
             if let Some(tag) = tag {
@@ -1262,6 +1264,7 @@ mod tests {
                 expected_excludes: Some("reviewed-rule\n".into()),
                 source_mounts: None,
                 wait_for_network: true,
+                conditions: Default::default(),
                 tag: None,
             },
             &runtime,
@@ -1452,6 +1455,7 @@ mod tests {
                     tag: None,
                     source_mounts: None,
                     wait_for_network: true,
+                    conditions: Default::default(),
                 },
                 &runtime,
                 &cancel,
@@ -1608,6 +1612,7 @@ mod tests {
                 extra_excludes: Vec::new(),
                 expected_excludes: None,
                 wait_for_network: true,
+                conditions: Default::default(),
                 source_mounts: None,
                 folders: vec![source.clone()],
                 tag: Some("vaultbox-plan-fixture".into()),
@@ -1754,6 +1759,7 @@ mod tests {
             extra_excludes: Vec::new(),
             expected_excludes: None,
             wait_for_network: true,
+            conditions: Default::default(),
             source_mounts: None,
             folders: vec![source],
             tag: Some("vaultbox-plan-fixture".into()),

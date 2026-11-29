@@ -2,6 +2,7 @@ mod account;
 mod activity_ui;
 mod background;
 mod backup_browser;
+mod backup_conditions;
 mod backup_health;
 mod backup_review;
 mod build_info;
@@ -292,6 +293,7 @@ impl App {
             folders,
             tag: None,
             wait_for_network: true,
+            conditions: Default::default(),
             source_mounts: None,
         })
     }
@@ -581,6 +583,7 @@ fn main() -> Result<()> {
             extra_excludes: Vec::new(),
             expected_excludes: None,
             wait_for_network: true,
+            conditions: Default::default(),
             source_mounts: None,
             folders: args[1..].iter().map(PathBuf::from).collect(),
             tag: None,

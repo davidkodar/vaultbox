@@ -85,6 +85,7 @@ mod tests {
         let plan = Plan {
             computer: None,
             wait_for_network: true,
+            conditions: Default::default(),
             source_mounts: None,
             id: "daily".into(),
             name: "Daily".into(),
@@ -103,6 +104,7 @@ mod tests {
                 extra_excludes: Vec::new(),
                 expected_excludes: None,
                 wait_for_network: true,
+                conditions: Default::default(),
                 source_mounts: None,
                 folders: plan.folders.clone(),
                 tag: Some(plan.tag())
@@ -147,6 +149,7 @@ mod tests {
             extra_excludes: Vec::new(),
             expected_excludes: None,
             wait_for_network: true,
+            conditions: Default::default(),
             source_mounts: None,
             folders: vec![],
             tag: None,

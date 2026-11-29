@@ -3197,6 +3197,7 @@ impl Gui {
                             tag: Some(crate::computer_recovery::SNAPSHOT_TAG.into()),
                             source_mounts,
                             wait_for_network: true,
+                            conditions: Default::default(),
                         },
                     ) {
                         self.navigation.focus(Focus::Progress);
@@ -3226,6 +3227,7 @@ impl Gui {
                             folders,
                             tag: None,
                             wait_for_network: true,
+                            conditions: Default::default(),
                             source_mounts: None,
                         },
                     ) {

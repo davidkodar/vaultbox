@@ -1218,3 +1218,18 @@ The subprocess output also has a 32 MiB bound: an oversized or incomplete respon
 fails explicitly instead of claiming there were no changes. Results are not saved
 as a filename index. Activity retains the selected snapshot IDs and summary counts;
 compare again after restarting to reload detailed paths.
+
+## Laptop and bandwidth preferences
+
+In **Backups → Plans → Edit plan → Laptop and bandwidth preferences**, optionally
+require AC power or an unmetered connection before automatic backups start.
+Unknown readings wait; metered detection requires NetworkManager's `nmcli`.
+Local repositories ignore the metered preference. A running backup continues if
+power or metering changes; preferences are checked before starting, not a reason
+to interrupt a backup already writing data.
+
+**Run anyway** starts one manual backup when these preferences are waiting.
+Drive identity, source availability and repository safeguards still apply.
+Upload/download limits use KiB/s; zero means unlimited. They apply to the plan's
+restic backup, including manual runs, not other apps or unrelated file transfers.
+Some local filesystem backends do not throttle local disk traffic.

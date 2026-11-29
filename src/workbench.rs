@@ -2376,7 +2376,7 @@ impl Workbench {
                 {
                     let mut plan = crate::plans::Plan {
                         computer: None,
-wait_for_network: true,
+wait_for_network: true, conditions: Default::default(),
                         source_mounts: None,
                         id: jobs::id(),
                         name: self.plan_name.trim().into(),
@@ -2442,7 +2442,7 @@ wait_for_network: true,
                 if !plan.enabled { ui.small("Run now performs one backup. Enable scheduled backups in Edit plan for recurring protection."); }
                 ui.add_space(8.);
                 ui.horizontal_wrapped(|ui|{
-                    if ui.add_enabled(same && !self.runtime.blocked() && !pending,egui::Button::new("Run now")).clicked(){self.enqueue(p,plan.task());}
+                    if ui.add_enabled(same && !self.runtime.blocked() && !pending,egui::Button::new(if self.runtime.condition_wait(&plan.conditions, &plan.config.repository).is_some() { "Run anyway" } else { "Run now" })).on_hover_text("One manual run ignores power and metered preferences; bandwidth limits and drive/restore safeguards still apply").clicked(){self.enqueue(p,plan.task());}
                     if ui.add_enabled(same && !self.runtime.blocked(),egui::Button::new("Edit plan…")).clicked(){match plan_folder_text(&plan.folders) { Ok(text) => { self.plan_folders=text;self.plan_new=false;self.plan_edit=Some(plan.clone()); }, Err(error) => self.error=Some(error.to_string()) }}
                     ui.menu_button("More", |ui| {
                         if ui.add_enabled(same && !self.runtime.blocked(),egui::Button::new("Preview retention")).clicked(){self.enqueue(p,Task::RetentionPreview {tag:plan.tag(),policy:plan.retention.clone()});ui.close_menu();}
@@ -3184,6 +3184,7 @@ wait_for_network: true,
             let plan = crate::plans::Plan {
                 computer: None,
                 wait_for_network: true,
+                conditions: Default::default(),
                 source_mounts: None,
                 id: jobs::id(),
                 name: format!("{} backups", p.config.name),
@@ -3932,6 +3933,13 @@ wait_for_network: true,
                 let credentials=plan.config.password_file.as_ref().is_some_and(|p|p.is_file()) || self.credentials.remembered(&plan.config.repository);
                 ui.add_enabled(credentials || plan.enabled,egui::Checkbox::new(&mut plan.enabled,"Enable scheduled backups"));
                 ui.checkbox(&mut plan.wait_for_network, "Wait for a network connection before automatic remote backups");
+                ui.collapsing("Laptop and bandwidth preferences", |ui| {
+                    ui.checkbox(&mut plan.conditions.ac_only, "Start automatic backups only on AC power");
+                    ui.checkbox(&mut plan.conditions.avoid_metered, "Wait for an unmetered connection for automatic remote backups");
+                    ui.small("Unknown readings wait. Metered detection requires NetworkManager/nmcli. These checks apply before starting; an ongoing backup is not cancelled when power or network changes.");
+                    ui.horizontal_wrapped(|ui| { ui.label("Upload KiB/s"); ui.add(egui::DragValue::new(&mut plan.conditions.upload_kib).range(0..=1_000_000)); ui.label("Download KiB/s"); ui.add(egui::DragValue::new(&mut plan.conditions.download_kib).range(0..=1_000_000)); });
+                    ui.small("0 means unlimited. Limits apply to this plan's restic backups, including manual Run anyway. Local filesystem traffic may not be throttled by the backend.");
+                });
                 ui.small("Manual Run now and local repositories remain available. No external connectivity probe is sent. Turn this off for loopback services or unusual network setups.");
                 if !credentials{ui.small("Remember a validated password in the desktop keyring, or configure a private password file, before enabling unattended backups.");}
                 ui.horizontal(|ui|{ui.label("Every");ui.add(egui::DragValue::new(&mut plan.interval_hours).range(1..=8760).suffix(" hours"));});
@@ -5577,6 +5585,7 @@ mod tests {
             w.plans.items.push(crate::plans::Plan {
                 computer: None,
                 wait_for_network: true,
+                conditions: Default::default(),
                 source_mounts: None,
                 id: id.into(),
                 name: id.into(),
@@ -6332,6 +6341,7 @@ mod tests {
         saved.items.push(crate::plans::Plan {
             computer: None,
             wait_for_network: true,
+            conditions: Default::default(),
             source_mounts: None,
             id: "external-plan".into(),
             name: "External disabled plan".into(),
@@ -6623,6 +6633,7 @@ mod tests {
                 extra_excludes: Vec::new(),
                 expected_excludes: None,
                 wait_for_network: true,
+                conditions: Default::default(),
                 source_mounts: None,
                 folders: vec![d.path().into()],
                 tag: Some("vaultbox-plan-daily".into())
@@ -6726,6 +6737,7 @@ mod tests {
         w.plans.items.push(crate::plans::Plan {
             computer: None,
             wait_for_network: true,
+            conditions: Default::default(),
             source_mounts: None,
             id: "plan".into(),
             name: "Test".into(),
@@ -6781,6 +6793,7 @@ mod tests {
                 extra_excludes: Vec::new(),
                 expected_excludes: None,
                 wait_for_network: true,
+                conditions: Default::default(),
                 source_mounts: None,
                 folders: vec![d.path().into()],
                 tag: None,
@@ -6804,6 +6817,7 @@ mod tests {
         w.plans.items.push(crate::plans::Plan {
             computer: None,
             wait_for_network: true,
+            conditions: Default::default(),
             source_mounts: None,
             id: "plan".into(),
             name: "Test".into(),
@@ -6974,6 +6988,7 @@ mod tests {
         let plan = crate::plans::Plan {
             computer: None,
             wait_for_network: true,
+            conditions: Default::default(),
             source_mounts: None,
             id: "stable".into(),
             name: "Original".into(),
@@ -7044,6 +7059,7 @@ mod tests {
                 extra_excludes: Vec::new(),
                 expected_excludes: None,
                 wait_for_network: true,
+                conditions: Default::default(),
                 source_mounts: None,
                 folders: plan.folders.clone(),
                 tag: Some(plan.tag()),
@@ -7077,6 +7093,7 @@ mod tests {
         let plan = crate::plans::Plan {
             computer: None,
             wait_for_network: true,
+            conditions: Default::default(),
             source_mounts: None,
             id: "stable".into(),
             name: "Original".into(),

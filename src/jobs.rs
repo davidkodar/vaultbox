@@ -57,6 +57,8 @@ pub enum Task {
         source_mounts: Option<Vec<crate::source_mounts::Guard>>,
         #[serde(default = "crate::plans::wait_for_network_default")]
         wait_for_network: bool,
+        #[serde(default)]
+        conditions: crate::backup_conditions::Policy,
         folders: Vec<PathBuf>,
         tag: Option<String>,
     },
@@ -595,6 +597,7 @@ mod tests {
                 extra_excludes: Vec::new(),
                 expected_excludes: None,
                 wait_for_network: true,
+                conditions: Default::default(),
                 source_mounts: None,
                 folders: vec![d.path().into()],
                 tag: None,
@@ -659,6 +662,7 @@ mod tests {
                 extra_excludes: Vec::new(),
                 expected_excludes: None,
                 wait_for_network: true,
+                conditions: Default::default(),
                 source_mounts: None,
                 folders: vec!["/tmp/source".into()],
                 tag: None,

@@ -143,6 +143,7 @@ mod tests {
             folders: vec![folder.clone()],
             source_mounts: None,
             wait_for_network: false,
+            conditions: Default::default(),
             interval_hours: 24,
             enabled: true,
             next_due: 1,
