@@ -279,3 +279,20 @@ into summaries. Jobs interrupted by restart retain their recovery-review hold,
 and are never restored as executable approval. Legacy summary counts are used
 only for historical display, never as an executable selection count. New history
 uses the `recovery_history` task kind; existing undo receipts remain readable.
+
+## Execution lifecycle
+
+Native event-loop iterations advance `Gui::poll`; redraws render and collect user
+intents without polling jobs. Hidden windows keep progressing, and extra redraws
+cannot consume completions or run scheduling again. The GUI test harness models
+polling explicitly before a frame.
+
+Desktop and headless adapters use `Runtime::tick` to refresh plan/source watches,
+poll monitors and adopt durable job transitions. Desktop `Workbench::advance`
+adopts completions before scheduling. Credential eligibility, editing pauses and
+presentation stay in the adapters. `Runtime::stop_outcome` owns the shared stop
+contract: admission must be closed, active work and adapter-owned setup must
+finish, and queued cancellation must be durable before reporting ready. A failed
+queue save reports blocked; desktop stays open for review, while the headless
+worker reports failure. Graceful worker stop closes admission without cancelling
+the active job; explicit cancellation also signals its execution permit.

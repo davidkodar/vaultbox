@@ -162,7 +162,49 @@ fn queued_job(p: &Profile, task: Task, automatic: bool) -> Job {
     }
 }
 
+/// Complete durable stop outcome, including work owned by a desktop adapter.
+#[derive(Debug, PartialEq, Eq)]
+pub enum StopOutcome {
+    Open,
+    Waiting,
+    Ready,
+    Blocked,
+}
+
 impl Runtime {
+    /// Refresh watched inputs and adopt completions once per lifecycle iteration.
+    pub fn tick(&mut self, plans: &[crate::plans::Plan]) -> Vec<Event> {
+        self.watch_plans(plans);
+        self.watch_sources(
+            plans
+                .iter()
+                .flat_map(|p| {
+                    p.guarded_sources()
+                        .into_iter()
+                        .chain(p.config.destination_drive.clone())
+                })
+                .collect(),
+        );
+        self.poll()
+    }
+    pub fn request_stop(&self, cancel_running: bool) {
+        self.execution.request_stop(cancel_running);
+    }
+    pub fn stop_outcome(&mut self, adapter_busy: bool) -> StopOutcome {
+        if !self.execution.stopping() {
+            return StopOutcome::Open;
+        }
+        if adapter_busy || self.running() || !self.execution.ready_to_close() {
+            return StopOutcome::Waiting;
+        }
+        if self.cancel_queue() {
+            StopOutcome::Ready
+        } else if self.blocked() {
+            StopOutcome::Blocked
+        } else {
+            StopOutcome::Waiting
+        }
+    }
     pub fn new(path: PathBuf) -> Self {
         let loaded = Journal::load(&path);
         let (journal, mut error, mut blocked) = match loaded {
@@ -655,9 +697,6 @@ impl Runtime {
             }
         }
         self.source_monitor.watch(guards);
-    }
-    pub fn poll_network(&mut self) {
-        self.network_monitor.poll();
     }
     pub fn network_state(&self) -> crate::network_status::State {
         self.network_monitor.state()
@@ -1248,6 +1287,64 @@ impl Drop for Runtime {
 mod tests {
     use super::*;
     use crate::credentials::{Credentials, Retention};
+    #[test]
+    fn lifecycle_stop_waits_for_adapter_and_durable_queue_cancellation() {
+        for cancel_running in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let path = root.path().join("jobs.json");
+            let mut runtime = Runtime::new(path.clone());
+            let profile = vaultbox::catalog::Profile {
+                id: "fixture".into(),
+                config: vaultbox::Config::defaults(root.path()),
+            };
+            assert!(runtime.enqueue_fixture(&profile, Task::Snapshots, false));
+            assert_eq!(runtime.stop_outcome(false), StopOutcome::Open);
+            let execution = runtime.execution();
+            let cancel = Arc::new(AtomicBool::new(false));
+            let permit = execution.acquire(cancel.clone(), false).unwrap();
+            runtime.request_stop(cancel_running);
+            assert_eq!(cancel.load(Ordering::Relaxed), cancel_running);
+            assert_eq!(runtime.stop_outcome(false), StopOutcome::Waiting);
+            drop(permit);
+            assert_eq!(runtime.stop_outcome(true), StopOutcome::Waiting);
+            assert_eq!(runtime.jobs()[0].state, State::Queued);
+            assert_eq!(runtime.stop_outcome(false), StopOutcome::Waiting);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                runtime.tick(&[]);
+                if runtime.stop_outcome(false) == StopOutcome::Ready {
+                    break;
+                }
+                assert!(std::time::Instant::now() < deadline);
+                thread::sleep(std::time::Duration::from_millis(5));
+            }
+            assert_eq!(
+                Journal::load(&path).unwrap().jobs[0].state,
+                State::Cancelled
+            );
+            assert!(!runtime.enqueue_source(&profile, Task::Snapshots, false));
+        }
+    }
+    #[test]
+    fn lifecycle_stop_reports_failed_cancellation_instead_of_ready() {
+        let root = tempfile::tempdir().unwrap();
+        let mut runtime = Runtime::new(root.path().join("jobs.json"));
+        let profile = vaultbox::catalog::Profile {
+            id: "fixture".into(),
+            config: vaultbox::Config::defaults(root.path()),
+        };
+        assert!(runtime.enqueue_fixture(&profile, Task::Snapshots, false));
+        runtime.journal_store = Arc::new(|_, _| anyhow::bail!("injected write failure"));
+        runtime.request_stop(true);
+        assert_eq!(runtime.stop_outcome(false), StopOutcome::Waiting);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while runtime.running() {
+            runtime.tick(&[]);
+            assert!(std::time::Instant::now() < deadline);
+            thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(runtime.stop_outcome(false), StopOutcome::Blocked);
+    }
     #[test]
     fn manual_plan_save_holds_admission_and_shutdown_without_blocking_poll() {
         use std::sync::Mutex;

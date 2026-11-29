@@ -153,6 +153,7 @@ impl Harness {
         }
     }
     fn frame(&mut self, events: Vec<egui::Event>) -> egui::FullOutput {
+        self.app.poll(&self.ctx);
         self.ctx.run(
             egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, self.size)),
@@ -311,6 +312,25 @@ impl Drop for Harness {
         self.app.execution.stop();
         let _ = fs::write(self.root.join("finish"), "finish");
     }
+}
+
+#[test]
+fn redraws_do_not_consume_lifecycle_events() {
+    isolated(
+        "gui::workflow_tests::redraws_do_not_consume_lifecycle_events",
+        |root| {
+            let mut h = Harness::new(root, egui::vec2(1200., 800.));
+            let (tx, rx) = mpsc::channel();
+            h.app.rx = rx;
+            tx.send(Event::Warning("Lifecycle probe".into())).unwrap();
+            for _ in 0..8 {
+                let _ = h.ctx.run(egui::RawInput::default(), |ctx| h.app.draw(ctx));
+                assert_ne!(h.app.error.as_deref(), Some("Lifecycle probe"));
+            }
+            h.app.poll(&h.ctx);
+            assert_eq!(h.app.error.as_deref(), Some("Lifecycle probe"));
+        },
+    );
 }
 
 #[test]

@@ -3596,7 +3596,11 @@ impl Gui {
                 }
             }
         }
-        self.workbench.schedule(
+        self.workbench
+            .set_notifications(self.catalog.settings.notifications);
+        self.workbench.set_units(self.catalog.settings.binary_units);
+        self.workbench.advance(
+            ctx,
             &self.catalog.profiles,
             self.schedules_paused
                 || self.legacy_permit.is_some()
@@ -3609,12 +3613,6 @@ impl Gui {
                 || self.mount_setup.is_some()
                 || self.credential_guide
                 || self.cloud_credentials.busy(),
-        );
-        self.workbench
-            .set_notifications(self.catalog.settings.notifications);
-        self.workbench.set_units(self.catalog.settings.binary_units);
-        self.workbench.tick(
-            ctx,
             self.legacy_permit.is_some()
                 || self.pending.is_some()
                 || (self.backup_review.is_some() || self.computer_recovery.is_some())
@@ -3759,20 +3757,19 @@ impl Gui {
                 }
             }
         }
-        if self.execution.ready_to_close()
-            && !self.legacy_permit.is_some()
-            && !self.workbench.running()
-            && !self.setup_running()
-        {
-            if self.workbench.cancel_queued_for_quit() {
+        let adapter_busy = self.legacy_permit.is_some() || self.setup_running();
+        match self.workbench.stop_outcome(adapter_busy) {
+            crate::job_runtime::StopOutcome::Ready => {
                 self.pending = None;
                 self.password.zeroize();
                 self.send(Action::Shutdown, String::new(), false);
-            } else if !self.workbench.running() {
+            }
+            crate::job_runtime::StopOutcome::Blocked => {
                 self.execution.keep_open();
                 self.quit = false;
                 self.error = Some("Vaultbox could not save the cancelled queue. It remains open so you can review the journal error in Activity.".into());
             }
+            _ => {}
         }
         if !self.legacy_permit.is_some()
             && self.pending.is_none()
@@ -3825,7 +3822,6 @@ impl Gui {
                 1.
             },
         );
-        self.poll(ctx);
         if self.hidden {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             return;

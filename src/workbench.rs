@@ -1125,17 +1125,21 @@ impl Workbench {
         self.runtime.acknowledge_recovery(id);
         self.runtime_error();
     }
-    pub fn cancel_queued_for_quit(&mut self) -> bool {
-        if self.running() {
-            return false;
-        }
-        let saved = self.runtime.cancel_queue();
-        if saved {
+    pub fn stop_outcome(&mut self, adapter_busy: bool) -> crate::job_runtime::StopOutcome {
+        let outcome = self
+            .runtime
+            .stop_outcome(adapter_busy || self.credential_task.is_some());
+        if outcome == crate::job_runtime::StopOutcome::Ready {
             self.password_job = None;
             self.password.zeroize();
         }
         self.runtime_error();
-        saved
+        outcome
+    }
+    #[cfg(test)]
+    pub fn cancel_queued_for_quit(&mut self) -> bool {
+        self.runtime.request_stop(true);
+        self.stop_outcome(false) == crate::job_runtime::StopOutcome::Ready
     }
     pub fn active(&self) -> bool {
         self.credential_task.is_some() || self.runtime.active()
@@ -1321,6 +1325,17 @@ impl Workbench {
         Ok(())
     }
 
+    pub fn advance(
+        &mut self,
+        ctx: &egui::Context,
+        profiles: &[Profile],
+        schedules_paused: bool,
+        execution_paused: bool,
+    ) {
+        self.tick(ctx, execution_paused);
+        self.schedule(profiles, schedules_paused);
+    }
+
     pub fn tick(&mut self, ctx: &egui::Context, paused: bool) {
         self.credentials.expire();
         if let Some(rx) = &self.credential_task {
@@ -1370,7 +1385,7 @@ impl Workbench {
         if let Ok(error) = self.notification_rx.try_recv() {
             self.error = Some(error);
         }
-        for event in self.runtime.poll() {
+        for event in self.runtime.tick(&self.plans.items) {
             match event {
                 crate::job_runtime::Event::ScheduleSaved(plans) => self.plans = plans,
                 crate::job_runtime::Event::PlanEdited {
@@ -2271,19 +2286,6 @@ impl Workbench {
     }
     pub fn schedule(&mut self, profiles: &[Profile], paused: bool) {
         self.scheduling_paused = paused;
-        self.runtime.watch_plans(&self.plans.items);
-        self.runtime.poll_network();
-        self.runtime.watch_sources(
-            self.plans
-                .items
-                .iter()
-                .flat_map(|p| {
-                    p.guarded_sources()
-                        .into_iter()
-                        .chain(p.config.destination_drive.clone())
-                })
-                .collect(),
-        );
         if self.plans_error.is_some() || self.plan_edit.is_some() || self.plan_remove.is_some() {
             return;
         }

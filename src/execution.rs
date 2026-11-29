@@ -26,9 +26,12 @@ impl Execution {
         })
     }
     pub fn stop(&self) {
+        self.request_stop(true);
+    }
+    pub fn request_stop(&self, cancel_running: bool) {
         let mut state = self.0.lock().unwrap();
         state.stopping = true;
-        if let Some(cancel) = &state.active {
+        if cancel_running && let Some(cancel) = &state.active {
             cancel.store(true, Ordering::Relaxed);
         }
     }

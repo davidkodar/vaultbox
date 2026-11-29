@@ -121,7 +121,6 @@ struct Worker {
     plans_path: PathBuf,
     instance: String,
     paused: bool,
-    stopping: bool,
     error: Option<String>,
     last_refresh: Instant,
     gates: std::collections::BTreeMap<String, Result<(), String>>,
@@ -184,7 +183,7 @@ impl Worker {
                 .find(|p| p.id == plan.provider_id),
             &self.runtime,
             &self.credentials,
-            self.paused || self.stopping,
+            self.paused || self.runtime.execution().stopping(),
             false,
         );
         if state == crate::scheduling::Readiness::Pending {
@@ -205,20 +204,7 @@ impl Worker {
         (state.schedule_label(plan), state.explanation().into())
     }
     fn tick(&mut self) {
-        self.runtime.watch_plans(&self.plans.items);
-        self.runtime.watch_sources(
-            self.plans
-                .items
-                .iter()
-                .flat_map(|p| {
-                    p.guarded_sources()
-                        .into_iter()
-                        .chain(p.config.destination_drive.clone())
-                })
-                .collect(),
-        );
-        self.runtime.poll_network();
-        for event in self.runtime.poll() {
+        for event in self.runtime.tick(&self.plans.items) {
             match event {
                 Event::ScheduleSaved(plans) => self.plans = plans,
                 Event::PlanEdited { plans, warning, .. } => {
@@ -240,7 +226,7 @@ impl Worker {
         if let Some(error) = self.runtime.take_error() {
             self.error = Some(error);
         }
-        if self.stopping || self.error.is_some() || self.runtime.blocked() {
+        if self.runtime.execution().stopping() || self.error.is_some() || self.runtime.blocked() {
             return;
         }
         let now = crate::history::now();
@@ -325,7 +311,7 @@ impl Worker {
             instance: self.instance.clone(),
             config: self.config_path.clone(),
             paused: self.paused,
-            stopping: self.stopping,
+            stopping: self.runtime.execution().stopping(),
             plans: self
                 .plans
                 .items
@@ -403,7 +389,6 @@ pub fn run(home: &Path, config_path: PathBuf) -> Result<()> {
         plans_path,
         instance: crate::jobs::id(),
         paused: false,
-        stopping: false,
         error: None,
         last_refresh: Instant::now() - Duration::from_secs(10),
         gates: Default::default(),
@@ -411,10 +396,11 @@ pub fn run(home: &Path, config_path: PathBuf) -> Result<()> {
     loop {
         let mut desktop = None;
         if STOP.load(Ordering::Relaxed) {
-            worker.stopping = true;
-            worker.runtime.request_cancel();
+            worker.runtime.request_stop(true);
         }
-        if worker.last_refresh.elapsed() >= Duration::from_secs(5) && !worker.stopping {
+        if worker.last_refresh.elapsed() >= Duration::from_secs(5)
+            && !worker.runtime.execution().stopping()
+        {
             worker.refresh(home);
         }
         // Bound work per iteration so a client cannot starve execution polling.
@@ -436,7 +422,7 @@ pub fn run(home: &Path, config_path: PathBuf) -> Result<()> {
             } else {
                 match request.command {
                     Command::OpenDesktop => {
-                        if worker.stopping {
+                        if worker.runtime.execution().stopping() {
                             let _ = server.reply(
                                 stream,
                                 worker.snapshot(),
@@ -455,10 +441,7 @@ pub fn run(home: &Path, config_path: PathBuf) -> Result<()> {
                     Command::Status => {}
                     Command::Pause(paused) => worker.paused = paused,
                     Command::Stop { cancel_running } => {
-                        worker.stopping = true;
-                        if cancel_running {
-                            worker.runtime.request_cancel();
-                        }
+                        worker.runtime.request_stop(cancel_running);
                     }
                 }
                 None
@@ -476,14 +459,12 @@ pub fn run(home: &Path, config_path: PathBuf) -> Result<()> {
             return desktop.run(worker.runtime, worker.paused);
         }
         worker.tick();
-        if worker.stopping && !worker.runtime.running() {
-            if worker.runtime.cancel_queue() {
-                break;
-            }
-            ensure!(
-                !worker.runtime.blocked(),
+        match worker.runtime.stop_outcome(false) {
+            crate::job_runtime::StopOutcome::Ready => break,
+            crate::job_runtime::StopOutcome::Blocked => anyhow::bail!(
                 "Worker stopped, but queued cancellation could not be saved; review Activity before restarting"
-            );
+            ),
+            _ => {}
         }
         std::thread::sleep(Duration::from_millis(40));
     }
