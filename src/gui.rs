@@ -1,3 +1,4 @@
+use crate::navigation::{Backup, Focus, Navigation, Page, Settings as Preferences};
 use crate::status::{Status, status};
 use crate::{
     history::{self, Entry},
@@ -406,17 +407,6 @@ pub fn launch(
     page_name: Option<&str>,
 ) -> Result<()> {
     let add_provider = page_name == Some("add-provider");
-    let page = match page_name {
-        Some("settings") => 6,
-        Some("providers" | "edit-provider") => 7,
-        Some("activity") => 4,
-        Some("backups" | "plans" | "restore" | "maintenance") => 2,
-        Some("security") => 5,
-        Some("files") => 1,
-        Some("jobs") => 8,
-        Some("getting-started") => 9,
-        _ => 0,
-    };
     let (catalog, revision) = match Catalog::load(&path, initial) {
         Ok(v) => v,
         Err(e) => return startup_error(format!("{}: {e:#}", path.display())),
@@ -426,17 +416,8 @@ pub fn launch(
     let mut app = Gui::new(catalog, path, revision, &headless_ctx);
     app.startup = Some(crate::startup::Setup::for_user(legacy_path)?);
     app.refresh_startup();
-    app.page = if page_name.is_none() && !app.catalog.settings.guide_dismissed {
-        9
-    } else {
-        page
-    };
-    app.backup_section = match page_name {
-        Some("plans") => 1,
-        Some("restore") => 2,
-        Some("maintenance") => 3,
-        _ => 2,
-    };
+    app.navigation
+        .startup(page_name, app.catalog.settings.guide_dismissed);
     app.host = Some(host);
     app.hidden = page_name == Some("background");
     if page_name == Some("edit-provider")
@@ -494,8 +475,7 @@ impl DesktopAttachment {
         app.startup = Some(self.startup);
         app.refresh_startup();
         app.schedules_paused = paused;
-        app.page = 2;
-        app.backup_section = 0;
+        app.navigation.backups(Backup::Settings);
         crate::native::run_prepared(app, self.event_loop)
     }
 }
@@ -531,14 +511,10 @@ pub(crate) struct Gui {
     status: Status,
     status_refresh: Option<Receiver<(String, Config, Status)>>,
     status_cancel: Arc<AtomicBool>,
-    page: usize,
+    navigation: Navigation,
     guide_goal: crate::getting_started::Goal,
-    backup_section: usize,
     backup_review: Option<(Profile, Vec<PathBuf>)>,
     computer_recovery: Option<crate::computer_recovery::Wizard>,
-    backup_focus_progress: bool,
-    backup_focus_sources: bool,
-    settings_section: usize,
     cloud_credentials: crate::cloud_store_ui::Panel,
     credential_guide: bool,
     activity_section: usize,
@@ -857,14 +833,10 @@ impl Gui {
             status: Status::default(),
             status_refresh: None,
             status_cancel: Arc::new(AtomicBool::new(false)),
-            page: 0,
+            navigation: Navigation::default(),
             guide_goal: Default::default(),
-            backup_section: 2,
             backup_review: None,
             computer_recovery: None,
-            backup_focus_progress: false,
-            backup_focus_sources: false,
-            settings_section: 0,
             cloud_credentials: Default::default(),
             credential_guide: false,
             activity_section: 0,
@@ -1070,8 +1042,7 @@ impl Gui {
                     self.workbench
                         .backup_overview(ui, profile, self.schedules_paused);
                     if ui.button("Browse saved backups").clicked() {
-                        self.page = 2;
-                        self.backup_section = 2;
+                        self.navigation.backups(Backup::Snapshots);
                     }
                 } else {
                     ui.label("Backups are not set up for this storage.");
@@ -1108,7 +1079,7 @@ impl Gui {
                     ui.small("Browse your account directly; a local drive mount is not required.");
                 }
                 if crate::design::primary(ui, "Browse files").clicked() {
-                    self.page = 1;
+                    self.navigation.go(Page::Files);
                 }
             }
         });
@@ -1224,7 +1195,7 @@ impl Gui {
                         format!("{} status checks need attention", self.status.errors.len()),
                     );
                     if ui.button("Review connection").clicked() {
-                        self.page = 5;
+                        self.navigation.go(Page::Security);
                     }
                 });
                 ui.collapsing("Show check errors", |ui| {
@@ -1274,7 +1245,7 @@ impl Gui {
             });
         }
         if ui.button("View all activity").clicked() {
-            self.page = 4;
+            self.navigation.go(Page::History);
         }
     }
     fn not_configured(&mut self, ui: &mut egui::Ui, name: &str) {
@@ -1303,8 +1274,7 @@ impl Gui {
                 "Browse saved files through Backups. The repository on disk contains encrypted restic data, not ordinary copies of your files.",
             );
             if ui.button("Browse saved backups").clicked() {
-                self.page = 2;
-                self.backup_section = 2;
+                self.navigation.backups(Backup::Snapshots);
             }
             return;
         }
@@ -1340,8 +1310,7 @@ impl Gui {
                 }
             }
             if self.c.backup_enabled && ui.button("Browse saved backups").clicked() {
-                self.page = 2;
-                self.backup_section = 2;
+                self.navigation.backups(Backup::Snapshots);
             }
         });
         ui.add_space(16.);
@@ -1457,16 +1426,16 @@ impl Gui {
             "Select folders to protect, inspect snapshots, and recover files.",
         );
         ui.horizontal_wrapped(|ui| {
-            for (index, label) in [(2, "Saved backups"), (1, "Plans"), (0, "Backup settings")] {
-                ui.selectable_value(&mut self.backup_section, index, label);
+            for (index, label) in [(Backup::Snapshots, "Saved backups"), (Backup::Plans, "Plans"), (Backup::Settings, "Backup settings")] {
+                if ui.selectable_label(self.navigation.backup() == index as usize, label).clicked() { self.navigation.backups(index); }
             }
             if ui.button("Check my backup…").on_hover_text("Restore one small file into a private test folder and verify its saved contents").clicked() {
-                self.backup_section = 2;
+                self.navigation.backups(Backup::Snapshots);
                 self.workbench.start_rehearsal(&profile);
             }
             ui.menu_button("More", |ui| {
                 if ui.button("Manage recovery copies").clicked() {
-                    self.backup_section = 4;
+                    self.navigation.backups(Backup::RecoveryCopies);
                     ui.close_menu();
                 }
                 if ui.button("Protect this computer…").clicked() {
@@ -1487,7 +1456,7 @@ impl Gui {
                 }
 
                 if ui.button("Repository maintenance").clicked() {
-                    self.backup_section = 3;
+                    self.navigation.backups(Backup::Maintenance);
                     ui.close_menu();
                 }
             });
@@ -1499,12 +1468,12 @@ impl Gui {
             }
         });
         ui.separator();
-        if self.backup_section == 4 {
+        if self.navigation.backup() == 4 {
             Self::card(ui, |ui| self.workbench.recovery_copies(ui, &profile));
             return;
         }
 
-        if self.backup_section == 2 && self.workbench.rehearsal_active() {
+        if self.navigation.backup() == 2 && self.workbench.rehearsal_active() {
             if ui.button("Back to backup summary").clicked() {
                 self.workbench.finish_rehearsal_guide();
             }
@@ -1514,7 +1483,7 @@ impl Gui {
             }
             return;
         }
-        if std::mem::take(&mut self.backup_focus_progress) {
+        if self.navigation.take_focus(Focus::Progress) {
             ui.scroll_to_cursor(Some(egui::Align::Min));
         }
         self.workbench.backup_progress(ui, &profile);
@@ -1522,10 +1491,10 @@ impl Gui {
             self.workbench.backup_health(ui, &profile);
             ui.horizontal_wrapped(|ui| {
                 if ui.button("Browse and restore files").clicked() {
-                    self.backup_section = 2;
+                    self.navigation.backups(Backup::Snapshots);
                 }
                 if ui.button("Manage backup plans").clicked() {
-                    self.backup_section = 1;
+                    self.navigation.backups(Backup::Plans);
                 }
             });
         });
@@ -1534,14 +1503,14 @@ impl Gui {
             self.workbench.backup_access(ui, &profile)
         });
         ui.add_space(8.);
-        if self.backup_section == 2 {
+        if self.navigation.backup() == 2 {
             Self::card(ui, |ui| self.workbench.restores(ui, &profile));
             if let Some(path) = self.workbench.take_restore_folder() {
                 self.start(Action::Open(path));
             }
             return;
         }
-        if self.backup_section == 1 {
+        if self.navigation.backup() == 1 {
             let selected: Vec<_> = self
                 .folders
                 .iter()
@@ -1554,7 +1523,7 @@ impl Gui {
                     selected.len()
                 ));
                 if ui.button("Choose folders").clicked() {
-                    self.backup_section = 0;
+                    self.navigation.backups(Backup::Settings);
                 }
             });
             ui.horizontal_wrapped(|ui| {
@@ -1564,15 +1533,14 @@ impl Gui {
                     "Vaultbox login startup is disabled."
                 });
                 if ui.button("Configure background startup").clicked() {
-                    self.page = 6;
-                    self.settings_section = 2;
+                    self.navigation.preferences(Preferences::Background);
                 }
             });
             self.workbench.plans(ui, &profile, &selected);
             return;
         }
-        if self.backup_section == 0 {
-            if std::mem::take(&mut self.backup_focus_sources) {
+        if self.navigation.backup() == 0 {
+            if self.navigation.take_focus(Focus::Sources) {
                 ui.scroll_to_cursor(Some(egui::Align::Min));
             }
             Self::card(ui, |ui| {
@@ -1628,13 +1596,13 @@ impl Gui {
             ui.collapsing("Excluded files and folders", |ui| self.exclusions(ui));
             ui.horizontal_wrapped(|ui| {
                 if ui.button("Create or manage backup plans").clicked() {
-                    self.backup_section = 1;
+                    self.navigation.backups(Backup::Plans);
                 }
                 if ui.button("Browse saved backups").clicked() {
-                    self.backup_section = 2;
+                    self.navigation.backups(Backup::Snapshots);
                 }
                 if ui.button("View backup jobs").clicked() {
-                    self.page = 8;
+                    self.navigation.go(Page::Activity);
                 }
             });
             return;
@@ -1872,7 +1840,7 @@ impl Gui {
         );
         ui.horizontal(|ui| {
             if ui.button("Manage storage accounts").clicked() {
-                self.page = 7;
+                self.navigation.go(Page::Providers);
             }
         });
         ui.add_space(8.);
@@ -1895,8 +1863,7 @@ impl Gui {
                     crate::error_help::Destination::Credentials
                         if ui.button("Unlock connection credentials").clicked() =>
                     {
-                        self.page = 6;
-                        self.settings_section = 5;
+                        self.navigation.preferences(Preferences::Credentials);
                     }
                     _ => {}
                 }
@@ -2429,15 +2396,14 @@ impl Gui {
                         matches!(action, GuideAction::RecoverComputer),
                     ));
                 } else {
-                    self.page = 7;
+                    self.navigation.go(Page::Providers);
                 }
             }
             Some(GuideAction::ReconnectBackup) => self.import_recovery_provider(),
             Some(GuideAction::FindComputer) => {
                 if profile.config.backup_enabled {
                     self.workbench.find_computer_backups(&profile);
-                    self.page = 2;
-                    self.backup_section = 2;
+                    self.navigation.backups(Backup::Snapshots);
                 } else {
                     self.import_recovery_provider();
                 }
@@ -2448,35 +2414,32 @@ impl Gui {
             }
             Some(GuideAction::Connect) => self.new_provider(),
             Some(GuideAction::Import) => self.import_provider(),
-            Some(GuideAction::Security) => self.page = 5,
-            Some(GuideAction::Encryption) => self.page = 7,
+            Some(GuideAction::Security) => self.navigation.go(Page::Security),
+            Some(GuideAction::Encryption) => self.navigation.go(Page::Providers),
             Some(GuideAction::ReviewBackup) => {
                 if profile.config.backup_enabled {
-                    self.page = 2;
-                    self.backup_section = 0;
+                    self.navigation.backups(Backup::Settings);
                     self.review_backup(&profile);
                 } else {
-                    self.page = 7;
+                    self.navigation.go(Page::Providers);
                 }
             }
             Some(GuideAction::CheckBackup) => {
                 if profile.config.backup_enabled {
-                    self.page = 2;
-                    self.backup_section = 2;
+                    self.navigation.backups(Backup::Snapshots);
                     self.workbench.start_rehearsal(&profile);
                 } else {
-                    self.page = 7;
+                    self.navigation.go(Page::Providers);
                 }
             }
             Some(GuideAction::Restore) => {
-                self.page = 2;
-                self.backup_section = 2;
+                self.navigation.backups(Backup::Snapshots);
             }
             Some(GuideAction::Dismiss) => {
                 let mut catalog = self.catalog.clone();
                 catalog.settings.guide_dismissed = true;
                 self.save_catalog(catalog);
-                self.page = 0;
+                self.navigation.go(Page::Overview);
             }
             None => {}
         }
@@ -2565,29 +2528,34 @@ impl Gui {
         );
         ui.horizontal_wrapped(|ui| {
             for (index, label) in [
-                (0, "General"),
-                (1, "Appearance"),
-                (2, "Background"),
-                (3, "Notifications"),
-                (5, "Credentials"),
-                (4, "About"),
+                (Preferences::General, "General"),
+                (Preferences::Appearance, "Appearance"),
+                (Preferences::Background, "Background"),
+                (Preferences::Notifications, "Notifications"),
+                (Preferences::Credentials, "Credentials"),
+                (Preferences::About, "About"),
             ] {
-                ui.selectable_value(&mut self.settings_section, index, label);
+                if ui
+                    .selectable_label(self.navigation.settings() == index as usize, label)
+                    .clicked()
+                {
+                    self.navigation.preferences(index);
+                }
             }
         });
         ui.separator();
         ui.add_space(12.);
-        if self.settings_section == 5 {
+        if self.navigation.settings() == 5 {
             let idle =
                 !self.workbench.running() && self.legacy_permit.is_none() && self.wizard.is_none();
             self.cloud_credentials.show(ui, idle);
             return;
         }
-        if self.settings_section == 4 {
+        if self.navigation.settings() == 4 {
             self.about(ui);
             return;
         }
-        if self.settings_section == 1 {
+        if self.navigation.settings() == 1 {
             Self::card(ui, |ui| {
                 ui.heading("Appearance");
                 egui::ComboBox::from_id_salt("appearance")
@@ -2667,7 +2635,7 @@ impl Gui {
                 ui.label("Automatic follows the active Omarchy palette. Other desktops use the appearance portal or window-system light/dark preference; arbitrary GTK/Qt widget themes are not reproduced.");
             });
         }
-        if self.settings_section == 2 {
+        if self.navigation.settings() == 2 {
             Self::card(ui, |ui| {
                 ui.heading("Start at login");
                 ui.horizontal_wrapped(|ui| {
@@ -2726,7 +2694,7 @@ impl Gui {
                 }
             });
         }
-        if self.settings_section == 3 {
+        if self.navigation.settings() == 3 {
             Self::card(ui, |ui| {
                 ui.heading("Notifications");
                 ui.checkbox(
@@ -2736,7 +2704,7 @@ impl Gui {
                 ui.small("Notifications show the provider and operation, without paths or error details. Requires notify-send and a desktop notification service.");
             });
         }
-        if self.settings_section == 0 {
+        if self.navigation.settings() == 0 {
             Self::card(ui, |ui| {
                 ui.heading("Storage display");
                 ui.radio_value(
@@ -2932,7 +2900,7 @@ impl Gui {
                         catalog.active = p.id.clone();
                         self.save_catalog(catalog);
                     }
-                    if p.id == self.catalog.active && ui.button("Open overview").clicked() { self.page = 0; }
+                    if p.id == self.catalog.active && ui.button("Open overview").clicked() { self.navigation.go(Page::Overview); }
                     if ui.button("Add encrypted workflow…").clicked() {
                         match crate::provision::Wizard::new(p.clone()) {
                             Ok(w) => self.provision = Some(w),
@@ -3034,7 +3002,7 @@ impl Gui {
             .cloned()
         {
             self.edit(profile, false);
-            self.page = 7;
+            self.navigation.go(Page::Providers);
         }
     }
     fn edit(&mut self, p: Profile, new: bool) {
@@ -3151,8 +3119,7 @@ impl Gui {
                     catalog.active = profile.id.clone();
                     catalog.profiles.push(*profile);
                     self.save_catalog(catalog);
-                    self.page = 2;
-                    self.backup_section = 0;
+                    self.navigation.backups(Backup::Settings);
                 }
                 Some(crate::local_backup::Choice::Close) => keep = false,
                 None => {}
@@ -3181,19 +3148,16 @@ impl Gui {
                             wait_for_network: true,
                         },
                     ) {
-                        self.backup_focus_progress = true;
-                        self.page = 2;
+                        self.navigation.focus(Focus::Progress);
                     }
                 }
                 Some(crate::computer_recovery::Outcome::Schedule(plan)) => {
                     self.workbench.review_computer_plan(*plan);
-                    self.page = 2;
-                    self.backup_section = 1;
+                    self.navigation.backups(Backup::Plans);
                 }
                 Some(crate::computer_recovery::Outcome::Browse) => {
                     self.workbench.browse_computer_backups(&wizard.profile);
-                    self.page = 2;
-                    self.backup_section = 2;
+                    self.navigation.backups(Backup::Snapshots);
                 }
                 Some(crate::computer_recovery::Outcome::Cancel) => {}
                 None => self.computer_recovery = Some(wizard),
@@ -3214,15 +3178,14 @@ impl Gui {
                             source_mounts: None,
                         },
                     ) {
-                        self.backup_focus_progress = true;
+                        self.navigation.focus(Focus::Progress);
                     }
                 }
                 Some(crate::backup_review::Choice::Edit) => {
-                    self.backup_section = 0;
-                    self.backup_focus_sources = true;
+                    self.navigation.focus(Focus::Sources);
                 }
                 Some(crate::backup_review::Choice::Exclusions) => {
-                    self.page = 3;
+                    self.navigation.go(Page::Exclusions);
                 }
                 Some(crate::backup_review::Choice::Cancel) => {}
                 None => self.backup_review = Some((profile, folders)),
@@ -3339,8 +3302,7 @@ impl Gui {
                             let mut catalog = self.catalog.clone();
                             catalog.active = id.clone();
                             self.save_catalog(catalog);
-                            self.page = 2;
-                            self.backup_section = 1;
+                            self.navigation.backups(Backup::Plans);
                             self.remove = None;
                         }
                     }
@@ -3549,24 +3511,7 @@ impl Gui {
                 }
                 crate::background::Control::Open(page) => {
                     self.hidden = false;
-                    self.page = match page.as_str() {
-                        "jobs" => 8,
-                        "getting-started" => 9,
-                        "settings" => 6,
-                        "providers" => 7,
-                        "backups" | "plans" | "restore" | "maintenance" => 2,
-                        "files" => 1,
-                        "security" => 5,
-                        "activity" => 4,
-                        _ => self.page,
-                    };
-                    match page.as_str() {
-                        "backups" => self.backup_section = 2,
-                        "plans" => self.backup_section = 1,
-                        "restore" => self.backup_section = 2,
-                        "maintenance" => self.backup_section = 3,
-                        _ => {}
-                    }
+                    self.navigation.open(&page);
                     if page == "edit-provider" {
                         self.edit_selected();
                     }
@@ -3917,7 +3862,7 @@ impl Gui {
                                                     let mut c = self.catalog.clone();
                                                     c.active = p.id;
                                                     self.save_catalog(c);
-                                                    self.page = 0;
+                                                    self.navigation.go(Page::Overview);
                                                 }
                                             }
                                         });
@@ -3932,22 +3877,24 @@ impl Gui {
                             ui.label(RichText::new("SELECTED STORAGE").small().weak());
                             ui.add_enabled_ui(!modal, |ui| {
                                 for (page, label, icon) in [
-                                    (0, "Overview", Icon::Overview),
-                                    (1, "Files", Icon::Folder),
-                                    (2, "Backups", Icon::Backup),
-                                    (5, "Connection & security", Icon::Shield),
+                                    (Page::Overview, "Overview", Icon::Overview),
+                                    (Page::Files, "Files", Icon::Folder),
+                                    (Page::Backups, "Backups", Icon::Backup),
+                                    (Page::Security, "Connection & security", Icon::Shield),
                                 ] {
                                     if nav(
                                         ui,
                                         label,
                                         icon,
-                                        self.page == page
-                                            || (page == 2 && self.page == 3)
-                                            || (page == 5 && self.page == 7),
+                                        self.navigation.page() == page as usize
+                                            || (page == Page::Backups
+                                                && self.navigation.page() == 3)
+                                            || (page == Page::Security
+                                                && self.navigation.page() == 7),
                                     )
                                     .clicked()
                                     {
-                                        self.page = page;
+                                        self.navigation.go(page);
                                     }
                                 }
                             });
@@ -3956,17 +3903,30 @@ impl Gui {
                         ui.separator();
                         ui.label(RichText::new("VAULTBOX").small().weak());
                         ui.add_enabled_ui(!modal, |ui| {
-                            if nav(ui, "Activity", Icon::Activity, matches!(self.page, 4 | 8))
+                            if nav(
+                                ui,
+                                "Activity",
+                                Icon::Activity,
+                                matches!(self.navigation.page(), 4 | 8),
+                            )
+                            .clicked()
+                            {
+                                self.navigation.go(Page::Activity);
+                            }
+                            if nav(ui, "Settings", Icon::Settings, self.navigation.page() == 6)
                                 .clicked()
                             {
-                                self.page = 8;
+                                self.navigation.go(Page::Settings);
                             }
-                            if nav(ui, "Settings", Icon::Settings, self.page == 6).clicked() {
-                                self.page = 6;
-                            }
-                            if nav(ui, "Getting started", Icon::Overview, self.page == 9).clicked()
+                            if nav(
+                                ui,
+                                "Getting started",
+                                Icon::Overview,
+                                self.navigation.page() == 9,
+                            )
+                            .clicked()
                             {
-                                self.page = 9;
+                                self.navigation.go(Page::Guide);
                             }
                         });
                         if nav(ui, "Quit Vaultbox", Icon::Quit, false).clicked() {
@@ -3981,8 +3941,7 @@ impl Gui {
                             .on_hover_text("Version, credits and project links")
                             .clicked()
                         {
-                            self.page = 6;
-                            self.settings_section = 4;
+                            self.navigation.preferences(Preferences::About);
                         }
                     });
             });
@@ -4019,15 +3978,14 @@ impl Gui {
                             self.show_output = !self.show_output;
                         }
                         if self.workbench.active() && ui.small_button("View activity").clicked() {
-                            self.page = 8;
+                            self.navigation.go(Page::Activity);
                         }
                         if self.workbench.waiting_for_cloud_unlock()
                             && ui.small_button("Unlock cloud credentials")
                                 .on_hover_text("Open the encrypted cloud credential store in Settings. Waiting jobs continue when their requirements are met.")
                                 .clicked()
                         {
-                            self.page = 6;
-                            self.settings_section = 5;
+                            self.navigation.preferences(Preferences::Credentials);
                         }
                         if self.schedules_paused
                             && ui.small_button("Resume schedules")
@@ -4071,12 +4029,12 @@ impl Gui {
                     .inner_margin(if ctx.screen_rect().width() < 900. { 16. } else { 28. }),
             )
             .show(ctx, |ui| {
-                if self.page == 6 {
+                if self.navigation.page() == 6 {
                     ui.add_enabled_ui(!modal, |ui| self.settings_actions(ui));
                 }
                 let content_width = ui.available_width();
                 egui::ScrollArea::vertical()
-                    .id_salt(("main-scroll", self.page, &self.catalog.active))
+                    .id_salt(("main-scroll", self.navigation.page(), &self.catalog.active))
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         ui.set_width(content_width);
@@ -4093,7 +4051,7 @@ impl Gui {
                             ui.add_space(12.);
                         }
                         if crate::cloud_store::waiting() {
-                            ui.group(|ui|{ui.strong("Cloud credentials are locked");ui.label("Cloud jobs wait until you unlock credentials. Existing mount processes must be stopped separately.");if ui.button("Unlock cloud credentials").clicked(){self.page=6;self.settings_section=5;}});
+                            ui.group(|ui|{ui.strong("Cloud credentials are locked");ui.label("Cloud jobs wait until you unlock credentials. Existing mount processes must be stopped separately.");if ui.button("Unlock cloud credentials").clicked(){self.navigation.preferences(Preferences::Credentials);}});
                             ui.add_space(12.);
                         }
                         let interrupted = self.workbench.recovery_count();
@@ -4102,7 +4060,7 @@ impl Gui {
                                 ui.colored_label(ui.visuals().warn_fg_color, RichText::new(if interrupted == 1 { "1 interrupted storage job needs review".to_owned() } else { format!("{interrupted} interrupted storage jobs need review") }).strong());
                                 ui.label("Completion could not be confirmed. Automatic backups for affected storage are held; interrupted operations are never replayed automatically.");
                                 if ui.button("Review interrupted jobs").clicked() {
-                                    self.page = 8;
+                                    self.navigation.go(Page::Activity);
                                     self.activity_section = 2;
                                     self.workbench.show_recovery();
                                 }
@@ -4116,7 +4074,7 @@ impl Gui {
                                     crate::error_help::show(ui, &error, false);
                                     ui.horizontal(|ui| {
                                         if ui.add_enabled(!modal, egui::Button::new("Review activity")).clicked() {
-                                            self.page = 8;
+                                            self.navigation.go(Page::Activity);
                                         }
                                         if ui.button("Dismiss").clicked() {
                                             self.error = None;
@@ -4129,8 +4087,8 @@ impl Gui {
                             !self.legacy_permit.is_some()
                                 && !modal
                                 && (!self.workbench.active()
-                                    || matches!(self.page, 0 | 1 | 2 | 4 | 6 | 8 | 9)),
-                            |ui| match self.page {
+                                    || matches!(self.navigation.page(), 0 | 1 | 2 | 4 | 6 | 8 | 9)),
+                            |ui| match self.navigation.page() {
                                 0 => self.overview(ui),
                                 1 => self.files(ui),
                                 2 => self.backups(ui),
@@ -4153,9 +4111,9 @@ impl Gui {
         }
         if let Some(destination) = self.workbench.take_error_destination() {
             match destination {
-                crate::error_help::Destination::Connection => self.page = 5,
+                crate::error_help::Destination::Connection => self.navigation.go(Page::Security),
                 crate::error_help::Destination::Reconnect => {
-                    self.page = 5;
+                    self.navigation.go(Page::Security);
                     if let Some(profile) = self
                         .catalog
                         .profiles
@@ -4167,14 +4125,12 @@ impl Gui {
                     }
                 }
                 crate::error_help::Destination::Backups => {
-                    self.page = 2;
-                    self.backup_section = 2;
+                    self.navigation.backups(Backup::Snapshots);
                 }
                 crate::error_help::Destination::Credentials => {
-                    self.page = 6;
-                    self.settings_section = 5;
+                    self.navigation.preferences(Preferences::Credentials);
                 }
-                crate::error_help::Destination::Activity => self.page = 8,
+                crate::error_help::Destination::Activity => self.navigation.go(Page::Activity),
             }
         }
         let p = self
@@ -4357,7 +4313,7 @@ impl Gui {
                 catalog.profiles.push(Profile { id, config: c });
             }
             self.save_catalog(catalog);
-            self.page = 0;
+            self.navigation.go(Page::Overview);
         }
         if !outcome.close {
             self.wizard = Some(wizard);

@@ -25,6 +25,7 @@ mod local_backup;
 mod mount_monitor;
 mod mount_setup;
 mod native;
+mod navigation;
 mod network_status;
 mod onboarding;
 mod operations;

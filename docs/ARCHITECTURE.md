@@ -296,3 +296,12 @@ finish, and queued cancellation must be durable before reporting ready. A failed
 queue save reports blocked; desktop stays open for review, while the headless
 worker reports failure. Graceful worker stop closes admission without cancelling
 the active job; explicit cancellation also signals its execution permit.
+
+## Navigation transitions
+
+`navigation::Navigation` owns the page, backup/settings subsections and one-shot
+backup focus. Startup, existing-window messages and GUI controls use its complete
+transitions instead of coordinating separate numeric fields. Explicit backup and
+credential destinations choose their subsection and clear stale focus; sidebar
+page changes retain the previously chosen subsection. Unknown existing-window
+messages preserve the current route, while fresh startup still honors the guide.

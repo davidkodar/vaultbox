@@ -361,7 +361,7 @@ fn backup_success_runs_through_real_controls_and_loads_snapshots() {
             h.wait_state(crate::jobs::State::Succeeded);
             h.click("Last backup details");
             h.wait_for("fixture-snapshot");
-            h.app.page = 9;
+            h.app.navigation.go(Page::Guide);
             h.app.guide_goal = crate::getting_started::Goal::Backups;
             h.click("Check my backup…");
             h.wait_for("Check my backup");
@@ -433,9 +433,9 @@ fn compact_backup_navigation_and_dialog_cancellation() {
             assert!(h.jobs().is_empty());
             h.click("More");
             h.click("Repository maintenance");
-            assert_eq!(h.app.backup_section, 3);
+            assert_eq!(h.app.navigation.backup(), 3);
             h.click("Browse and restore files");
-            assert_eq!(h.app.backup_section, 2);
+            assert_eq!(h.app.navigation.backup(), 2);
             h.start_review();
             h.click("Start backup");
             h.wait_for("Enter your backup password");
@@ -452,7 +452,7 @@ fn settings_changes_remain_reviewable_across_tabs_and_discard_restores_preview()
         "gui::workflow_tests::settings_changes_remain_reviewable_across_tabs_and_discard_restores_preview",
         |root| {
             let mut h = Harness::new(root, egui::vec2(780., 600.));
-            h.app.page = 6;
+            h.app.navigation.go(Page::Settings);
             h.wait_for("Preferences saved");
             h.app.settings.binary_units = !h.app.catalog.settings.binary_units;
             h.app.settings.background_opacity = 0.8;
@@ -479,7 +479,7 @@ fn overview_distinguishes_provider_files_and_opens_backup_setup_without_jobs() {
         "gui::workflow_tests::overview_distinguishes_provider_files_and_opens_backup_setup_without_jobs",
         |root| {
             let mut h = Harness::new(root, egui::vec2(1100., 900.));
-            h.app.page = 0;
+            h.app.navigation.go(Page::Overview);
             h.app.c.backup_enabled = false;
             h.wait_for("Provider files · Optional encrypted vault not enabled");
             h.wait_for("Backups are not set up for this storage.");
@@ -512,7 +512,7 @@ fn computer_recovery_requires_review_and_queues_selected_components_with_exclusi
             assert!(h.jobs().is_empty());
             h.click("Browse saved backups");
             assert!(h.app.computer_recovery.is_none());
-            assert_eq!(h.app.backup_section, 2);
+            assert_eq!(h.app.navigation.backup(), 2);
             h.wait_for("Your saved computer setups");
             assert!(h.jobs().is_empty());
             h.click("More");
@@ -678,7 +678,7 @@ fn fresh_install_recovery_finds_repository_snapshots_without_old_history_or_writ
             assert!(h.jobs().is_empty());
             h.click("Cancel");
             h.click("Find setup backups");
-            assert_eq!(h.app.backup_section, 2);
+            assert_eq!(h.app.navigation.backup(), 2);
             h.unlock();
             h.wait_state(crate::jobs::State::Succeeded);
             h.wait_for("Saved computer setups found: 1");
@@ -1275,7 +1275,7 @@ fn first_backup_guide_reviews_exclusions_and_blocks_changed_patterns() {
         "gui::workflow_tests::first_backup_guide_reviews_exclusions_and_blocks_changed_patterns",
         |root| {
             let mut h = Harness::new(root, egui::vec2(1440., 1100.));
-            h.app.page = 9;
+            h.app.navigation.go(Page::Guide);
             h.app.guide_goal = crate::getting_started::Goal::Backups;
             h.click("Review first backup…");
             h.wait_for("Review backup");
@@ -1309,7 +1309,7 @@ fn first_backup_guide_reviews_exclusions_and_blocks_changed_patterns() {
                 );
                 thread::sleep(Duration::from_millis(10));
             }
-            h.app.page = 3;
+            h.app.navigation.go(Page::Exclusions);
             h.click("Reload saved patterns");
             let deadline = Instant::now() + Duration::from_secs(8);
             loop {
