@@ -1618,7 +1618,7 @@ impl Workbench {
                 ui.visuals().text_color(),
             );
             ui.weak(if p.config.vault_enabled {
-                "Live drive · Uses your configured rclone remote"
+                "Live files"
             } else {
                 "Provider files · Vaultbox encryption not enabled"
             });
@@ -1717,7 +1717,7 @@ impl Workbench {
                 self.browser.directory
             ));
         }
-        let show_root_label = ui.available_width() >= 740.;
+        let mut navigate = None;
         let back_key = ui.is_enabled()
             && pending.is_none()
             && ui.input_mut(|i| i.consume_key(egui::Modifiers::ALT, egui::Key::ArrowLeft));
@@ -1773,53 +1773,63 @@ impl Workbench {
                     },
                 );
             }
-            if ui
-                .add_enabled(pending.is_none(), egui::Button::new("Vaultbox trash"))
-                .clicked()
-            {
-                self.enqueue(
-                    p,
-                    Task::List {
-                        directory: ".vaultbox-trash".into(),
-                    },
-                );
-            }
-            if self.browser.directory.is_empty() && show_root_label {
-                ui.strong("All files");
-            }
-        });
-        let mut navigate = None;
-        if !self.browser.directory.is_empty() {
-            ui.horizontal_wrapped(|ui| {
-                ui.add_enabled_ui(pending.is_none(), |ui| {
+            ui.separator();
+            ui.add_enabled_ui(pending.is_none(), |ui| {
+                if ui
+                    .selectable_label(self.browser.directory.is_empty(), &p.config.name)
+                    .on_hover_text("All files in this storage")
+                    .clicked()
+                {
+                    navigate = Some(String::new());
+                }
+                let mut path = String::new();
+                for segment in self.browser.directory.split('/').filter(|s| !s.is_empty()) {
+                    if !path.is_empty() {
+                        path.push('/');
+                    }
+                    path.push_str(segment);
+                    ui.weak("/");
                     if ui
-                        .selectable_label(self.browser.directory.is_empty(), "All files")
+                        .selectable_label(path == self.browser.directory, segment)
+                        .on_hover_text(format!("/{path}"))
                         .clicked()
                     {
-                        navigate = Some(String::new());
+                        navigate = Some(path.clone());
                     }
-                    let mut path = String::new();
-                    for segment in self.browser.directory.split('/').filter(|s| !s.is_empty()) {
-                        if !path.is_empty() {
-                            path.push('/');
-                        }
-                        path.push_str(segment);
-                        ui.weak("/");
-                        if ui
-                            .selectable_label(path == self.browser.directory, segment)
-                            .clicked()
-                        {
-                            navigate = Some(path.clone());
-                        }
-                    }
-                });
+                }
             });
-        }
+            if ui
+                .small_button("Copy path")
+                .on_hover_text("Copy the full remote path")
+                .clicked()
+            {
+                let remote = if p.config.vault_enabled {
+                    &p.config.vault_remote
+                } else {
+                    &p.config.quota_remote
+                };
+                ui.output_mut(|output| {
+                    output.copied_text = format!(
+                        "{}{separator}{}",
+                        remote,
+                        self.browser.directory,
+                        separator = if remote.ends_with(':')
+                            || remote.ends_with('/')
+                            || self.browser.directory.is_empty()
+                        {
+                            ""
+                        } else {
+                            "/"
+                        }
+                    )
+                });
+            }
+        });
         if let Some(directory) = navigate {
             self.enqueue(p, Task::List { directory });
         }
         ui.add_space(6.);
-        let compact_toolbar = ui.available_width() < 740.;
+        let compact_toolbar = ui.available_width() < 820.;
         ui.horizontal_wrapped(|ui| {
             if ui
                 .add_enabled(pending.is_none(), egui::Button::new("New folder…"))
@@ -1855,48 +1865,23 @@ impl Workbench {
             if compact_toolbar {
                 ui.end_row();
             }
-            egui::Frame::group(ui.style())
-                .fill(ui.visuals().extreme_bg_color)
-                .inner_margin(8.)
-                .show(ui, |ui| {
-                    let search_id = ui.make_persistent_id(("file-search", &p.id));
-                    let focus_search =
-                        crate::design::search_shortcuts(ui, search_id, &mut self.browser.filter);
-                    let search = ui
-                        .add(
-                            egui::TextEdit::singleline(&mut self.browser.filter)
-                                .id(search_id)
-                                .hint_text("Search in this folder")
-                                .desired_width(if compact_toolbar {
-                                    ui.available_width().clamp(80., 180.)
-                                } else {
-                                    260.
-                                })
-                                .frame(false),
-                        )
-                        .on_hover_text(
-                            "Ctrl+F: search this folder. Escape: clear the focused search.",
-                        );
-                    if focus_search {
-                        search.request_focus();
-                        search.scroll_to_me(Some(egui::Align::Center));
-                    }
-                });
-            if !self.browser.filter.is_empty() && ui.button("Clear search").clicked() {
-                self.browser.filter.clear();
+            if compact_toolbar {
+                self.file_filters(ui, &p.id, true);
+            } else {
+                ui.add_space(
+                    (ui.available_rect_before_wrap().width()
+                        - 440.
+                        - ui.spacing().item_spacing.x * 2.)
+                        .max(0.),
+                );
+                ui.allocate_ui_with_layout(
+                    egui::vec2(440., 0.),
+                    egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true),
+                    |ui| {
+                        self.file_filters(ui, &p.id, false);
+                    },
+                );
             }
-            egui::ComboBox::from_id_salt("file-order")
-                .selected_text(self.browser.order.label())
-                .show_ui(ui, |ui| {
-                    for order in [
-                        FileOrder::Name,
-                        FileOrder::NameDescending,
-                        FileOrder::Smallest,
-                        FileOrder::Largest,
-                    ] {
-                        ui.selectable_value(&mut self.browser.order, order, order.label());
-                    }
-                });
         });
         let key = (self.browser.filter.clone(), self.browser.order);
         if self.browser.view_key.as_ref() != Some(&key) {
@@ -1911,9 +1896,6 @@ impl Workbench {
                 .any(|&i| self.browser.items[i].path == selected.path)
         }) {
             self.browser.selected = None;
-        }
-        if !self.browser.items.is_empty() {
-            self.file_actions(ui, p);
         }
         let visible = &self.browser.visible;
         if self.browser.loaded {
@@ -1950,6 +1932,9 @@ impl Workbench {
                 }
             });
             egui::ScrollArea::vertical()
+                // File clicks select rows; dragging the content must not steal
+                // a click arriving from the action bar below. Wheel/scrollbar scrolling remains available.
+                .drag_to_scroll(false)
                 .id_salt((
                     "remote-files",
                     &self.browser.provider,
@@ -1957,7 +1942,7 @@ impl Workbench {
                     &self.browser.filter,
                     self.browser.order as u8,
                 ))
-                .max_height((ui.available_height() - 100.).clamp(120., 560.))
+                .max_height((ui.available_height() - 180.).clamp(80., 560.))
                 .show_rows(ui, height, visible.len(), |ui, rows| {
                     if pending.is_some() {
                         ui.disable();
@@ -2063,10 +2048,12 @@ impl Workbench {
                                     file_cell(
                                         ui,
                                         [widths[3], height],
-                                        egui::Label::new(crate::design::timestamp(&item.mod_time))
-                                            .truncate(),
+                                        egui::Label::new(
+                                            crate::file_time::display(&item.mod_time).0,
+                                        )
+                                        .truncate(),
                                     )
-                                    .on_hover_text(&item.mod_time);
+                                    .on_hover_text(crate::file_time::display(&item.mod_time).1);
                                 }
                             });
                         });
@@ -2108,11 +2095,65 @@ impl Workbench {
         if let Some(directory) = open {
             self.enqueue(p, Task::List { directory });
         }
+        ui.push_id(("file-selection-actions", &p.id), |ui| {
+            ui.add_enabled_ui(pending.is_none(), |ui| self.file_actions(ui, p));
+        });
         ui.add_space(12.);
         ui.collapsing("Storage tools and details", |ui| {
+            ui.small("File browsing uses your configured rclone remote.");
+            if ui.add_enabled(pending.is_none(), egui::Button::new("Vaultbox trash")).clicked() {
+                self.enqueue(p, Task::List { directory: ".vaultbox-trash".into() });
+            }
             self.storage_analysis(ui, p);
             ui.small("Folder moves may complete partially if interrupted. Refresh to see completed changes. Trash still uses your provider's quota.");
         });
+    }
+
+    fn file_filters(&mut self, ui: &mut egui::Ui, provider: &str, compact: bool) {
+        let search_id = ui.make_persistent_id(("file-search", provider));
+        let focus_search = crate::design::search_shortcuts(ui, search_id, &mut self.browser.filter);
+        let width = if compact {
+            (ui.available_width() * 0.45).clamp(80., 180.)
+        } else {
+            200.
+        };
+        let search = ui
+            .add(
+                egui::TextEdit::singleline(&mut self.browser.filter)
+                    .id(search_id)
+                    .hint_text("Filter this folder")
+                    .desired_width(width)
+                    .margin(egui::vec2(8., 7.)),
+            )
+            .on_hover_text(
+                "Filter filenames in this folder only. Ctrl+F to focus; Escape to clear.",
+            );
+        if focus_search {
+            search.request_focus();
+            search.scroll_to_me(Some(egui::Align::Center));
+        }
+        if ui
+            .add_enabled(
+                !self.browser.filter.is_empty(),
+                egui::Button::new("Clear filter"),
+            )
+            .clicked()
+        {
+            self.browser.filter.clear();
+        }
+        egui::ComboBox::from_id_salt("file-order")
+            .width(130.)
+            .selected_text(self.browser.order.label())
+            .show_ui(ui, |ui| {
+                for order in [
+                    FileOrder::Name,
+                    FileOrder::NameDescending,
+                    FileOrder::Smallest,
+                    FileOrder::Largest,
+                ] {
+                    ui.selectable_value(&mut self.browser.order, order, order.label());
+                }
+            });
     }
 
     fn file_actions(&mut self, ui: &mut egui::Ui, p: &Profile) {
@@ -2120,8 +2161,8 @@ impl Workbench {
         ui.separator();
         let title = selected
             .as_ref()
-            .map(|item| format!("Selected: {}", item.name))
-            .unwrap_or_else(|| "Select a file or folder".into());
+            .map(|item| format!("1 selected · {}", item.name))
+            .unwrap_or_else(|| "No selection · Select a file or folder".into());
         let detail = selected
             .as_ref()
             .map(|item| {
@@ -2138,16 +2179,20 @@ impl Workbench {
                 } else {
                     format!(
                         "{size} · Modified: {}",
-                        crate::design::timestamp(&item.mod_time)
+                        crate::file_time::display(&item.mod_time).0
                     )
                 }
             })
             .unwrap_or_else(|| "Double-click a folder to open it. Changes require review.".into());
+        let timestamp_detail = selected
+            .as_ref()
+            .map(|item| crate::file_time::display(&item.mod_time).1)
+            .unwrap_or_default();
         ui.add(egui::Label::new(egui::RichText::new(&title).strong()).truncate())
-            .on_hover_text(format!("{title}\n{detail}"));
+            .on_hover_text(format!("{title}\n{detail}\n{timestamp_detail}"));
         if ui.available_width() >= 600. {
             ui.add(egui::Label::new(egui::RichText::new(&detail).small()).truncate())
-                .on_hover_text(&detail);
+                .on_hover_text(format!("{detail}\n{timestamp_detail}"));
         }
         let path = selected
             .as_ref()
@@ -4985,7 +5030,112 @@ mod tests {
     }
 
     #[test]
-    fn file_actions_stay_above_long_lists_and_search_preserves_safe_selection() {
+    fn files_toolbar_groups_navigation_and_copies_exact_remote_paths() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut w = Workbench::new(temp.path().join("jobs.json"));
+        let mut p = Profile {
+            id: "fixture".into(),
+            config: vaultbox::Config::defaults(temp.path()),
+        };
+        p.config.name = "Test storage".into();
+        p.config.vault_remote = "fixture:base".into();
+        w.provider(&p);
+        w.browser.loaded = true;
+        w.browser.directory = "Documents/Photos".into();
+        let ctx = egui::Context::default();
+        let frame = |w: &mut Workbench, events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1300., 900.),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| w.files(ui, &p));
+                },
+            )
+        };
+        frame(&mut w, vec![]);
+        let output = frame(&mut w, vec![]);
+        let position = |label: &str| {
+            output
+                .shapes
+                .iter()
+                .find_map(|shape| {
+                    if let egui::epaint::Shape::Text(t) = &shape.shape {
+                        (t.galley.text() == label).then_some(t.pos + t.galley.size() * 0.5)
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or_else(|| panic!("Missing {label}"))
+        };
+        assert!((position("Back").y - position("Documents").y).abs() < 3.);
+        assert!(
+            position("Filter this folder").x > position("Upload file…").x + 200.,
+            "filter={:?} upload={:?}",
+            position("Filter this folder"),
+            position("Upload file…")
+        );
+        let copy = position("Copy path");
+        frame(
+            &mut w,
+            vec![
+                egui::Event::PointerMoved(copy),
+                egui::Event::PointerButton {
+                    pos: copy,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        let copied = frame(
+            &mut w,
+            vec![egui::Event::PointerButton {
+                pos: copy,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert_eq!(
+            copied.platform_output.copied_text,
+            "fixture:base/Documents/Photos"
+        );
+        assert!(w.runtime.jobs().is_empty());
+        let breadcrumb = position("Documents");
+        frame(
+            &mut w,
+            vec![
+                egui::Event::PointerMoved(breadcrumb),
+                egui::Event::PointerButton {
+                    pos: breadcrumb,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        frame(
+            &mut w,
+            vec![egui::Event::PointerButton {
+                pos: breadcrumb,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert!(
+            matches!(&w.runtime.jobs().last().unwrap().task,Task::List {directory} if directory=="Documents")
+        );
+    }
+
+    #[test]
+    fn file_actions_stay_visible_below_lists_and_filter_preserves_safe_selection() {
         let temp = tempfile::tempdir().unwrap();
         let mut w = Workbench::new(temp.path().join("jobs.json"));
         let p = Profile {
@@ -5122,7 +5272,7 @@ mod tests {
             "Filtered-out files cannot remain actionable"
         );
         assert!(w.browser.visible.is_empty());
-        click(&mut w, "Clear search");
+        click(&mut w, "Clear filter");
         assert!(w.browser.filter.is_empty());
         assert_eq!(w.browser.visible.len(), 200);
         assert!(w.runtime.jobs().is_empty());

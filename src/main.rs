@@ -16,6 +16,7 @@ mod dialog;
 mod error_help;
 mod execution;
 mod file_picker;
+mod file_time;
 mod folder_history;
 mod getting_started;
 mod gui;
