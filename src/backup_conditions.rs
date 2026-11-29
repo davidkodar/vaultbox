@@ -130,6 +130,12 @@ pub struct Monitor {
     pending: Option<mpsc::Receiver<State>>,
 }
 impl Monitor {
+    pub fn invalidate(&mut self) {
+        self.checked = None;
+        self.state = State::default();
+        // A probe started before preflight detected the change cannot release the hold.
+        self.pending = None;
+    }
     pub fn state(&self) -> State {
         if self
             .checked
@@ -173,6 +179,29 @@ impl Monitor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn preflight_change_discards_cached_readiness_and_an_older_probe() {
+        let ready = State {
+            external_power: Some(true),
+            metered: Some(false),
+        };
+        let (tx, rx) = mpsc::channel();
+        tx.send(ready).unwrap();
+        let mut monitor = Monitor {
+            state: ready,
+            checked: Some(Instant::now()),
+            pending: Some(rx),
+        };
+        let policy = Policy {
+            ac_only: true,
+            ..Default::default()
+        };
+        assert!(policy.waiting(monitor.state(), true).is_none());
+        monitor.invalidate();
+        monitor.poll(false);
+        assert!(policy.waiting(monitor.state(), true).is_some());
+        assert!(monitor.pending.is_none());
+    }
     #[test]
     fn policy_waits_on_unknown_conditions_and_ignores_metering_for_local_backups() {
         let p = Policy {

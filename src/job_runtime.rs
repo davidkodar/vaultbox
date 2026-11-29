@@ -1111,7 +1111,10 @@ impl Runtime {
                 Message::Update(Update::Progress(progress)) => {
                     self.journal.jobs[index].progress = Some(progress)
                 }
-                Message::ConditionsUnavailable(reason) => self.hold_preflight(index, reason),
+                Message::ConditionsUnavailable(reason) => {
+                    self.conditions_monitor.invalidate();
+                    self.hold_preflight(index, reason);
+                }
                 Message::NetworkOffline => {
                     self.network_monitor.record_offline();
                     self.hold_preflight(index, crate::network_status::WAITING.into());
