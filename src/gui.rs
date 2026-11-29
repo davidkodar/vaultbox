@@ -531,6 +531,7 @@ pub(crate) struct Gui {
     rx: Receiver<Event>,
     cancel: Arc<AtomicBool>,
     status: Status,
+    last_capacity: Option<(Config, vaultbox::capacity::CapacityBytes, u64)>,
     status_refresh: Option<Receiver<(String, Config, Status)>>,
     status_cancel: Arc<AtomicBool>,
     navigation: Navigation,
@@ -857,6 +858,7 @@ impl Gui {
             rx,
             cancel,
             status: Status::default(),
+            last_capacity: None,
             status_refresh: None,
             status_cancel: Arc::new(AtomicBool::new(false)),
             navigation: Navigation::default(),
@@ -1066,6 +1068,23 @@ impl Gui {
                 body(ui);
             });
     }
+    fn accept_status(&mut self, status: Status) {
+        if let Some(capacity) = &status.capacity {
+            self.last_capacity = Some((self.c.clone(), capacity.clone(), status.checked));
+        }
+        self.status = status;
+    }
+
+    fn overview_action(ui: &mut egui::Ui, label: &str) -> egui::Response {
+        ui.add_space(8.);
+        // A horizontal child keeps the button content-sized even in a justified card.
+        ui.horizontal(|ui| {
+            ui.spacing_mut().button_padding = egui::vec2(14., 8.);
+            crate::design::primary(ui, label)
+        })
+        .inner
+    }
+
     fn overview_workflow(&mut self, ui: &mut egui::Ui, backups: bool) {
         Self::card(ui, |ui| {
             ui.set_min_height(154.);
@@ -1081,13 +1100,13 @@ impl Gui {
                         .unwrap();
                     self.workbench
                         .backup_overview(ui, profile, self.schedules_paused);
-                    if ui.button("Browse saved backups").clicked() {
+                    if Self::overview_action(ui, "Browse saved backups").clicked() {
                         self.navigation.backups(Backup::Snapshots);
                     }
                 } else {
                     ui.label("Backups are not set up for this storage.");
                     ui.small("Connecting an account does not create a backup plan or repository.");
-                    if ui.button("Set up backups").clicked() {
+                    if Self::overview_action(ui, "Set up backups").clicked() {
                         let profile = self
                             .catalog
                             .profiles
@@ -1118,7 +1137,7 @@ impl Gui {
                     ui.label("Provider files · Optional encrypted vault not enabled");
                     ui.small("Browse your account directly; a local drive mount is not required.");
                 }
-                if crate::design::primary(ui, "Browse files").clicked() {
+                if Self::overview_action(ui, "Browse files").clicked() {
                     self.navigation.go(Page::Files);
                 }
             }
@@ -1154,68 +1173,117 @@ impl Gui {
         Self::card(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.label(RichText::new("Storage capacity").strong());
-            let values = self.status.capacity.as_ref();
-            ui.columns(3, |cols| {
-                for (col, (label, value)) in cols.iter_mut().zip([
-                    ("TOTAL", values.and_then(|c| c.total)),
-                    ("USED", values.and_then(|c| c.used)),
-                    ("AVAILABLE", values.and_then(|c| c.free)),
-                ]) {
-                    col.label(
-                        RichText::new(label)
-                            .small()
-                            .color(col.visuals().weak_text_color()),
-                    );
-                    col.label(
-                        RichText::new(format_bytes(value, self.catalog.settings.binary_units))
-                            .size(26.)
-                            .strong(),
-                    )
-                    .on_hover_text(
-                        value.map(|n| format!("{n} bytes")).unwrap_or_else(|| {
+            let cached = self
+                .last_capacity
+                .as_ref()
+                .filter(|(config, _, _)| config == &self.c);
+            let values = self
+                .status
+                .capacity
+                .as_ref()
+                .or_else(|| cached.map(|(_, capacity, _)| capacity));
+            let stale = self.status.capacity.is_none() && values.is_some();
+            let capacity_error = self
+                .status
+                .errors
+                .iter()
+                .find(|error| error.starts_with("Capacity:"));
+            if stale {
+                ui.colored_label(
+                    ui.visuals().warn_fg_color,
+                    format!(
+                        "Last known capacity · {} · Not current",
+                        history::local_timestamp(cached.unwrap().2)
+                    ),
+                );
+                ui.small(
+                    "The latest check did not return capacity. These figures may have changed.",
+                );
+            }
+            if values.is_some() {
+                ui.columns(3, |cols| {
+                    for (col, (label, value)) in cols.iter_mut().zip([
+                        ("TOTAL", values.and_then(|c| c.total)),
+                        ("USED", values.and_then(|c| c.used)),
+                        ("AVAILABLE", values.and_then(|c| c.free)),
+                    ]) {
+                        col.label(
+                            RichText::new(label)
+                                .small()
+                                .color(col.visuals().weak_text_color()),
+                        );
+                        col.label(
+                            RichText::new(format_bytes(value, self.catalog.settings.binary_units))
+                                .size(26.)
+                                .strong(),
+                        )
+                        .on_hover_text(value.map(|n| format!("{n} bytes")).unwrap_or_else(|| {
                             "The provider did not return this value. It is not assumed to be zero."
                                 .into()
-                        }),
-                    );
+                        }));
+                    }
+                });
+                if let Some(fraction) = values.and_then(|c| c.fraction()) {
+                    ui.add_space(8.);
+                    ui.add(egui::ProgressBar::new(fraction).desired_height(8.));
+                    ui.label(format!("{:.2}% used", fraction * 100.));
                 }
-            });
-            if let Some(fraction) = values.and_then(|c| c.fraction()) {
-                ui.add_space(8.);
-                ui.add(egui::ProgressBar::new(fraction).desired_height(8.));
-                ui.label(format!("{:.2}% used", fraction * 100.));
-            }
-            if let Some(capacity) = values {
-                use vaultbox::capacity::SpacePressure;
-                match capacity.pressure() {
-                    SpacePressure::Full => {
-                        ui.colored_label(ui.visuals().error_fg_color,
+                if let Some(capacity) = self.status.capacity.as_ref() {
+                    use vaultbox::capacity::SpacePressure;
+                    match capacity.pressure() {
+                        SpacePressure::Full => {
+                            ui.colored_label(ui.visuals().error_fg_color,
                             "No available space reported at the last check. Uploads and backups may fail until space is available.");
-                    }
-                    SpacePressure::Critical => {
-                        ui.colored_label(ui.visuals().error_fg_color,
+                        }
+                        SpacePressure::Critical => {
+                            ui.colored_label(ui.visuals().error_fg_color,
                             "Very low space: 5% or less of reported capacity is available. Review usage before starting large uploads or backups.");
-                    }
-                    SpacePressure::Low => {
-                        ui.colored_label(ui.visuals().warn_fg_color,
+                        }
+                        SpacePressure::Low => {
+                            ui.colored_label(ui.visuals().warn_fg_color,
                             "Low space: 10% or less of reported capacity is available. Review storage usage or increase your provider quota.");
+                        }
+                        SpacePressure::Unknown => {
+                            ui.small("Low-space status is unavailable: comparable total and available capacity were not reported. Missing values are never treated as zero.");
+                        }
+                        SpacePressure::Normal => {}
                     }
-                    SpacePressure::Unknown => {
-                        ui.small("Low-space status is unavailable: comparable total and available capacity were not reported. Missing values are never treated as zero.");
-                    }
-                    SpacePressure::Normal => {}
                 }
-            }
-            ui.small(match self.c.capacity_source {
+                ui.small(match self.c.capacity_source {
                 CapacitySource::Ssh => "Reported by the storage server · Shared space for files, backups and other data",
                 CapacitySource::Rclone => "Reported by the provider · Account quota may include data outside Vaultbox",
                 CapacitySource::Local => "Reported by the mounted filesystem · Space shared with other files on this drive",
             });
-            if values.is_none() {
-                ui.label(if self.status_refresh.is_some() {
-                    "Checking available capacity…"
-                } else {
-                    "Capacity is unavailable. Refresh to check again; missing values are not zero."
+            } else {
+                let (title, explanation) = capacity_empty_message(
+                    capacity_error.map(String::as_str),
+                    self.status.checked == 0,
+                    self.status_refresh.is_some(),
+                );
+                ui.label(RichText::new(title).strong());
+                ui.label(explanation);
+            }
+            if capacity_error.is_some() || (values.is_none() && self.status_refresh.is_none()) {
+                let mut retry = false;
+                ui.horizontal_wrapped(|ui| {
+                    retry = ui
+                        .add_enabled(
+                            self.status_refresh.is_none(),
+                            egui::Button::new("Retry capacity check"),
+                        )
+                        .clicked();
+                    if capacity_error.is_some() && ui.button("Review connection").clicked() {
+                        self.navigation.go(Page::Security);
+                    }
                 });
+                if let Some(error) = capacity_error {
+                    ui.collapsing("Capacity check details", |ui| {
+                        ui.label(error);
+                    });
+                }
+                if retry {
+                    self.start(Action::Refresh);
+                }
             }
             ui.collapsing("How capacity is measured", |ui| { ui.label(
                 RichText::new(if self.catalog.settings.binary_units {
@@ -1227,20 +1295,26 @@ impl Gui {
                 .color(ui.visuals().weak_text_color()),
             ); });
         });
-        if !self.status.errors.is_empty() {
+        let other_errors: Vec<_> = self
+            .status
+            .errors
+            .iter()
+            .filter(|error| !error.starts_with("Capacity:"))
+            .collect();
+        if !other_errors.is_empty() {
             Self::card(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.colored_label(
                         ui.visuals().warn_fg_color,
-                        format!("{} status checks need attention", self.status.errors.len()),
+                        status_attention_message(other_errors.len()),
                     );
                     if ui.button("Review connection").clicked() {
                         self.navigation.go(Page::Security);
                     }
                 });
                 ui.collapsing("Show check errors", |ui| {
-                    for error in &self.status.errors {
-                        ui.label(error);
+                    for error in &other_errors {
+                        ui.label(error.as_str());
                     }
                 });
             });
@@ -2867,6 +2941,7 @@ impl Gui {
         self.status_cancel.store(true, Ordering::Relaxed);
         self.status_refresh = None;
         self.status = Status::default();
+        self.last_capacity = None;
         self.refresh_status();
     }
 
@@ -3509,6 +3584,50 @@ fn appearance_name(a: Appearance) -> &'static str {
         Appearance::Dark => "Dark",
     }
 }
+fn status_attention_message(count: usize) -> String {
+    if count == 1 {
+        "1 status check needs attention".into()
+    } else {
+        format!("{count} status checks need attention")
+    }
+}
+
+fn capacity_empty_message(
+    error: Option<&str>,
+    unchecked: bool,
+    refreshing: bool,
+) -> (&'static str, &'static str) {
+    if unchecked && refreshing {
+        return (
+            "Checking storage capacity…",
+            "You can browse files or manage backups while this check runs.",
+        );
+    }
+    if let Some(error) = error {
+        let text = error.to_ascii_lowercase();
+        if text.contains("doesn't support about") || text.contains("does not support about") {
+            return (
+                "Capacity reporting isn't supported",
+                "This provider cannot report its quota through this connection. This alone does not mean file access is unavailable.",
+            );
+        }
+        if text.contains("provider did not report quota counters") {
+            return (
+                "No capacity figures reported",
+                "The provider returned no storage totals. Missing figures are not treated as zero.",
+            );
+        }
+        return (
+            "Storage capacity couldn't be checked",
+            "Retry the check, or review the connection and details below. Missing figures are not treated as zero.",
+        );
+    }
+    (
+        "Storage capacity hasn't been checked",
+        "Refresh to request storage figures from this connection.",
+    )
+}
+
 fn mount_label(m: Option<bool>) -> &'static str {
     match m {
         Some(true) => "Mounted",
@@ -3589,7 +3708,7 @@ impl Gui {
                         && config == self.c
                         && !self.status_cancel.load(Ordering::Relaxed)
                     {
-                        self.status = result;
+                        self.accept_status(result);
                     } else {
                         // A response belongs to the configuration that requested it.
                         self.refresh_status();
@@ -3748,7 +3867,7 @@ impl Gui {
                 Event::AccountTypes(types) => {
                     self.account_types = Some(types);
                 }
-                Event::Status(s) => self.status = s,
+                Event::Status(s) => self.accept_status(s),
                 Event::Exclusions(text) => {
                     self.original = text.clone();
                     self.excludes = text;
@@ -3770,6 +3889,7 @@ impl Gui {
                     self.settings = catalog.settings.clone();
                     self.catalog = catalog;
                     self.status = Status::default();
+                    self.last_capacity = None;
                     self.logs.clear();
                     match if self.c.backup_enabled {
                         fs::read_to_string(&self.c.excludes)

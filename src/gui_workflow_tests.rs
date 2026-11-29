@@ -1530,3 +1530,61 @@ fn snapshot_comparison_selects_removed_file_from_original_snapshot() {
         },
     );
 }
+
+#[test]
+fn overview_capacity_failure_preserves_only_matching_last_known_readings() {
+    isolated(
+        "gui::workflow_tests::overview_capacity_failure_preserves_only_matching_last_known_readings",
+        |root| {
+            let mut h = Harness::new(root, egui::vec2(1100., 1000.));
+            h.app.navigation.go(Page::Overview);
+            h.wait_for("1.00 kB");
+            h.app.accept_status(Status {
+                checked: history::now(),
+                errors: vec!["Capacity: connection timed out".into()],
+                ..Default::default()
+            });
+            let labels = Harness::labels(&h.frame(vec![]));
+            assert!(labels.iter().any(|s| s.contains("Last known capacity")));
+            assert!(labels.iter().any(|s| s == "1.00 kB"));
+            assert!(
+                h.app.status.capacity.is_none(),
+                "Cached UI values must never become current status data"
+            );
+            assert!(
+                !labels.iter().any(|s| s.contains("status check")),
+                "Capacity errors belong in the capacity card"
+            );
+
+            h.app.c.quota_remote = "different-provider:".into();
+            let labels = Harness::labels(&h.frame(vec![]));
+            assert!(
+                !labels
+                    .iter()
+                    .any(|s| s.contains("Last known capacity") || s == "1.00 kB")
+            );
+            assert!(
+                labels
+                    .iter()
+                    .any(|s| s == "Storage capacity couldn't be checked")
+            );
+            assert!(!labels.iter().any(|s| s == "Unavailable" || s == "TOTAL"));
+            h.app.accept_status(Status {
+                checked: history::now(),
+                errors: vec![
+                    "Capacity: backend doesn't support about".into(),
+                    "Mount service: unavailable".into(),
+                ],
+                ..Default::default()
+            });
+            let labels = Harness::labels(&h.frame(vec![]));
+            assert!(
+                labels
+                    .iter()
+                    .any(|s| s == "Capacity reporting isn't supported")
+            );
+            assert!(labels.iter().any(|s| s == "1 status check needs attention"));
+            assert!(h.jobs().is_empty());
+        },
+    );
+}
