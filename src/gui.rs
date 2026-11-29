@@ -537,7 +537,9 @@ pub(crate) struct Gui {
     guide_goal: crate::getting_started::Goal,
     backup_review: Option<(Profile, Vec<PathBuf>)>,
     computer_recovery: Option<crate::computer_recovery::Wizard>,
-    recovery_bundle: Option<crate::recovery_bundle::Dialog>,
+    recovery_bundle: Option<crate::review_export::Dialog>,
+    support_report: Option<crate::review_export::Dialog>,
+    support_pending: Option<mpsc::Receiver<String>>,
     cloud_credentials: crate::cloud_store_ui::Panel,
     credential_guide: bool,
     activity_section: usize,
@@ -862,6 +864,8 @@ impl Gui {
             backup_review: None,
             computer_recovery: None,
             recovery_bundle: None,
+            support_report: None,
+            support_pending: None,
             cloud_credentials: Default::default(),
             credential_guide: false,
             activity_section: 0,
@@ -1466,7 +1470,7 @@ impl Gui {
             .on_hover_text("Review and export a printable recovery sheet to keep separately")
             .clicked()
         {
-            self.recovery_bundle = Some(crate::recovery_bundle::Dialog::new(&profile));
+            self.recovery_bundle = Some(crate::recovery_bundle::dialog(&profile));
         }
         ui.horizontal_wrapped(|ui| {
             for (index, label) in [(Backup::Snapshots, "Saved backups"), (Backup::Plans, "Plans"), (Backup::Settings, "Backup settings")] {
@@ -2321,6 +2325,26 @@ impl Gui {
         ui.add_space(8.);
         Self::card(ui, |ui| {
             ui.heading("Privacy & recovery");
+            if ui
+                .add_enabled(
+                    self.support_pending.is_none(),
+                    egui::Button::new("Prepare private support report…"),
+                )
+                .clicked()
+            {
+                let summary = crate::support_report::Summary::new(
+                    &self.catalog,
+                    self.workbench.support_job_counts(),
+                );
+                let (tx, rx) = mpsc::channel();
+                self.support_pending = Some(rx);
+                std::thread::spawn(move || {
+                    let _ = tx.send(summary.prepare());
+                });
+            }
+            if self.support_pending.is_some() {
+                ui.label("Preparing local diagnostics…");
+            }
             ui.label("Your storage connects through tools on this computer. Vaultbox has no telemetry or automatic crash-report upload.");
             for (title, detail) in [
                 (
@@ -3141,6 +3165,17 @@ impl Gui {
     }
     fn modals(&mut self, ctx: &egui::Context) {
         if !self.quit
+            && let Some(mut report) = self.support_report.take()
+        {
+            let (close, open) = report.show(ctx);
+            if !close {
+                self.support_report = Some(report);
+            }
+            if let Some(path) = open {
+                self.start(Action::Open(path));
+            }
+        }
+        if !self.quit
             && let Some(mut bundle) = self.recovery_bundle.take()
         {
             let (close, open) = bundle.show(ctx);
@@ -3486,6 +3521,8 @@ impl Gui {
         self.credential_guide
             || (self.backup_review.is_some() || self.computer_recovery.is_some())
             || self.recovery_bundle.is_some()
+            || self.support_report.is_some()
+            || self.support_pending.is_some()
             || self.workbench.has_drafts()
             || self.editor.is_some()
             || self.wizard.is_some()
@@ -3495,6 +3532,11 @@ impl Gui {
     }
     fn setup_running(&self) -> bool {
         self.cloud_credentials.busy()
+            || self.support_pending.is_some()
+            || self
+                .support_report
+                .as_ref()
+                .is_some_and(|report| report.busy())
             || self.project_updates.busy()
             || self
                 .recovery_bundle
@@ -3511,6 +3553,22 @@ impl Gui {
         ));
     }
     pub(crate) fn poll(&mut self, ctx: &egui::Context) {
+        if let Some(report) = &mut self.support_report {
+            report.poll();
+        }
+        if let Some(rx) = &self.support_pending {
+            match rx.try_recv() {
+                Ok(text) => {
+                    self.support_pending = None;
+                    self.support_report = Some(crate::support_report::dialog(text));
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.support_pending = None;
+                    self.error = Some("Support report worker stopped. Retry when ready.".into());
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
         if let Some(bundle) = &mut self.recovery_bundle {
             bundle.poll();
         }
@@ -3863,9 +3921,10 @@ impl Gui {
             ctx.request_repaint_after(Duration::from_millis(100));
             return;
         }
-        let modal = self.recovery_bundle.is_some()
-            || (self.backup_review.is_some() || self.computer_recovery.is_some())
+        let modal = self.support_report.is_some()
             || self.recovery_bundle.is_some()
+            || (self.backup_review.is_some() || self.computer_recovery.is_some())
+            || self.support_pending.is_some()
             || self.workbench.has_drafts()
             || self.mount_setup.is_some()
             || self.provision.is_some()

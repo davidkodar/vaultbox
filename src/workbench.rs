@@ -1099,6 +1099,13 @@ impl Workbench {
         });
     }
 
+    pub fn support_job_counts(&self) -> std::collections::BTreeMap<String, usize> {
+        let mut counts = std::collections::BTreeMap::new();
+        for job in self.runtime.jobs() {
+            *counts.entry(job.state.label().to_string()).or_insert(0) += 1;
+        }
+        counts
+    }
     pub fn running(&self) -> bool {
         self.runtime.running() || self.credential_task.is_some()
     }

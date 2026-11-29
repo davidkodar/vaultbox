@@ -1233,3 +1233,16 @@ Drive identity, source availability and repository safeguards still apply.
 Upload/download limits use KiB/s; zero means unlimited. They apply to the plan's
 restic backup, including manual runs, not other apps or unrelated file transfers.
 Some local filesystem backends do not throttle local disk traffic.
+
+## Review a private support report
+
+In **Settings → About**, select **Prepare private support report…**. Vaultbox
+collects software versions and aggregate profile/job counts locally, then shows
+the exact text for review. Account/profile names, repository locations, filenames,
+personal paths, raw logs, configuration and credentials are excluded at collection.
+This deliberately omits detailed errors that could reveal private information.
+
+After reviewing, select the acknowledgement to enable copying or export. Export
+creates a new private folder containing `SUPPORT.txt`; nothing is uploaded. Share
+it only where you choose, and describe the problem separately without pasting
+passwords, tokens or personal paths.

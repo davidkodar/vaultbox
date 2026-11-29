@@ -333,6 +333,24 @@ fn recovery_essentials_are_reviewable_without_unlocking_or_starting_jobs() {
 }
 
 #[test]
+fn support_report_requires_review_and_never_queues_storage_work() {
+    isolated(
+        "gui::workflow_tests::support_report_requires_review_and_never_queues_storage_work",
+        |root| {
+            let mut h = Harness::new(root, egui::vec2(1400., 1500.));
+            h.app.navigation.preferences(Preferences::About);
+            h.wait_idle();
+            h.click("Prepare private support report…");
+            h.wait_for("Review before sharing");
+            assert!(h.app.support_report.is_some());
+            assert!(h.jobs().is_empty());
+            h.click("Close");
+            assert!(h.app.support_report.is_none());
+        },
+    );
+}
+
+#[test]
 fn redraws_do_not_consume_lifecycle_events() {
     isolated(
         "gui::workflow_tests::redraws_do_not_consume_lifecycle_events",

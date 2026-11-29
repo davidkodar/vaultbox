@@ -37,6 +37,9 @@ Run anyway, and per-plan upload/download limits.
 **Reviewed updates:** explicit published-release checks and checksum-verified Arch
 downloads for pacman installations, with guidance for other installation methods.
 
+**Private support reports:** preview software versions and aggregate status counts
+before copying or exporting. Personal paths, accounts, raw logs and secrets are excluded.
+
 ## Local and USB backups
 
 Choose **Add storage → Local or USB drive…** to create an encrypted restic backup
