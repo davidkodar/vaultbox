@@ -40,6 +40,7 @@ mod provider_tests;
 mod provision;
 mod rclone_document;
 mod recovery_apply;
+mod recovery_bundle;
 mod recovery_copies_ui;
 mod recovery_ui;
 mod registration;

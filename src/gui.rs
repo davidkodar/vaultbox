@@ -536,6 +536,7 @@ pub(crate) struct Gui {
     guide_goal: crate::getting_started::Goal,
     backup_review: Option<(Profile, Vec<PathBuf>)>,
     computer_recovery: Option<crate::computer_recovery::Wizard>,
+    recovery_bundle: Option<crate::recovery_bundle::Dialog>,
     cloud_credentials: crate::cloud_store_ui::Panel,
     credential_guide: bool,
     activity_section: usize,
@@ -858,6 +859,7 @@ impl Gui {
             guide_goal: Default::default(),
             backup_review: None,
             computer_recovery: None,
+            recovery_bundle: None,
             cloud_credentials: Default::default(),
             credential_guide: false,
             activity_section: 0,
@@ -1457,6 +1459,13 @@ impl Gui {
             "Backups",
             "Select folders to protect, inspect snapshots, and recover files.",
         );
+        if ui
+            .button("Recovery essentials…")
+            .on_hover_text("Review and export a printable recovery sheet to keep separately")
+            .clicked()
+        {
+            self.recovery_bundle = Some(crate::recovery_bundle::Dialog::new(&profile));
+        }
         ui.horizontal_wrapped(|ui| {
             for (index, label) in [(Backup::Snapshots, "Saved backups"), (Backup::Plans, "Plans"), (Backup::Settings, "Backup settings")] {
                 if ui.selectable_label(self.navigation.backup() == index as usize, label).clicked() { self.navigation.backups(index); }
@@ -3126,6 +3135,17 @@ impl Gui {
         ));
     }
     fn modals(&mut self, ctx: &egui::Context) {
+        if !self.quit
+            && let Some(mut bundle) = self.recovery_bundle.take()
+        {
+            let (close, open) = bundle.show(ctx);
+            if !close {
+                self.recovery_bundle = Some(bundle);
+            }
+            if let Some(path) = open {
+                self.start(Action::Open(path));
+            }
+        }
         if self.quit {
             self.backup_review = None;
             self.computer_recovery = None;
@@ -3458,6 +3478,7 @@ impl Gui {
     fn has_open_setup(&self) -> bool {
         self.credential_guide
             || (self.backup_review.is_some() || self.computer_recovery.is_some())
+            || self.recovery_bundle.is_some()
             || self.workbench.has_drafts()
             || self.editor.is_some()
             || self.wizard.is_some()
@@ -3467,6 +3488,10 @@ impl Gui {
     }
     fn setup_running(&self) -> bool {
         self.cloud_credentials.busy()
+            || self
+                .recovery_bundle
+                .as_ref()
+                .is_some_and(|bundle| bundle.busy())
             || self.wizard.as_ref().is_some_and(|wizard| wizard.busy())
             || (self.local_backup.is_some() && self.legacy_permit.is_some())
     }
@@ -3478,6 +3503,9 @@ impl Gui {
         ));
     }
     pub(crate) fn poll(&mut self, ctx: &egui::Context) {
+        if let Some(bundle) = &mut self.recovery_bundle {
+            bundle.poll();
+        }
         if crate::worker::termination_requested() {
             self.execution.stop();
         }
@@ -3823,7 +3851,9 @@ impl Gui {
             ctx.request_repaint_after(Duration::from_millis(100));
             return;
         }
-        let modal = (self.backup_review.is_some() || self.computer_recovery.is_some())
+        let modal = self.recovery_bundle.is_some()
+            || (self.backup_review.is_some() || self.computer_recovery.is_some())
+            || self.recovery_bundle.is_some()
             || self.workbench.has_drafts()
             || self.mount_setup.is_some()
             || self.provision.is_some()

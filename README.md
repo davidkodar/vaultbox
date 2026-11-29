@@ -28,6 +28,9 @@ and required dependencies for confirmation. Then open **Vaultbox** from your app
 [Moving from a user-level installation](docs/INSTALLATION.md#arch-linux-omarchy-and-cachyos)
 <!-- published-release:end -->
 
+**Recovery essentials:** export a reviewed recovery checklist and printable sheet from
+Backups, without copying credentials. Keep it outside the computer you protect.
+
 ## Local and USB backups
 
 Choose **Add storage → Local or USB drive…** to create an encrypted restic backup

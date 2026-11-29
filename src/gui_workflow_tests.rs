@@ -315,6 +315,24 @@ impl Drop for Harness {
 }
 
 #[test]
+fn recovery_essentials_are_reviewable_without_unlocking_or_starting_jobs() {
+    isolated(
+        "gui::workflow_tests::recovery_essentials_are_reviewable_without_unlocking_or_starting_jobs",
+        |root| {
+            let mut h = Harness::new(root, egui::vec2(1200., 900.));
+            h.app.navigation.go(Page::Backups);
+            h.wait_idle();
+            h.click("Recovery essentials…");
+            h.wait_for("Be ready for a replacement computer");
+            assert!(h.app.recovery_bundle.is_some());
+            assert!(h.jobs().is_empty());
+            h.click("Close");
+            assert!(h.app.recovery_bundle.is_none());
+        },
+    );
+}
+
+#[test]
 fn redraws_do_not_consume_lifecycle_events() {
     isolated(
         "gui::workflow_tests::redraws_do_not_consume_lifecycle_events",

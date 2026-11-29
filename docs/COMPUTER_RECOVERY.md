@@ -277,3 +277,17 @@ disk usage and offers reviewed undo or explicit irreversible cleanup. Current
 files and remote backups are never deleted by undo-copy cleanup. See the
 [User guide](USER_GUIDE.md#guided-recovery-rehearsal) for checks, limits and handling
 interrupted cleanup.
+
+## Keep recovery essentials separately
+
+Open **Backups → Recovery essentials…** to preview and export a recovery sheet,
+a printable `PRINT.html`, and a machine-readable `recovery.json`. Choose a folder
+on separate storage and keep your original backup password and storage-access
+credentials separately. Open `PRINT.html` in a browser to print or save as PDF.
+
+This export contains instructions and reviewed storage locations, not your backed-up
+files or a copy of your computer setup. It never reads password files, SSH keys,
+rclone configuration or the desktop keyring. Connection URLs that could contain
+credentials are omitted; record a credential-free location separately when prompted.
+The export is a new private folder and never replaces an existing bundle. Test a
+small restore before relying on any recovery instructions.
