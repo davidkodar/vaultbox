@@ -1,7 +1,7 @@
 {
-  "version": "0.3.1",
-  "tag": "v0.3.1",
+  "version": "0.3.2",
+  "tag": "v0.3.2",
   "architecture": "x86_64",
   "package_revision": 1,
-  "sha256": "986c3550f99b42f1b0cf18adb7ae6d359d4f11f8796080f95cf36558b10f67d4"
+  "sha256": "3ec05cb3aee9b52e47e02ba2e96a6aca216b59f78792e403f71308fb58688e83"
 }

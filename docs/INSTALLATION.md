@@ -162,7 +162,7 @@ configuration or credentials:
 
 ```sh
 cargo build --release --locked
-python3 bin/package-release.py --version 0.3.1 --arch x86_64
+python3 bin/package-release.py --version 0.3.2 --arch x86_64
 ```
 
 Use the exact version reported by `target/release/vaultbox --version`, built from
@@ -223,7 +223,7 @@ bridge package shipped alongside it.
 
 The current release has checksums but no GitHub Actions build-provenance
 attestation, so it does not meet OmaStore's optional require-provenance policy.
-ARM builds are not currently provided. GitHub marks 0.3.1 as a regular release
+ARM builds are not currently provided. GitHub marks 0.3.2 as a regular release
 so OmaStore can discover it; Vaultbox's documented early-product limitations
 still apply.
 
@@ -236,7 +236,7 @@ create accounts, modify user configuration or enable background services.
 
 The Arch package requires **rclone 1.76.0 or newer**. Update Omarchy with
 `omarchy update` (other Arch installations use their normal full-system update).
-If your repository still supplies an older rclone, the 0.3.1 release includes an
+If your repository still supplies an older rclone, the 0.3.2 release includes an
 optional `rclone-1.76.0-0.1-x86_64.pkg.tar.zst` bridge package, containing the
 unmodified official upstream executable, documentation and MIT license. Download
 it from the same release, verify it against `SHA256SUMS`, then install it with
@@ -261,7 +261,7 @@ then install with pacman:
 
 ```sh
 sha256sum --check --ignore-missing SHA256SUMS
-sudo pacman -U ./vaultbox-0.3.1-1-x86_64.pkg.tar.zst
+sudo pacman -U ./vaultbox-0.3.2-1-x86_64.pkg.tar.zst
 ```
 
 The initial package is built and checked on x86_64 Arch/Omarchy. It targets current
