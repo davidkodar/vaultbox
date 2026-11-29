@@ -670,11 +670,21 @@ fn security_summary(
                 security_icon(ui, section, ui.visuals().hyperlink_color);
                 ui.label(RichText::new(section.title()).size(18.).strong());
             });
-            ui.label(RichText::new(state).small().strong().color(if warning {
+            let color = if state == "Passed" {
+                crate::activity_ui::status_style(ui, "Succeeded").0
+            } else if warning {
                 ui.visuals().warn_fg_color
             } else {
                 ui.visuals().weak_text_color()
-            }));
+            };
+            egui::Frame::none()
+                .fill(color.gamma_multiply(0.10))
+                .rounding(5.)
+                .inner_margin(egui::Margin::symmetric(8., 4.))
+                .show(ui, |ui| {
+                    ui.label(RichText::new(state).small().strong().color(color))
+                        .on_hover_text("Status applies only to the checks listed in this card's details; it does not verify recovery or every stored file.");
+                });
             ui.add_space(3.);
             egui::Grid::new(("security-summary", section))
                 .num_columns(2)
@@ -694,7 +704,13 @@ fn security_summary(
                         egui::Button::new(if selected {
                             "Hide details"
                         } else {
-                            "Inspect details"
+                            match section {
+                                SecuritySection::Connection => "Connection details",
+                                SecuritySection::Vault => "Encryption details",
+                                SecuritySection::Backups => "Backup protection details",
+                                SecuritySection::Tools => "Check requirements",
+                                SecuritySection::Issues => "Review issues",
+                            }
                         }),
                     )
                     .clicked();
@@ -2011,17 +2027,28 @@ impl Gui {
         }
     }
     fn security(&mut self, ui: &mut egui::Ui) {
-        Self::heading(
-            ui,
-            "Connection & security",
-            &format!("Protection and connection health for {}", self.c.name),
-        );
-        ui.horizontal(|ui| {
+        let subtitle = format!("Protection and connection health for {}", self.c.name);
+        if ui.available_width() >= 800. {
+            ui.horizontal_top(|ui| {
+                let heading_width = (ui.available_width() - 220.).max(0.);
+                ui.allocate_ui_with_layout(
+                    egui::vec2(heading_width, 0.),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| Self::heading(ui, "Connection & security", &subtitle),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                    if ui.button("Manage storage accounts").clicked() {
+                        self.navigation.go(Page::Providers);
+                    }
+                });
+            });
+        } else {
+            Self::heading(ui, "Connection & security", &subtitle);
             if ui.button("Manage storage accounts").clicked() {
                 self.navigation.go(Page::Providers);
             }
-        });
-        ui.add_space(8.);
+            ui.add_space(8.);
+        }
         for error in self.status.errors.clone() {
             Self::card(ui, |ui| {
                 crate::error_help::show(ui, &error, false);
@@ -2051,7 +2078,15 @@ impl Gui {
         let failures =
             self.status.checks.iter().filter(|(ok, _)| !ok).count() + self.status.errors.len();
         let passed = self.status.checks.iter().filter(|(ok, _)| *ok).count();
-        let accent = ui.visuals().hyperlink_color;
+        let accent = if self.status_refresh.is_some() || !checked {
+            ui.visuals().weak_text_color()
+        } else if failures > 0 {
+            ui.visuals().warn_fg_color
+        } else if passed > 0 {
+            crate::activity_ui::status_style(ui, "Succeeded").0
+        } else {
+            ui.visuals().weak_text_color()
+        };
         egui::Frame::group(ui.style())
             .inner_margin(16.)
             .rounding(8.)
@@ -2067,8 +2102,10 @@ impl Gui {
                                 "Ready to check your setup"
                             } else if failures > 0 {
                                 "Your setup needs attention"
-                            } else {
+                            } else if passed > 0 {
                                 "Configuration checks passed"
+                            } else {
+                                "No configuration check results"
                             })
                             .size(19.)
                             .strong(),
@@ -2093,6 +2130,18 @@ impl Gui {
                         );
                     });
                 });
+                ui.small("Configuration checks do not verify backup recovery or the encryption of every stored file.");
+                if checked {
+                    ui.small(if self.status.capacity.is_some() {
+                        if self.c.capacity_source == CapacitySource::Local {
+                            "Local access: the drive identity and capacity request succeeded."
+                        } else {
+                            "Provider access: the capacity request succeeded. Backup repository access is tested separately when you load or check backups."
+                        }
+                    } else {
+                        "Provider access was not confirmed by the capacity check. Review the connection details."
+                    });
+                }
                 ui.add_space(6.);
                 ui.horizontal_wrapped(|ui| {
                     if ui
@@ -2201,6 +2250,8 @@ impl Gui {
                     let failed = rows.iter().filter(|(ok, _)| !ok).count();
                     let state = if !enabled {
                         "Not configured"
+                    } else if self.status_refresh.is_some() {
+                        "Checking…"
                     } else if !checked {
                         "Not checked"
                     } else if rows.is_empty() {
@@ -2208,7 +2259,7 @@ impl Gui {
                     } else if failed > 0 {
                         "Needs attention"
                     } else {
-                        "Checks passed"
+                        "Passed"
                     };
                     let summary = match section {
                         SecuritySection::Connection => vec![
@@ -2301,7 +2352,7 @@ impl Gui {
                         *section,
                         state,
                         &summary,
-                        failed > 0,
+                        state == "Needs attention",
                         self.security_detail == Some(*section),
                     ) {
                         self.security_detail = if self.security_detail == Some(*section) {

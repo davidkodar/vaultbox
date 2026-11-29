@@ -1648,3 +1648,42 @@ fn overview_cards_share_height_and_action_baseline_after_text_wrapping() {
         },
     );
 }
+
+#[test]
+fn security_cards_explain_check_scope_and_open_specific_details() {
+    isolated(
+        "gui::workflow_tests::security_cards_explain_check_scope_and_open_specific_details",
+        |root| {
+            let mut h = Harness::new(root, egui::vec2(1440., 1200.));
+            let deadline = Instant::now() + Duration::from_secs(8);
+            while h.app.status_refresh.is_some() {
+                h.frame(vec![]);
+                assert!(Instant::now() < deadline);
+                thread::sleep(Duration::from_millis(10));
+            }
+            h.app.status = Status::default();
+            h.click("Connection & security");
+            h.wait_for("Not checked");
+            h.wait_for("Configuration checks do not verify backup recovery");
+            h.app.status.checked = history::now();
+            h.app.status.identity_checks = vec![(true, "Fixture identity inspected".into())];
+            h.app.status.checks = h.app.status.identity_checks.clone();
+            h.wait_for("Passed");
+            h.wait_for("Provider access was not confirmed");
+            h.click("Connection details");
+            assert!(h.app.security_detail == Some(SecuritySection::Connection));
+            h.app.status.identity_checks = vec![(false, "Fixture identity needs review".into())];
+            h.app.status.checks = h.app.status.identity_checks.clone();
+            h.wait_for("Needs attention");
+            h.click("Encryption details");
+            assert!(h.app.security_detail == Some(SecuritySection::Vault));
+            h.click("Backup protection details");
+            assert!(h.app.security_detail == Some(SecuritySection::Backups));
+            h.click("Check requirements");
+            assert!(h.app.security_detail == Some(SecuritySection::Tools));
+            h.size = egui::vec2(680., 1000.);
+            h.click("Manage storage accounts");
+            assert_eq!(h.app.navigation.page(), Page::Providers as usize);
+        },
+    );
+}
