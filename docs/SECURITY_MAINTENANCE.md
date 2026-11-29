@@ -52,3 +52,15 @@ Before publishing the draft, review its assets and smoke-test OmaStore, then upd
 usual. Existing published releases are not retroactively attested by this change.
 Users can verify future artifacts with `gh attestation verify <artifact> --repo
 davidkodar/vaultbox`. The installed artifact must be the exact attested file.
+
+## Local push gate
+
+Maintainers enable the checked-in gate with `git config core.hooksPath .githooks`.
+It rejects dirty worktrees, outgoing revisions other than the checked-out commit,
+and release tags that disagree with Cargo. `bin/check-before-push` then checks
+release metadata, formatting, Python tests, Clippy, the Rust suite and real
+loopback provider contracts, stopping on the first failure. Workflow edits also
+require actionlint. It never performs a push itself and never bypasses failures.
+The integration tests require a Linux desktop user manager and installed test
+tools; resolve missing prerequisites before pushing. GitHub CI remains required
+because its environment and dependency-advisory database can differ locally.

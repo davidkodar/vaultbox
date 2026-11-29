@@ -17,6 +17,8 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y pkg-config libwayland-dev libxkbcommon-dev libegl1-mesa-dev libgl1-mesa-dev libdbus-1-dev libssl-dev rclone restic fuse xdg-utils dbus-daemon unzip openssh-client
       - name: Install checksum-pinned modern rclone for protocol tests
         run: bin/ci-install-rclone
+      - name: Maintainer push gate tests
+        run: python3 -m unittest discover -s tests -p 'test_push_gate.py'
       - name: Installer safety tests
         run: python3 -m unittest discover -s tests -p 'test_install.py'
       - name: Release package tests

@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# Local Linux maintainer gate. Stop at the first failure; never push from here.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+log="$(mktemp "${TMPDIR:-/tmp}/vaultbox-pre-push.XXXXXX")"
+check() {
+  local label="$1"
+  shift
+  echo "Pre-push: $label"
+  if "$@" >> "$log" 2>&1; then
+    return
+  else
+    local result=$?
+    echo "Push blocked: $label failed. Full output: $log" >&2
+    tail -60 "$log" >&2
+    exit "$result"
+  fi
+}
+check 'release metadata' python3 bin/update-release-docs.py --check
+check 'workflow validator availability' command -v actionlint
+check 'formatting' cargo fmt --check
+check 'Python regression tests' python3 -m unittest discover -s tests
+check 'Clippy' cargo clippy --release --locked --offline -j1 --all-targets -- -D warnings
+check 'Rust regression tests' cargo test --release --locked --offline -j1 --config 'profile.release.package.vaultbox.opt-level=0' -- --test-threads=2
+check 'real provider contracts' cargo test --release --locked --offline -j1 --config 'profile.release.package.vaultbox.opt-level=0' --bin vaultbox provider_tests:: -- --ignored --test-threads=1
+check 'whitespace errors' git diff --check
+check 'GitHub workflow syntax' actionlint
+echo "Pre-push checks passed. Output: $log"

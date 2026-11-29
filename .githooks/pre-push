@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(git rev-parse --show-toplevel)"
+if [[ -n "$(git status --porcelain)" ]]; then
+  echo 'Push blocked: commit or resolve working-tree changes before validating the outgoing build.' >&2
+  exit 1
+fi
+while read -r local_ref local_sha remote_ref remote_sha; do
+  [[ "$local_sha" =~ ^0+$ ]] && continue
+  if [[ "$(git rev-parse "$local_sha^{commit}")" != "$(git rev-parse HEAD)" ]]; then
+    echo 'Push blocked: check out the exact outgoing commit so preflight validates what will be pushed.' >&2
+    exit 1
+  fi
+  if [[ "$local_ref" == refs/tags/v* ]]; then
+    version="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')"
+    if [[ "$local_ref" != "refs/tags/v$version" ]]; then
+      echo 'Push blocked: release tag and source version disagree.' >&2
+      exit 1
+    fi
+  fi
+done
+exec bin/check-before-push
