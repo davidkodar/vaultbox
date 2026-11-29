@@ -1588,3 +1588,61 @@ fn overview_capacity_failure_preserves_only_matching_last_known_readings() {
         },
     );
 }
+
+#[test]
+fn overview_cards_share_height_and_action_baseline_after_text_wrapping() {
+    isolated(
+        "gui::workflow_tests::overview_cards_share_height_and_action_baseline_after_text_wrapping",
+        |root| {
+            let mut h = Harness::new(root, egui::vec2(1100., 900.));
+            h.app.c.vault_enabled = true;
+            for width in [800., 1600.] {
+                for backups_enabled in [false, true] {
+                    h.app.c.backup_enabled = backups_enabled;
+                    let mut rects = [egui::Rect::NOTHING; 2];
+                    let output = h.ctx.run(
+                        egui::RawInput {
+                            screen_rect: Some(egui::Rect::from_min_size(
+                                egui::Pos2::ZERO,
+                                egui::vec2(width, 1000.),
+                            )),
+                            ..Default::default()
+                        },
+                        |ctx| {
+                            egui::CentralPanel::default().show(ctx, |ui| {
+                                ui.columns(2, |cols| {
+                                    rects = h.app.overview_workflow_pair(cols);
+                                });
+                            });
+                        },
+                    );
+                    assert!((rects[0].top() - rects[1].top()).abs() < 0.1);
+                    assert!(
+                        (rects[0].bottom() - rects[1].bottom()).abs() < 0.1,
+                        "Card bottoms must align: {rects:?}"
+                    );
+                    assert!((rects[0].width() - rects[1].width()).abs() < 0.1);
+                    let action_y = |label: &str| {
+                        output
+                            .shapes
+                            .iter()
+                            .find_map(|shape| {
+                                if let egui::epaint::Shape::Text(text) = &shape.shape {
+                                    (text.galley.text() == label).then_some(text.pos.y)
+                                } else {
+                                    None
+                                }
+                            })
+                            .expect("Action must be visible")
+                    };
+                    let backup_label = if backups_enabled {
+                        "Browse saved backups"
+                    } else {
+                        "Set up backups"
+                    };
+                    assert!((action_y("Browse files") - action_y(backup_label)).abs() < 0.1);
+                }
+            }
+        },
+    );
+}

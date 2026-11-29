@@ -1085,63 +1085,110 @@ impl Gui {
         .inner
     }
 
+    fn overview_workflow_body(&self, ui: &mut egui::Ui, backups: bool) {
+        if backups {
+            ui.heading("Saved backups");
+            if self.c.backup_enabled {
+                ui.label("Encrypted recovery points · Restore earlier versions of your files");
+                let profile = self
+                    .catalog
+                    .profiles
+                    .iter()
+                    .find(|p| p.id == self.catalog.active)
+                    .unwrap();
+                self.workbench
+                    .backup_overview(ui, profile, self.schedules_paused);
+            } else {
+                ui.label("Backups are not set up for this storage.");
+                ui.small("Connecting an account does not create a backup plan or repository.");
+            }
+        } else {
+            ui.heading("Live files");
+            ui.label("Browse and manage the files currently stored with this provider.");
+            if self.c.vault_enabled {
+                ui.label(format!("Local drive: {}", mount_label(self.status.vault)));
+                ui.small(format!(
+                    "Mount service: {}",
+                    self.status.service.as_deref().unwrap_or("Not checked")
+                ));
+                ui.small("Uses your configured rclone remote. Encryption details are in Connection & security.");
+            } else {
+                ui.label("Provider files · Optional encrypted vault not enabled");
+                ui.small("Browse your account directly; a local drive mount is not required.");
+            }
+        }
+    }
+
+    fn overview_workflow_action(&mut self, ui: &mut egui::Ui, backups: bool) {
+        let label = if !backups {
+            "Browse files"
+        } else if self.c.backup_enabled {
+            "Browse saved backups"
+        } else {
+            "Set up backups"
+        };
+        if !Self::overview_action(ui, label).clicked() {
+            return;
+        }
+        if !backups {
+            self.navigation.go(Page::Files);
+        } else if self.c.backup_enabled {
+            self.navigation.backups(Backup::Snapshots);
+        } else {
+            let profile = self
+                .catalog
+                .profiles
+                .iter()
+                .find(|p| p.id == self.catalog.active)
+                .unwrap()
+                .clone();
+            match crate::provision::Wizard::new(profile) {
+                Ok(mut wizard) => {
+                    wizard.kind = crate::provision::Kind::Backups;
+                    self.provision = Some(wizard);
+                }
+                Err(error) => self.error = Some(error.to_string()),
+            }
+        }
+    }
+
     fn overview_workflow(&mut self, ui: &mut egui::Ui, backups: bool) {
         Self::card(ui, |ui| {
-            ui.set_min_height(154.);
-            if backups {
-                ui.heading("Saved backups");
-                if self.c.backup_enabled {
-                    ui.label("Encrypted recovery points · Restore earlier versions of your files");
-                    let profile = self
-                        .catalog
-                        .profiles
-                        .iter()
-                        .find(|p| p.id == self.catalog.active)
-                        .unwrap();
-                    self.workbench
-                        .backup_overview(ui, profile, self.schedules_paused);
-                    if Self::overview_action(ui, "Browse saved backups").clicked() {
-                        self.navigation.backups(Backup::Snapshots);
-                    }
-                } else {
-                    ui.label("Backups are not set up for this storage.");
-                    ui.small("Connecting an account does not create a backup plan or repository.");
-                    if Self::overview_action(ui, "Set up backups").clicked() {
-                        let profile = self
-                            .catalog
-                            .profiles
-                            .iter()
-                            .find(|p| p.id == self.catalog.active)
-                            .unwrap()
-                            .clone();
-                        match crate::provision::Wizard::new(profile) {
-                            Ok(mut wizard) => {
-                                wizard.kind = crate::provision::Kind::Backups;
-                                self.provision = Some(wizard);
-                            }
-                            Err(error) => self.error = Some(error.to_string()),
-                        }
-                    }
-                }
-            } else {
-                ui.heading("Live files");
-                ui.label("Browse and manage the files currently stored with this provider.");
-                if self.c.vault_enabled {
-                    ui.label(format!("Local drive: {}", mount_label(self.status.vault)));
-                    ui.small(format!(
-                        "Mount service: {}",
-                        self.status.service.as_deref().unwrap_or("Not checked")
-                    ));
-                    ui.small("Uses your configured rclone remote. Encryption details are in Connection & security.");
-                } else {
-                    ui.label("Provider files · Optional encrypted vault not enabled");
-                    ui.small("Browse your account directly; a local drive mount is not required.");
-                }
-                if Self::overview_action(ui, "Browse files").clicked() {
-                    self.navigation.go(Page::Files);
-                }
-            }
+            self.overview_workflow_body(ui, backups);
+            self.overview_workflow_action(ui, backups);
         });
+    }
+
+    fn overview_workflow_pair(&mut self, cols: &mut [egui::Ui]) -> [egui::Rect; 2] {
+        let mut frames: Vec<_> = cols
+            .iter_mut()
+            .map(|ui| {
+                egui::Frame::group(ui.style())
+                    .fill(ui.visuals().faint_bg_color)
+                    .inner_margin(16.)
+                    .rounding(8.)
+                    .begin(ui)
+            })
+            .collect();
+        for (index, frame) in frames.iter_mut().enumerate() {
+            let ui = &mut frame.content_ui;
+            ui.set_width(ui.available_width());
+            self.overview_workflow_body(ui, index == 1);
+        }
+        // Measure both bodies in this frame, then place their actions on one baseline.
+        // No fixed height, clipping, or previous-frame measurements at different scales.
+        let footer_y = frames
+            .iter()
+            .map(|f| f.content_ui.cursor().top())
+            .fold(f32::NEG_INFINITY, f32::max);
+        let mut rects = [egui::Rect::NOTHING; 2];
+        for (index, (mut frame, col)) in frames.into_iter().zip(cols.iter_mut()).enumerate() {
+            let ui = &mut frame.content_ui;
+            ui.add_space((footer_y - ui.cursor().top()).max(0.));
+            self.overview_workflow_action(ui, index == 1);
+            rects[index] = frame.end(col).rect;
+        }
+        rects
     }
 
     fn overview(&mut self, ui: &mut egui::Ui) {
@@ -1322,8 +1369,7 @@ impl Gui {
         ui.add_space(8.);
         if ui.available_width() >= 760. {
             ui.columns(2, |cols| {
-                self.overview_workflow(&mut cols[0], false);
-                self.overview_workflow(&mut cols[1], true);
+                self.overview_workflow_pair(cols);
             });
         } else {
             self.overview_workflow(ui, false);
