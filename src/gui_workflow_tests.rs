@@ -906,7 +906,7 @@ fn rehearsal_runs_from_guide_and_records_snapshot_scoped_evidence() {
             assert!(h.jobs().last().unwrap().restore_confirmed.is_some());
             h.click("Back to backup summary");
             h.wait_for("Your backup protection");
-            h.wait_for("Last verified recovery");
+            h.wait_for("Last verified test restore");
             let profile = h.app.catalog.profiles[0].clone();
             let jobs = h.jobs();
             assert!(crate::backup_health::latest_rehearsal(&jobs, &profile).is_some());
@@ -1507,11 +1507,13 @@ fn snapshot_comparison_selects_removed_file_from_original_snapshot() {
             h.click("Load saved backups");
             h.unlock();
             h.wait_for("fixture-computer");
+            h.click("Restore & inspection tools");
             h.click("What changed between backups?");
             h.click("Compare snapshots");
             h.unlock();
             h.wait_for("1 removed");
-            h.wait_for("/Documents/lost [draft].txt");
+            // The comparison result can extend below the viewport after opening tools.
+            // click() scrolls to the result action just as a user would.
             h.click("Select From snapshot");
             h.unlock();
             h.wait_state(crate::jobs::State::Succeeded);

@@ -596,7 +596,7 @@ impl Workbench {
                 .map(|s| s.0)
                 .unwrap_or_default();
             (
-                "Last verified recovery",
+                "Last verified test restore",
                 history::local_timestamp(job.finished.unwrap_or(job.created)),
                 format!(
                     "One file verified against snapshot {}. {}",
@@ -610,7 +610,7 @@ impl Workbench {
             )
         } else {
             (
-                "Last verified recovery",
+                "Last verified test restore",
                 "Not tested yet".into(),
                 "Choose Check my backup to restore and verify one small file. A completed backup alone does not test recovery.".into(),
             )
@@ -2891,8 +2891,6 @@ wait_for_network: true, conditions: Default::default(),
             ui.label("Your saved computer setups. Choose your computer and a date to recover its backed-up files and settings.");
             ui.small("Files are restored into a separate folder first. This does not roll back your operating system or automatically reinstall apps.");
             ui.weak("The setup tag identifies the backup's purpose; it does not certify completeness or a successful restore test. Untagged and CLI backups remain under All backups.");
-        } else {
-            self.find_backup_files(ui, p);
         }
         if self.browser.snapshots_loaded {
             let count = self
@@ -2913,13 +2911,21 @@ wait_for_network: true, conditions: Default::default(),
                 ui.label("No computer setup backups were identified in the loaded list. This does not mean your files are missing: check All backups for older or CLI backups, or reconnect another repository.");
             }
         }
-        self.compare_snapshots(ui, p);
-        self.restore_test(ui, p);
         ui.weak("Recovery points stored in this repository, including backups made with the restic CLI.");
-        ui.collapsing("About browsing and restoring", |ui| {
-            ui.label("Browse without mounting. Files are decrypted locally when restored to a destination you choose.");
-            ui.label("Activity shows Vaultbox operations; this list shows the backups actually stored in the repository.");
+        let active_test = self.browser.restore_test;
+        ui.collapsing("Restore & inspection tools", |ui| {
+            if !self.browser.computer_only {
+                self.find_backup_files(ui, p);
+            }
+            self.compare_snapshots(ui, p);
+            if !active_test && ui.button("Guide me through a restore test").clicked() {
+                self.start_rehearsal(p);
+            }
+            ui.small("Browse without mounting. Restore selected files into a separate folder; your existing files stay in place.");
         });
+        if self.browser.restore_test {
+            self.restore_test(ui, p);
+        }
         let pending = self
             .runtime
             .jobs()
@@ -4550,6 +4556,10 @@ mod tests {
         w.browser.snapshots_loaded = true;
         w.browser.backup.fixture().selected_paths = vec!["/old/selection".into()];
         let ctx = egui::Context::default();
+        for _ in 0..3 {
+            restore_frame(&mut w, &p, &ctx, vec![]);
+        }
+        click_restore_label(&mut w, &p, &ctx, "Restore & inspection tools");
         for _ in 0..3 {
             restore_frame(&mut w, &p, &ctx, vec![]);
         }

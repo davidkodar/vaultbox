@@ -1585,16 +1585,27 @@ impl Gui {
             "Backups",
             "Select folders to protect, inspect snapshots, and recover files.",
         );
-        if ui
-            .button("Recovery essentials…")
-            .on_hover_text("Review and export a printable recovery sheet to keep separately")
-            .clicked()
-        {
-            self.recovery_bundle = Some(crate::recovery_bundle::dialog(&profile));
-        }
         ui.horizontal_wrapped(|ui| {
-            for (index, label) in [(Backup::Snapshots, "Saved backups"), (Backup::Plans, "Plans"), (Backup::Settings, "Backup settings")] {
-                if ui.selectable_label(self.navigation.backup() == index as usize, label).clicked() { self.navigation.backups(index); }
+            for (index, label) in [
+                (Backup::Snapshots, "Saved backups"),
+                (Backup::Plans, "Plans"),
+                (Backup::Settings, "Backup settings"),
+            ] {
+                if ui
+                    .selectable_label(self.navigation.backup() == index as usize, label)
+                    .clicked()
+                {
+                    self.navigation.backups(index);
+                }
+            }
+        });
+        ui.separator();
+        ui.horizontal_wrapped(|ui| {
+            if crate::design::primary(ui, "Back up now…")
+                .on_hover_text("Review your source folders before starting a backup")
+                .clicked()
+            {
+                self.review_backup(&profile);
             }
             if ui.button("Check my backup…").on_hover_text("Restore one small file into a private test folder and verify its saved contents").clicked() {
                 self.navigation.backups(Backup::Snapshots);
@@ -1627,11 +1638,11 @@ impl Gui {
                     ui.close_menu();
                 }
             });
-            if crate::design::primary(ui, "Back up now…")
-                .on_hover_text("Review your source folders before starting a backup")
+            if ui.button("Recovery essentials…")
+                .on_hover_text("Review and export a printable recovery sheet to keep separately")
                 .clicked()
             {
-                self.review_backup(&profile);
+                self.recovery_bundle = Some(crate::recovery_bundle::dialog(&profile));
             }
         });
         ui.separator();

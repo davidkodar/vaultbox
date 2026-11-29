@@ -498,7 +498,9 @@ mod tests {
             config: Config::defaults(d.path()),
         };
         let mut runtime = crate::job_runtime::Runtime::new(path.clone());
-        assert!(runtime.enqueue_source(
+        // Settle the asynchronous enqueue before replacing its journal fixture.
+        // Otherwise its queued-state write can overwrite the completed history below.
+        assert!(runtime.enqueue_fixture(
             &profile,
             Task::RehearseRestore {
                 snapshot: "a".repeat(64),
