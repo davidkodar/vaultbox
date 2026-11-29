@@ -134,3 +134,31 @@ and release links in `website/index.html` aligned with the downloadable package.
 The Website workflow publishes relevant changes on main to GitHub Pages. Only
 the generated static directory is uploaded; configuration, job state and repository
 internals are excluded. No visitor analytics or third-party scripts are included.
+
+## Private project statistics (maintainers)
+
+`bin/collect-project-metrics.py` archives GitHub repository traffic and release
+asset download counts. This is an owner-operated tool, not app telemetry, and is
+not included in the application installers. It uses the existing authenticated
+`gh` CLI; the account must have access to repository traffic. It never exports the
+GitHub token into its data files or prints API response bodies on failure.
+
+```sh
+python3 bin/collect-project-metrics.py --directory /absolute/private/metrics-directory
+```
+
+The directory must be owned by the current user, mode 0700, and not a symlink.
+`history.json` and the offline `index.html` report are mode 0600. Keep them outside
+repositories and public websites. Schedule the command daily in your user session
+with a persistent systemd timer if desired; credentials must remain accessible.
+A user timer does not collect while the computer is off or guarantee collection
+after logout. Run it manually to check authentication after changing your wallet.
+
+GitHub only exposes the latest 14 days of traffic, so longer collection outages
+can leave unrecoverable gaps. Overlapping daily observations are updated rather
+than added. Daily unique visitors are not summed into monthly unique people.
+Release counts are cumulative downloads, including automation and repeat downloads,
+not unique installations. Referrers are GitHub's latest rolling-window aggregates.
+The tool retains daily observations locally and only generates an offline report;
+it does not measure website visits, install tracking pixels, or contact storage
+providers. Website analytics requires a separately configured service.

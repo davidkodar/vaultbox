@@ -18,6 +18,8 @@ jobs:
         run: python3 -m unittest discover -s tests -p 'test_install.py'
       - name: Release package tests
         run: python3 -m unittest discover -s tests -p 'test_package.py'
+      - name: Private metrics collector tests
+        run: python3 -m unittest discover -s tests -p 'test_project_metrics.py'
       - name: Published download consistency
         run: python3 bin/update-release-docs.py --check
       - name: Build identity tests
