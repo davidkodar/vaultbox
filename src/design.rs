@@ -264,6 +264,34 @@ pub fn timestamp(value: &str) -> String {
     format!("{} {} {zone}", &value[..10], &value[11..16])
 }
 
+/// Readable, copyable filesystem paths without a fixed dark-theme background.
+pub fn path_field(ui: &mut egui::Ui, label: &str, path: &std::path::Path) {
+    ui.push_id(label, |ui| {
+        ui.small(label);
+        egui::Frame::group(ui.style())
+            .fill(ui.visuals().extreme_bg_color)
+            .inner_margin(8.)
+            .rounding(5.)
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .button("Copy path")
+                        .on_hover_text(format!("Copy {label}"))
+                        .clicked()
+                    {
+                        ui.output_mut(|o| o.copied_text = path.display().to_string());
+                    }
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(path.display().to_string()).monospace(),
+                        )
+                        .wrap(),
+                    );
+                });
+            });
+    });
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

@@ -2699,6 +2699,10 @@ impl Gui {
 
     fn settings_actions(&mut self, ui: &mut egui::Ui) {
         let changed = self.settings != self.catalog.settings;
+        let action_only = matches!(self.navigation.settings(), 2 | 4 | 5);
+        if action_only && !changed {
+            return;
+        }
         let blocked = if self.legacy_permit.is_some() {
             Some("Wait for the current operation to finish before saving.")
         } else if self.workbench.active() {
@@ -2719,7 +2723,11 @@ impl Gui {
                     });
                     if ui
                         .add_enabled_ui(changed && blocked.is_none(), |ui| {
-                            crate::design::primary(ui, "Save settings")
+                            if changed {
+                                crate::design::primary(ui, "Save settings")
+                            } else {
+                                ui.button("Save settings")
+                            }
                         })
                         .inner
                         .clicked()
@@ -2761,9 +2769,11 @@ impl Gui {
                         ui.label(format!("Changed: {}", groups.join(", ")));
                     }
 
-                    ui.small(
-                        "Changes stay in this window until saved. Appearance previews immediately.",
-                    );
+                    if action_only {
+                        ui.small("These pending changes belong to your preference tabs. Actions on this tab take effect immediately.");
+                    } else {
+                        ui.small("Changes stay in this window until saved. Appearance previews immediately.");
+                    }
                     if let Some(reason) = blocked {
                         ui.label(reason);
                     }
@@ -2811,6 +2821,7 @@ impl Gui {
             Self::card(ui, |ui| {
                 ui.heading("Appearance");
                 egui::ComboBox::from_id_salt("appearance")
+                    .width(ui.available_width().min(280.))
                     .selected_text(appearance_name(self.settings.appearance))
                     .show_ui(ui, |ui| {
                         for a in [
@@ -2853,7 +2864,13 @@ impl Gui {
                         ("3×", 3.0),
                         ("4×", 4.0),
                     ] {
-                        if ui.button(label).clicked() {
+                        if ui
+                            .selectable_label(
+                                (self.settings.text_scale - value).abs() < 0.001,
+                                label,
+                            )
+                            .clicked()
+                        {
                             self.settings.text_scale = value;
                         }
                     }
@@ -2890,6 +2907,7 @@ impl Gui {
         if self.navigation.settings() == 2 {
             Self::card(ui, |ui| {
                 ui.heading("Start at login");
+                ui.weak("Applies immediately");
                 ui.horizontal_wrapped(|ui| {
                     ui.strong(if self.startup_enabled {
                         "Login startup: enabled"
@@ -2925,6 +2943,7 @@ impl Gui {
             });
             Self::card(ui, |ui| {
                 ui.heading("Scheduled backups");
+                ui.weak("Applies immediately · this session");
                 ui.checkbox(
                     &mut self.schedules_paused,
                     "Pause scheduled backups for this session",
@@ -2971,9 +2990,21 @@ impl Gui {
                 );
                 ui.add(
                     egui::Slider::new(&mut self.settings.refresh_seconds, 15..=3600)
-                        .text("Refresh interval in seconds")
+                        .text("Refresh interval")
+                        .suffix(" s")
                         .logarithmic(true),
                 );
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Presets");
+                    for (label, seconds) in [
+                        ("30 seconds", 30),
+                        ("1 minute", 60),
+                        ("5 minutes", 300),
+                        ("15 minutes", 900),
+                    ] {
+                        ui.selectable_value(&mut self.settings.refresh_seconds, seconds, label);
+                    }
+                });
             });
             Self::card(ui, |ui| {
                 ui.heading("Opening files");
@@ -2989,7 +3020,7 @@ impl Gui {
                 };
                 egui::ComboBox::from_id_salt("preferred-file-manager")
                     .selected_text(selected)
-                    .width(280.)
+                    .width(ui.available_width().min(280.))
                     .show_ui(ui, |ui| {
                         ui.selectable_value(
                             &mut self.settings.file_manager,
@@ -3018,12 +3049,12 @@ impl Gui {
                 }
             });
         }
-        ui.collapsing("Local configuration and privacy", |ui| {
-            ui.label(format!("Settings: {}", self.path.display()));
-            ui.label(format!(
-                "Private local activity: {}",
-                self.history_path.display()
-            ));
+        Self::card(ui, |ui| {
+            ui.collapsing("Local configuration and privacy", |ui| {
+                crate::design::path_field(ui, "Settings file", &self.path);
+                crate::design::path_field(ui, "Private local activity", &self.history_path);
+                ui.small("These local files can contain storage names and paths. Review them before sharing.");
+            });
         });
     }
     fn provider_brand(&self, profile: &Profile) -> Option<crate::provider_logo::Brand> {

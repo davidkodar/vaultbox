@@ -153,6 +153,7 @@ impl Panel {
             }
         }
         ui.add_space(8.);
+        ui.weak("Credential actions apply immediately; they do not use Save settings.");
         ui.label("Google, Microsoft and Dropbox sign-in happens in your browser with the provider. Vaultbox receives access tokens so you do not have to sign in for every action.");
         ui.label("This local encrypted store protects those tokens and other connection secrets on this computer. It is shared by your cloud connections.");
         ui.small("Its recovery passphrase is a new Vaultbox secret, separate from your Google, Apple or backup password. Protecting credentials does not encrypt files already in your cloud account.");
@@ -232,9 +233,11 @@ impl Panel {
                 ui.label("Continue to your provider's connection steps. You do not need a new recovery passphrase for each account.");
             }
             if !guided && let Some(source) = crate::cloud_store::original_path() {
-                ui.separator();
+                ui.add_space(16.);
+                egui::Frame::group(ui.style()).inner_margin(14.).rounding(10.).show(ui, |ui| {
                 ui.strong("Original credential copy still exists");
-                ui.label(source.display().to_string());
+                ui.small("Optional cleanup · separate from locking and unlocking");
+                crate::design::path_field(ui, "Original rclone configuration", &source);
                 ui.label("Existing CLI tools and older mount services may still depend on this file. Test the encrypted connections and update or stop those services before removing it. Backups and filesystem snapshots may retain earlier copies; removal is not secure erasure.");
                 ui.checkbox(&mut self.remove_ack, "I verified the encrypted connections and no tools or services need the original file");
                 if ui.add_enabled(self.remove_ack && crate::cloud_store::unlocked(), egui::Button::new("Remove verified original configuration")).clicked() {
@@ -243,6 +246,7 @@ impl Panel {
                         Ok("Original configuration removed after checking the encrypted copy. Earlier backups may still contain it.".into())
                     });
                 }
+                });
             }
         });
         if !idle {
@@ -258,7 +262,7 @@ impl Panel {
             ui.label("Authenticated XSalsa20-Poly1305 encryption with Argon2id passphrase protection. Malicious software running as you or as administrator can still access secrets on an unlocked computer.");
             ui.label("Back up the cloud credential folder (rclone.conf and store.json) together, and keep the recovery passphrase separately. New Vaultbox-managed mounts need the saved desktop-keyring key. Unlock the wallet before starting a mount. Session-only unlock is for Vaultbox operations, not independent services.");
             if let Some(path) = crate::cloud_store::path() {
-                ui.label(path.parent().unwrap_or(&PathBuf::new()).display().to_string());
+                crate::design::path_field(ui, "Encrypted credential folder", path.parent().unwrap_or(&PathBuf::new()));
             }
         });
     }

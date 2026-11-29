@@ -496,6 +496,16 @@ fn settings_changes_remain_reviewable_across_tabs_and_discard_restores_preview()
             h.click("About");
             h.wait_for("Unsaved preferences");
             h.click("Discard changes");
+            let labels = Harness::labels(&h.frame(vec![]));
+            assert!(
+                !labels
+                    .iter()
+                    .any(|label| label == "Save settings" || label == "Preferences saved")
+            );
+            h.click("Credentials");
+            let labels = Harness::labels(&h.frame(vec![]));
+            assert!(!labels.iter().any(|label| label == "Save settings"));
+            h.click("General");
             h.wait_for("Preferences saved");
             assert_eq!(h.app.settings, h.app.catalog.settings);
             h.app.settings.notifications = !h.app.catalog.settings.notifications;
