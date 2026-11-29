@@ -14,21 +14,21 @@ preference, and uses your chosen file manager, including Strata.
 <!-- published-release:start -->
 **Arch Linux, Omarchy and CachyOS · x86_64**
 
-Copy this line into your terminal to install the **0.3.0 preview**:
+Copy this line into your terminal to install the **0.3.1 preview**:
 
 ```sh
-(vaultbox_tmp=$(mktemp -d) && trap 'rm -rf "$vaultbox_tmp"' EXIT && cd "$vaultbox_tmp" && curl -fLO https://github.com/davidkodar/vaultbox/releases/download/v0.3.0/vaultbox-0.3.0-1-x86_64.pkg.tar.zst && echo '5867c961292b37338e91b9366594139535f6d7a018b1568079aea5c061c4353a  vaultbox-0.3.0-1-x86_64.pkg.tar.zst' | sha256sum -c - && sudo pacman -U ./vaultbox-0.3.0-1-x86_64.pkg.tar.zst)
+(vaultbox_tmp=$(mktemp -d) && trap 'rm -rf "$vaultbox_tmp"' EXIT && cd "$vaultbox_tmp" && curl -fLO https://github.com/davidkodar/vaultbox/releases/download/v0.3.1/vaultbox-0.3.1-1-x86_64.pkg.tar.zst && echo '986c3550f99b42f1b0cf18adb7ae6d359d4f11f8796080f95cf36558b10f67d4  vaultbox-0.3.1-1-x86_64.pkg.tar.zst' | sha256sum -c - && sudo pacman -U ./vaultbox-0.3.1-1-x86_64.pkg.tar.zst)
 ```
 
 The download is checksum-verified before installation. Pacman shows the package
 and required dependencies for confirmation. Then open **Vaultbox** from your app launcher.
 
-[Download the preview](https://github.com/davidkodar/vaultbox/releases/tag/v0.3.0) ·
+[Download the preview](https://github.com/davidkodar/vaultbox/releases/tag/v0.3.1) ·
 [Other Linux distributions / build from source](docs/INSTALLATION.md#build-and-install-for-your-user) ·
 [Moving from a user-level installation](docs/INSTALLATION.md#arch-linux-omarchy-and-cachyos)
 <!-- published-release:end -->
 
-**Required for Vaultbox 0.3.0:** rclone 1.76.0 or newer. If your
+**Required for Vaultbox 0.3.1:** rclone 1.76.0 or newer. If your
 distribution has not packaged it yet, see the [Arch installation guide](docs/INSTALLATION.md#arch-linux-omarchy-and-cachyos).
 
 **Recovery essentials:** export a reviewed recovery checklist and printable sheet from
