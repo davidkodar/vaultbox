@@ -3,7 +3,7 @@
 import argparse
 import html
 from pathlib import Path
-import re
+from release_info import Published
 import shutil
 
 root = Path(__file__).resolve().parent.parent
@@ -14,11 +14,11 @@ destination = args.destination.resolve()
 if destination == root or root in destination.parents and destination.parts[len(root.parts)] != '_site':
     parser.error('Use a temporary output directory or _site inside the checkout')
 destination.mkdir(parents=True, exist_ok=True)
-readme = (root / 'README.md').read_text()
-command = re.search(r'## One-line install.*?```sh\n(.*?)\n```', readme, re.S)
-if not command:
-    raise SystemExit('README installation command is missing')
-page = (root / 'website/index.html').read_text().replace('@@INSTALL_COMMAND@@', html.escape(command[1]))
+release = Published.load(root)
+page = (root / 'website/index.html').read_text()
+for marker, value in {'INSTALL_COMMAND': release.install_command(), 'RELEASE_URL': release.release_url,
+                      'RELEASE_VERSION': release.version, 'RELEASE_ARCH': release.arch}.items():
+    page = page.replace('@@' + marker + '@@', html.escape(value))
 (destination / 'index.html').write_text(page)
 for name in ('style.css', 'app.js'):
     shutil.copy2(root / 'website' / name, destination / name)

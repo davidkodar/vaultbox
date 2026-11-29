@@ -5,6 +5,8 @@ on:
     paths:
       - 'website/**'
       - 'bin/build-website.py'
+      - 'bin/release_info.py'
+      - 'packaging/published-release.json'
       - 'docs/images/**'
       - 'assets/providers/**'
       - 'packaging/vaultbox.svg'

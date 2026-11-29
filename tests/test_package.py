@@ -5,6 +5,12 @@ from pathlib import Path
 import tarfile
 import tempfile
 import unittest
+from unittest.mock import patch
+from types import SimpleNamespace
+import json
+import html
+import subprocess
+import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 SPEC = importlib.util.spec_from_file_location('package_release', ROOT / 'bin/package-release.py')
@@ -13,7 +19,8 @@ SPEC.loader.exec_module(MODULE)
 
 
 class PackagingTests(unittest.TestCase):
-    def test_allowlist_identity_permissions_and_reproducibility(self):
+    @patch("release_info.subprocess.run", return_value=SimpleNamespace(stdout="vaultbox 0.2.0-test (abcdef123456; clean)\n"))
+    def test_allowlist_identity_permissions_and_reproducibility(self, run):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             binary = root / 'fixture'
@@ -30,7 +37,7 @@ class PackagingTests(unittest.TestCase):
             self.assertEqual(checksum, hashlib.sha256(first.read_bytes()).hexdigest())
             with tarfile.open(first) as archive:
                 members = archive.getmembers()
-                self.assertEqual(len(members), 11)
+                self.assertEqual(len(members), 12)
                 self.assertTrue(all(m.isfile() and '..' not in m.name.split('/') for m in members))
                 self.assertTrue(all(not m.name.endswith(('config.toml', 'rclone.conf', 'jobs.json')) for m in members))
                 self.assertEqual(next(m for m in members if m.name.endswith('/install')).mode, 0o755)
@@ -41,7 +48,8 @@ class PackagingTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 MODULE.package(ROOT, binary, '0.2.0', 'aarch64', root, notices)
 
-    def test_missing_notices_refuses_package(self):
+    @patch("release_info.subprocess.run", return_value=SimpleNamespace(stdout="vaultbox 0.2.1 (abcdef123456; clean)\n"))
+    def test_missing_notices_refuses_package(self, run):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             binary = root / 'fixture'
@@ -52,3 +60,45 @@ class PackagingTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 MODULE.package(ROOT, binary, '0.2.1', 'x86_64', root / 'out', root / 'missing')
             self.assertEqual(list((root / 'out').glob('*.tar.gz')), [])
+
+    @patch("release_info.subprocess.run")
+    def test_package_rejects_mismatched_or_unverifiable_build_identity(self, run):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            binary = root / 'fixture'
+            header = bytearray(64)
+            header[:6] = b'\x7fELF\x02\x01'
+            header[18:20] = (62).to_bytes(2, 'little')
+            binary.write_bytes(header)
+            for identity in ['vaultbox 9.9.9 (abcdef123456; clean)\n',
+                             'vaultbox 0.2.1 (abcdef123456; modified source)\n',
+                             'vaultbox 0.2.1 (unknown; source archive)\n']:
+                run.return_value = SimpleNamespace(stdout=identity)
+                with self.assertRaises(ValueError):
+                    MODULE.package(ROOT, binary, '0.2.1', 'x86_64', root / 'out', root / 'notices')
+            self.assertFalse((root / 'out').exists())
+
+    def test_published_record_drives_readme_website_and_validates_artifact(self):
+        from release_info import Published
+        release = Published.load(ROOT)
+        for name, rendered in release.rendered_files(ROOT).items():
+            self.assertEqual((ROOT / name).read_text(), rendered)
+        readme = (ROOT / 'README.md').read_text()
+        self.assertEqual(release.update_readme(readme), readme)
+        with tempfile.TemporaryDirectory() as directory:
+            destination = Path(directory)
+            subprocess.run([sys.executable, str(ROOT / 'bin/build-website.py'), str(destination)], check=True, capture_output=True)
+            page = (destination / 'index.html').read_text()
+            self.assertIn(html.escape(release.install_command()), page)
+            self.assertIn(release.release_url, page)
+            self.assertNotIn('@@RELEASE_', page)
+            artifact = destination / release.filename
+            artifact.write_bytes(b'fixture')
+            with self.assertRaises(ValueError): release.verify_artifact(artifact)
+            record = dict(release.record, sha256=hashlib.sha256(b'fixture').hexdigest())
+            Published(record).verify_artifact(artifact)
+            with self.assertRaises(ValueError): Published(dict(record, tag='v9.9.9'))
+            with self.assertRaises(ValueError): Published(dict(record, architecture='unknown'))
+            with self.assertRaises(ValueError): Published(dict(record, sha256='bad'))
+            wrong = destination / 'wrong-name'; wrong.write_bytes(b'fixture')
+            with self.assertRaises(ValueError): Published(record).verify_artifact(wrong)

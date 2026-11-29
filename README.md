@@ -11,6 +11,7 @@ preference, and uses your chosen file manager, including Strata.
 
 ## One-line install
 
+<!-- published-release:start -->
 **Arch Linux, Omarchy and CachyOS · x86_64**
 
 Copy this line into your terminal to install the **0.2.1 preview**:
@@ -25,6 +26,7 @@ and required dependencies for confirmation. Then open **Vaultbox** from your app
 [Download the preview](https://github.com/davidkodar/vaultbox/releases/tag/v0.2.1) ·
 [Other Linux distributions / build from source](docs/INSTALLATION.md#build-and-install-for-your-user) ·
 [Moving from a user-level installation](docs/INSTALLATION.md#arch-linux-omarchy-and-cachyos)
+<!-- published-release:end -->
 
 ## Local and USB backups
 

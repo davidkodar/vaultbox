@@ -5,23 +5,19 @@ import gzip
 import hashlib
 import io
 from pathlib import Path
-import re
+import json
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from release_info import verify_binary
 import tarfile
 import tempfile
 
 
 def package(root, binary, version, arch, output, notices):
-    if not re.fullmatch(r'\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?', version):
-        raise ValueError('Use a semantic version, optionally with a prerelease suffix')
-    machines = {'x86_64': 62, 'aarch64': 183}
-    if arch not in machines:
-        raise ValueError('Supported package architectures: x86_64, aarch64')
-    with binary.open('rb') as source:
-        header = source.read(20)
-    if len(header) < 20 or header[:6] != b'\x7fELF\x02\x01' or int.from_bytes(header[18:20], 'little') != machines[arch]:
-        raise ValueError('Expected a matching 64-bit little-endian Linux ELF binary')
+    identity = verify_binary(binary, version, arch)
     name = f'vaultbox-{version}-{arch}-linux'
     entries = {
+        'release.json': (json.dumps(identity, sort_keys=True).encode() + b'\n', 0o644),
         'target/release/vaultbox': (binary, 0o755),
         'bin/install-files.py': (root / 'bin/install-files.py', 0o755),
         'packaging/vaultbox.desktop': (root / 'packaging/vaultbox.desktop', 0o644),
@@ -60,6 +56,8 @@ The recovery guide does not install an OS or automatically apply desktop setting
                             if source.is_symlink() or not source.is_file():
                                 raise ValueError(f'Expected a regular product file: {source}')
                             data = source.read_bytes()
+                            if relative == "target/release/vaultbox" and hashlib.sha256(data).hexdigest() != identity["binary_sha256"]:
+                                raise ValueError("Executable changed after identity verification")
                         info = tarfile.TarInfo(f'{name}/{relative}')
                         info.size, info.mode, info.mtime = len(data), mode, 0
                         info.uid = info.gid = 0

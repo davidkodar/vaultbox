@@ -162,11 +162,14 @@ configuration or credentials:
 
 ```sh
 cargo build --release --locked
-python3 bin/package-release.py --version 0.2.0 --arch x86_64
+python3 bin/package-release.py --version 0.2.1 --arch x86_64
 ```
 
-Use `aarch64` only with a native or cross-built AArch64 executable. Packaging checks
-the ELF architecture and uses an explicit product-file allowlist. Archives have
+Use the exact version reported by `target/release/vaultbox --version`, built from
+a clean Git revision. Run packaging on a compatible native runner; an AArch64
+executable must be runnable there so its identity can be checked. Packaging checks
+the requested version, clean source revision and ELF architecture, records the
+binary checksum in `release.json`, and uses an explicit product-file allowlist. Archives have
 fixed metadata and deterministic gzip headers; the same inputs produce the same
 archive. Each archive has an accompanying SHA256 file. Checksums detect a changed
 download; they are not a substitute for trusting the release source.

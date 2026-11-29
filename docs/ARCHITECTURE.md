@@ -316,3 +316,21 @@ is idempotent; an existing identity with different configuration is rejected.
 The desktop storage worker still owns mount cleanup before changing the active
 provider, and adopts the returned catalog only after persistence succeeds.
 Setup dialogs retain completed storage on failure so retry never recreates it.
+
+## Published release identity
+
+`packaging/published-release.json` records the public Arch preview identity and
+checksum independently of the current Cargo source version. `bin/release_info.py`
+validates it and renders the README install block, website download information,
+Arch recipe identity and installation example. Run
+`python3 bin/update-release-docs.py --check` to detect drift; omit `--check` to
+refresh copy after intentionally updating the record. Use `--artifact PATH` to
+verify a downloaded package's filename and SHA256 against the record.
+
+Portable packaging uses the same release-information module to validate requested
+version, ELF architecture and the executable's `--version` output. It requires a
+clean source revision and a compatible native runner, and includes a `release.json`
+with version, revision, architecture and binary checksum. Replacing the executable
+between verification and archive creation is rejected. This verifies consistency,
+not publisher authenticity; it does not replace signing or a trusted download.
+Updating source does not automatically change the published preview or its digest.
