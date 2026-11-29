@@ -1,6 +1,6 @@
 pkgbase = vaultbox
 	pkgdesc = Native cloud storage manager and encrypted local/remote backups for Linux
-	pkgver = 0.2.1
+	pkgver = 0.3.0
 	pkgrel = 1
 	url = https://github.com/davidkodar/vaultbox
 	arch = x86_64
@@ -20,7 +20,7 @@ pkgbase = vaultbox
 	depends = libxcursor
 	depends = libxi
 	depends = libxrandr
-	depends = rclone
+	depends = rclone>=1.76.0
 	depends = restic>=0.17.1
 	depends = util-linux
 	depends = glib2
@@ -34,7 +34,7 @@ pkgbase = vaultbox
 	optdepends = libnotify: desktop notifications
 	options = !lto
 	options = !debug
-	source = git+https://github.com/davidkodar/vaultbox.git#tag=v0.2.1
+	source = git+https://github.com/davidkodar/vaultbox.git#tag=v0.3.0
 	sha256sums = SKIP
 
 pkgname = vaultbox

@@ -28,6 +28,9 @@ and required dependencies for confirmation. Then open **Vaultbox** from your app
 [Moving from a user-level installation](docs/INSTALLATION.md#arch-linux-omarchy-and-cachyos)
 <!-- published-release:end -->
 
+**Dependency requirement for the next release:** rclone 1.76.0 or newer. If your
+distribution has not packaged it yet, see the [Arch installation guide](docs/INSTALLATION.md#arch-linux-omarchy-and-cachyos).
+
 **Recovery essentials:** export a reviewed recovery checklist and printable sheet from
 Backups, without copying credentials. Keep it outside the computer you protect.
 

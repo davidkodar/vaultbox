@@ -162,7 +162,7 @@ configuration or credentials:
 
 ```sh
 cargo build --release --locked
-python3 bin/package-release.py --version 0.2.1 --arch x86_64
+python3 bin/package-release.py --version 0.3.0 --arch x86_64
 ```
 
 Use the exact version reported by `target/release/vaultbox --version`, built from
@@ -205,6 +205,19 @@ Vaultbox provides a native pacman package recipe in `packaging/arch/PKGBUILD`.
 It builds the tagged source with the locked Rust dependencies and installs
 `/usr/bin/vaultbox`, its desktop launcher, icon and license notices. It does not
 create accounts, modify user configuration or enable background services.
+
+The Arch package requires **rclone 1.76.0 or newer**. Update Omarchy with
+`omarchy update` (other Arch installations use their normal full-system update).
+If your repository still supplies an older rclone, the 0.3.0 release includes an
+optional `rclone-1.76.0-0.1-x86_64.pkg.tar.zst` bridge package, containing the
+unmodified official upstream executable, documentation and MIT license. Download
+it from the same release, verify it against `SHA256SUMS`, then install it with
+`sudo pacman -U ./rclone-1.76.0-0.1-x86_64.pkg.tar.zst` before installing Vaultbox.
+It uses the normal package name and a lower package revision, so a future official
+`1.76.0-1` or newer package replaces it during normal updates. It does not alter
+connection configuration or restart existing mounts. Finish pending uploads before
+restarting mounts to use the patched executable. Do not install the bridge over a
+newer installed rclone.
 
 Build as your normal user with `base-devel` and Git installed:
 

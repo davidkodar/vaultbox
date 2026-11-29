@@ -3,6 +3,7 @@ import hashlib
 import json
 import re
 import subprocess
+import tomllib
 
 REPOSITORY = 'https://github.com/davidkodar/vaultbox'
 VERSION = r'\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?'
@@ -103,15 +104,18 @@ and required dependencies for confirmation. Then open **Vaultbox** from your app
             if count != 1:
                 raise ValueError('Expected one release metadata field: ' + pattern)
             return result
+        # Source recipes follow the source version; download links follow the last published artifact.
+        source_version = tomllib.loads((root / 'Cargo.toml').read_text())['package']['version']
+        validate_version(source_version)
         recipe = (root / 'packaging/arch/PKGBUILD').read_text()
-        for pattern, value in [(r'^pkgver=.*$', 'pkgver=' + self.version),
+        for pattern, value in [(r'^pkgver=.*$', 'pkgver=' + source_version),
                                (r'^pkgrel=.*$', 'pkgrel=' + str(self.record['package_revision'])),
                                (r"^arch=.*$", "arch=('" + self.arch + "')")]:
             recipe = replace(recipe, pattern, value)
         recipe = re.sub(r'(x86_64|aarch64)-unknown-linux-gnu', self.arch + '-unknown-linux-gnu', recipe)
         srcinfo = (root / 'packaging/arch/.SRCINFO').read_text()
-        for field, value in [('pkgver', self.version), ('pkgrel', str(self.record['package_revision'])),
-                             ('arch', self.arch), ('source', f"git+{REPOSITORY}.git#tag={self.record['tag']}")]:
+        for field, value in [('pkgver', source_version), ('pkgrel', str(self.record['package_revision'])),
+                             ('arch', self.arch), ('source', f"git+{REPOSITORY}.git#tag=v{source_version}")]:
             srcinfo = replace(srcinfo, r'^\t' + field + r' = .*$', '\t' + field + ' = ' + value)
         installation = (root / 'docs/INSTALLATION.md').read_text()
         installation = replace(installation, r'^sudo pacman -U \./vaultbox-\S+$', 'sudo pacman -U ./' + self.filename)
