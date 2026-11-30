@@ -416,7 +416,7 @@ fn main() -> Result<()> {
                 "flatpak": vaultbox::sandbox::flatpak(),
                 "host_mount_management": !vaultbox::sandbox::flatpak(),
                 "computer_setup_recovery": !vaultbox::sandbox::flatpak(),
-                "login_startup": !vaultbox::sandbox::flatpak(),
+                "login_startup": startup::Setup::available(config_path.clone())?.is_some(),
                 "file_manager": if vaultbox::sandbox::flatpak() { "desktop portal" } else { "configured desktop application" },
             })
         );

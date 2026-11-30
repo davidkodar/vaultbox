@@ -456,7 +456,7 @@ pub fn launch(
     let host = crate::background::Host::start()?;
     let headless_ctx = egui::Context::default();
     let mut app = Gui::new(catalog, path, revision, &headless_ctx);
-    app.startup = Some(crate::startup::Setup::for_user(legacy_path)?);
+    app.startup = crate::startup::Setup::available(legacy_path)?;
     app.refresh_startup();
     app.navigation
         .startup(page_name, app.catalog.settings.guide_dismissed);
@@ -485,7 +485,7 @@ pub(crate) struct DesktopAttachment {
     path: PathBuf,
     revision: Option<String>,
     host: crate::background::Host,
-    startup: crate::startup::Setup,
+    startup: Option<crate::startup::Setup>,
     event_loop: winit::event_loop::EventLoop<()>,
 }
 impl DesktopAttachment {
@@ -497,7 +497,7 @@ impl DesktopAttachment {
         let initial = Config::load(config_path, home)?;
         let path = config_path.with_extension("app.toml");
         let (catalog, revision) = Catalog::load(&path, initial)?;
-        let startup = crate::startup::Setup::for_user(config_path.into())?;
+        let startup = crate::startup::Setup::available(config_path.into())?;
         let host = crate::background::Host::start()?;
         let event_loop = winit::event_loop::EventLoop::new()?;
         Ok(Self {
@@ -514,7 +514,7 @@ impl DesktopAttachment {
         let mut app =
             Gui::with_runtime(self.catalog, self.path, self.revision, &ctx, Some(runtime));
         app.host = Some(self.host);
-        app.startup = Some(self.startup);
+        app.startup = self.startup;
         app.refresh_startup();
         app.schedules_paused = paused;
         app.navigation.backups(Backup::Settings);

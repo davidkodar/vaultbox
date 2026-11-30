@@ -12,7 +12,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Install Flatpak builder
-        run: sudo apt-get update && sudo apt-get install -y flatpak flatpak-builder
+        run: sudo apt-get update && sudo apt-get install -y flatpak flatpak-builder xvfb libx11-6
       - name: Install build runtime and SDK
         run: |
           flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
@@ -24,6 +24,8 @@ jobs:
           flatpak-builder --user --arch=x86_64 --jobs=2 --state-dir="$RUNNER_TEMP/flatpak-state" --repo="$RUNNER_TEMP/flatpak-repo" "$RUNNER_TEMP/flatpak-build" "$RUNNER_TEMP/flatpak-source/io.github.davidkodar.Vaultbox.json"
       - name: Test sandbox tools and synthetic backup recovery
         run: bash bin/test-flatpak "$RUNNER_TEMP/flatpak-build"
+      - name: Test packaged GUI startup
+        run: python3 bin/test-flatpak-gui.py "$RUNNER_TEMP/flatpak-build"
       - name: Create development bundle
         run: |
           flatpak build-bundle "$RUNNER_TEMP/flatpak-repo" "$RUNNER_TEMP/vaultbox-preview.flatpak" io.github.davidkodar.Vaultbox preview --runtime-repo=https://dl.flathub.org/repo/flathub.flatpakrepo

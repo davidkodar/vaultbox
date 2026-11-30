@@ -13,6 +13,14 @@ pub struct Setup {
     pub config: PathBuf,
 }
 impl Setup {
+    /// A missing host integration must not prevent the desktop from opening.
+    pub fn available(config: PathBuf) -> Result<Option<Self>> {
+        if vaultbox::sandbox::flatpak() {
+            Ok(None)
+        } else {
+            Self::for_user(config).map(Some)
+        }
+    }
     pub fn for_user(config: PathBuf) -> Result<Self> {
         vaultbox::sandbox::require_native(vaultbox::sandbox::STARTUP)?;
         let home = PathBuf::from(std::env::var_os("HOME").context("HOME is unset")?);
