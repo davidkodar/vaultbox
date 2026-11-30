@@ -65,6 +65,25 @@ That is a blocker for general publication, not a claim of native feature parity.
 
 ## Before enabling public downloads
 
+The permanent release-signing identity is **David Bolin (Vaultbox release signing)**,
+with fingerprint `46439A29171F94EAAF57E642D6738559F63FFA5E`, expiring on
+2028-11-29. Its public key is in
+[`packaging/flatpak/signing-key.asc`](../packaging/flatpak/signing-key.asc).
+The packaging helper defaults to that fingerprint and the local keyring at
+`~/.local/share/vaultbox-signing`; it rejects a different signing identity.
+The private key and its passphrase are not included in this repository or CI.
+Renew the expiry before it is reached, retaining the signing identity and
+updating the distributed public key. Keep an encrypted offline backup of the
+private key and its revocation certificate.
+
+To sign a reviewed repository locally (GnuPG may prompt for the passphrase):
+
+```sh
+python3 bin/package-flatpak-repo.py /path/to/repository /path/to/new-output
+```
+
+This prepares signed files only; it does not enable or upload public downloads.
+
 1. Verify local backup, snapshot listing, restore and restored-file comparisons
    in a disposable sandbox using synthetic data.
 2. Verify cloud OAuth, SFTP host-key checks, wallet unlock, USB reconnect,
@@ -72,8 +91,8 @@ That is a blocker for general publication, not a claim of native feature parity.
 3. Adapt unsupported host operations to clear capability-aware UI states;
    verify file-picker and file-manager portals and configuration migration.
 4. Include third-party notices and complete desktop/AppStream metadata.
-5. Create a dedicated repository signing key, retain an offline recovery copy,
-   and configure protected release signing. Never commit or print private keys.
+5. Retain an offline recovery copy of the configured signing key and verify local
+   release signing. Never commit or print private keys.
 6. Sign app commits and the OSTree summary, verify a fresh installation with
    GPG verification enabled, and test an update from an earlier signed build.
    `python3 bin/package-flatpak-repo.py INPUT_REPOSITORY NEW_OUTPUT_DIRECTORY

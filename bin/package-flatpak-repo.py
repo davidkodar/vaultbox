@@ -9,8 +9,19 @@ import shutil
 import subprocess
 import tarfile
 
+SIGNING_FINGERPRINT = Path(__file__).resolve().parent.parent / 'packaging/flatpak/signing-key.fingerprint'
+
+
+def configured_key():
+    key = SIGNING_FINGERPRINT.read_text().strip()
+    if not re.fullmatch(r'[A-F0-9]{40}|[A-F0-9]{64}', key):
+        raise ValueError('Invalid configured signing fingerprint')
+    return key
+
 
 def package(source, destination, key, keyring):
+    if key.upper() != configured_key():
+        raise ValueError('Signing key does not match the configured Vaultbox release identity')
     source = source.resolve(strict=True)
     destination = destination.resolve()
     keyring = keyring.resolve(strict=True)
@@ -57,7 +68,7 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('repository', type=Path)
     parser.add_argument('destination', type=Path)
-    parser.add_argument('--key', required=True)
-    parser.add_argument('--keyring', type=Path, required=True)
+    parser.add_argument('--key', default=configured_key(), help='Must match the configured release fingerprint')
+    parser.add_argument('--keyring', type=Path, default=Path.home() / '.local/share/vaultbox-signing')
     args = parser.parse_args()
     package(args.repository, args.destination, args.key, args.keyring)
