@@ -121,6 +121,9 @@ pub fn inspect(config: &Config, cancel: &AtomicBool) -> Vec<(bool, String)> {
             purpose: "User mount-service management",
         });
     }
+    if vaultbox::sandbox::flatpak() {
+        tools.retain(|tool| !matches!(tool.name, "fusermount" | "fusermount3" | "systemctl"));
+    }
     tools.into_iter().map(|tool|{
         if cancel.load(Ordering::Relaxed) {return(false,format!("{}: check cancelled",tool.name));}
         let path=locate(tool.name);

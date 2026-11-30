@@ -198,6 +198,7 @@ pub struct Recipe {
 }
 impl Recipe {
     pub fn validate(&self) -> Result<()> {
+        vaultbox::sandbox::require_native(vaultbox::sandbox::COMPUTER)?;
         ensure!(
             self.home.is_absolute() && self.kit_root.is_absolute(),
             "Recovery recipe paths must be absolute"
@@ -469,6 +470,14 @@ impl Wizard {
         self.worker.is_some()
     }
     pub fn show(&mut self, ctx: &egui::Context) -> Option<Outcome> {
+        if vaultbox::sandbox::flatpak() {
+            let mut close = false;
+            crate::dialog::window(ctx, "Computer setup recovery").show(ctx, |ui| {
+                ui.label(vaultbox::sandbox::COMPUTER);
+                close = ui.button("Close").clicked();
+            });
+            return close.then_some(Outcome::Cancel);
+        }
         if let Some(rx) = &self.worker {
             match rx.try_recv() {
                 Ok(result) => {

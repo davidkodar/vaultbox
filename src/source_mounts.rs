@@ -17,6 +17,8 @@ pub use vaultbox::DriveIdentity as Guard;
 struct Mount {
     target: PathBuf,
     uuid: Option<String>,
+    #[serde(default)]
+    source: Option<String>,
     fstype: String,
     fsroot: String,
 }
@@ -31,7 +33,14 @@ fn parse(folder: &Path, text: &str) -> Result<Guard> {
         "Cannot identify a single mounted filesystem for {}",
         folder.display()
     );
-    let m = report.filesystems.remove(0);
+    let mut m = report.filesystems.remove(0);
+    if vaultbox::sandbox::flatpak() && m.uuid.as_ref().is_none_or(String::is_empty) {
+        m.uuid = Some(udev_uuid(
+            Path::new("/run/udev/data"),
+            m.source.as_deref().context("Mount source is unavailable")?,
+            &m.fstype,
+        )?);
+    }
     let uuid = m.uuid.filter(|s| !s.is_empty()).context("No filesystem UUID is available. Drive protection currently requires a UUID-backed local filesystem")?;
     ensure!(
         m.target.is_absolute() && !m.fstype.is_empty() && m.fsroot.starts_with('/'),
@@ -67,11 +76,62 @@ fn inspect(folder: &Path, cancel: &AtomicBool) -> Result<Guard> {
         Command::new("findmnt")
             .args(["--json", "--target"])
             .arg(&probe)
-            .args(["--output", "TARGET,FSTYPE,UUID,FSROOT"]),
+            .args(["--output", "TARGET,FSTYPE,UUID,FSROOT,SOURCE"]),
         Duration::from_secs(10),
         cancel,
     )?;
     parse(folder, &text)
+}
+
+// Flatpak does not expose host block devices. Match the kernel mount source
+// against read-only udev records instead; never infer an identity from a path.
+fn udev_uuid(root: &Path, source: &str, fstype: &str) -> Result<String> {
+    let device = source.split('[').next().unwrap_or(source);
+    let relative = device
+        .strip_prefix("/dev/")
+        .context("Mount is not a local block device")?;
+    ensure!(
+        !relative.is_empty() && !relative.split('/').any(|p| p == ".."),
+        "Invalid mount device"
+    );
+    let mut found = None;
+    for (count, entry) in std::fs::read_dir(root)
+        .context("Drive identity metadata is unavailable")?
+        .enumerate()
+    {
+        ensure!(count < 4096, "Too many device records to inspect safely");
+        let entry = entry?;
+        if !entry.file_name().to_string_lossy().starts_with('b') {
+            continue;
+        }
+        let metadata = entry.file_type()?;
+        ensure!(
+            metadata.is_file() && !metadata.is_symlink(),
+            "Invalid device identity record"
+        );
+        let text = crate::inspection::read_text(&entry.path(), 65536)?;
+        let matched = text.lines().any(|line| {
+            line.strip_prefix("N:") == Some(relative)
+                || line.strip_prefix("S:") == Some(relative)
+                || line.strip_prefix("E:DEVNAME=") == Some(device)
+        });
+        if !matched {
+            continue;
+        }
+        ensure!(
+            text.lines()
+                .any(|line| line.strip_prefix("E:ID_FS_TYPE=") == Some(fstype)),
+            "Drive filesystem type changed"
+        );
+        let uuid = text
+            .lines()
+            .find_map(|line| line.strip_prefix("E:ID_FS_UUID="))
+            .filter(|value| !value.is_empty())
+            .context("Drive has no filesystem UUID")?;
+        ensure!(found.is_none(), "Ambiguous drive identity");
+        found = Some(uuid.to_owned());
+    }
+    found.context("The expected drive is disconnected or its identity is unavailable")
 }
 pub fn capture(folders: &[PathBuf]) -> Result<Vec<Guard>> {
     capture_cancellable(folders, &AtomicBool::new(false))
@@ -201,6 +261,23 @@ impl Monitor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn sandbox_udev_identity_requires_unique_matching_device_and_filesystem() {
+        let dir = tempfile::tempdir().unwrap();
+        let record = "N:dm-0\nS:mapper/backup\nE:ID_FS_TYPE=btrfs\nE:ID_FS_UUID=expected-uuid\n";
+        std::fs::write(dir.path().join("b253:0"), record).unwrap();
+        assert_eq!(
+            udev_uuid(dir.path(), "/dev/mapper/backup[/@home]", "btrfs").unwrap(),
+            "expected-uuid"
+        );
+        assert!(udev_uuid(dir.path(), "/dev/mapper/other", "btrfs").is_err());
+        assert!(udev_uuid(dir.path(), "/dev/mapper/backup", "ext4").is_err());
+        std::fs::write(dir.path().join("b253:1"), record).unwrap();
+        assert!(udev_uuid(dir.path(), "/dev/mapper/backup", "btrfs").is_err());
+        std::fs::remove_file(dir.path().join("b253:0")).unwrap();
+        std::fs::remove_file(dir.path().join("b253:1")).unwrap();
+        assert!(udev_uuid(dir.path(), "/dev/mapper/backup", "btrfs").is_err());
+    }
     #[test]
     fn missing_folder_uses_existing_ancestor_without_changing_expected_identity() {
         let temp = tempfile::tempdir().unwrap();

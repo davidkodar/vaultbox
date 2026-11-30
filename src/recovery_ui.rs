@@ -94,6 +94,14 @@ impl Wizard {
         });
     }
     pub fn show(&mut self, ctx: &egui::Context) -> Option<Choice> {
+        if vaultbox::sandbox::flatpak() {
+            let mut close = false;
+            crate::dialog::window(ctx, "Apply recovered settings").show(ctx, |ui| {
+                ui.label(vaultbox::sandbox::COMPUTER);
+                close = ui.button("Close").clicked();
+            });
+            return close.then_some(Choice::Close);
+        }
         if let Some(rx) = &self.rx {
             match rx.try_recv() {
                 Ok(result) => {

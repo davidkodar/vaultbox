@@ -14,6 +14,7 @@ pub struct Setup {
 }
 impl Setup {
     pub fn for_user(config: PathBuf) -> Result<Self> {
+        vaultbox::sandbox::require_native(vaultbox::sandbox::STARTUP)?;
         let home = PathBuf::from(std::env::var_os("HOME").context("HOME is unset")?);
         let config_home = std::env::var_os("XDG_CONFIG_HOME")
             .map(PathBuf::from)
@@ -83,6 +84,7 @@ impl Setup {
         Ok((enabled, text))
     }
     pub fn apply(&self, enabled: bool, expected: Option<&str>) -> Result<()> {
+        vaultbox::sandbox::require_native(vaultbox::sandbox::STARTUP)?;
         let (_, current) = self.inspect()?;
         ensure!(
             current.as_deref() == expected,

@@ -77,6 +77,23 @@ enum Action {
     Shutdown,
 }
 impl Action {
+    fn supported(&self) -> Result<()> {
+        if matches!(
+            self,
+            Self::PrepareMount
+                | Self::EditMount
+                | Self::InstallMount(_)
+                | Self::Mount
+                | Self::Unmount
+                | Self::Service(_)
+        ) {
+            vaultbox::sandbox::require_native(vaultbox::sandbox::MOUNTS)?;
+        }
+        if matches!(self, Self::Startup(..)) {
+            vaultbox::sandbox::require_native(vaultbox::sandbox::STARTUP)?;
+        }
+        Ok(())
+    }
     fn needs_password(&self) -> bool {
         matches!(self, Self::Mount | Self::Snapshots)
     }
@@ -264,6 +281,7 @@ impl Worker {
         Ok(())
     }
     fn perform(&mut self, r: Request) -> Result<()> {
+        r.action.supported()?;
         let p = r.password.as_str();
         if r.action.needs_password() || matches!(r.action, Action::Unmount | Action::Save(..)) {
             ensure!(
@@ -1015,6 +1033,10 @@ impl Gui {
         }
     }
     fn start(&mut self, action: Action) {
+        if let Err(error) = action.supported() {
+            self.error = Some(error.to_string());
+            return;
+        }
         if matches!(action, Action::Refresh) {
             self.refresh_status();
             return;
@@ -1164,7 +1186,10 @@ impl Gui {
         } else {
             ui.heading("Live files");
             ui.label("Browse and manage the files currently stored with this provider.");
-            if self.c.vault_enabled {
+            if vaultbox::sandbox::flatpak() {
+                ui.label("Browse provider files directly inside Vaultbox.");
+                ui.small("Local drive mounts require the native installation.");
+            } else if self.c.vault_enabled {
                 ui.label(format!("Local drive: {}", mount_label(self.status.vault)));
                 ui.small(format!(
                     "Mount service: {}",
@@ -1514,7 +1539,7 @@ impl Gui {
         Self::card(ui, |ui| self.workbench.files(ui, &profile));
         ui.add_space(12.);
         ui.horizontal_wrapped(|ui| {
-            if self.c.vault_enabled {
+            if self.c.vault_enabled && !vaultbox::sandbox::flatpak() {
                 ui.label(match self.status.vault {
                     Some(true) => "Drive connected",
                     Some(false) => "Drive not mounted",
@@ -1536,6 +1561,10 @@ impl Gui {
         });
         ui.add_space(16.);
         if !self.c.vault_enabled {
+            return;
+        }
+        if vaultbox::sandbox::flatpak() {
+            ui.label(vaultbox::sandbox::MOUNTS);
             return;
         }
         ui.collapsing("Drive settings and diagnostics", |ui| {
@@ -1677,7 +1706,7 @@ impl Gui {
                     self.navigate(Route::Backup(Backup::RecoveryCopies));
                     ui.close_menu();
                 }
-                if ui.button("Protect this computer…").clicked() {
+                if ui.add_enabled(!vaultbox::sandbox::flatpak(), egui::Button::new("Protect this computer…")).on_disabled_hover_text(vaultbox::sandbox::COMPUTER).clicked() {
                     self.computer_recovery = Some(crate::computer_recovery::Wizard::new(
                         profile.clone(),
                         PathBuf::from(std::env::var_os("HOME").unwrap_or_default()),
@@ -1685,7 +1714,7 @@ impl Gui {
                     ));
                     ui.close_menu();
                 }
-                if ui.button("Recover computer setup…").clicked() {
+                if ui.add_enabled(!vaultbox::sandbox::flatpak(), egui::Button::new("Recover computer setup…")).on_disabled_hover_text(vaultbox::sandbox::COMPUTER).clicked() {
                     self.computer_recovery = Some(crate::computer_recovery::Wizard::new(
                         profile.clone(),
                         PathBuf::from(std::env::var_os("HOME").unwrap_or_default()),
@@ -1848,6 +1877,10 @@ impl Gui {
         }
         Self::card(ui, |ui| {
             ui.heading("Browse in your file manager");
+            if vaultbox::sandbox::flatpak() {
+                ui.label(vaultbox::sandbox::MOUNTS);
+                return;
+            }
             ui.label("For browsing inside Vaultbox, use Saved backups. No mount is needed.");
             ui.label("An optional read-only mount lets your file manager browse backups. It allows new backups, but must be unmounted before exclusive maintenance such as pruning.");
             ui.horizontal_wrapped(|ui| {

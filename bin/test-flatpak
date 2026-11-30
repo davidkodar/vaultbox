@@ -22,6 +22,13 @@ flatpak build --runtime --unshare=network --nofilesystem=host \
     printf "disposable-test-password\n" > "$RESTIC_PASSWORD_FILE"
     chmod 600 "$RESTIC_PASSWORD_FILE"
     /app/bin/vaultbox --version
+    /app/bin/vaultbox installation-info > "$HOME/installation.json"
+    grep -q "\"flatpak\":true" "$HOME/installation.json"
+    grep -q "\"host_mount_management\":false" "$HOME/installation.json"
+    grep -q "\"computer_setup_recovery\":false" "$HOME/installation.json"
+    test -s /app/share/metainfo/io.github.davidkodar.Vaultbox.metainfo.xml
+    test -s /app/share/doc/vaultbox/THIRD_PARTY_LICENSES.txt
+    test -s /app/share/doc/vaultbox/tool-notices/libsecret-0.21.7.tar.xz
     /app/bin/rclone version
     /app/bin/restic version
     # secret-tool has no --version; malformed CLI usage exits 2 without
@@ -34,7 +41,13 @@ flatpak build --runtime --unshare=network --nofilesystem=host \
     /app/bin/rclone --config "$HOME/empty-rclone.conf" copy "$HOME/source" "$HOME/copied"
     cmp "$HOME/source/example.txt" "$HOME/copied/example.txt"
     /app/bin/restic init
-    /app/bin/restic backup "$HOME/source"
+    /app/bin/vaultbox config-example > "$HOME/vaultbox.toml"
+    sed -i -e '\''s/^vault_enabled = true/vault_enabled = false/'\'' \
+      -e '\''s/^repository = .*/repository = "\/run\/vaultbox-test\/repository"/'\'' \
+      -e '\''s/^password_file = .*/password_file = "\/run\/vaultbox-test\/password"/'\'' \
+      -e '\''s/^excludes = .*/excludes = "\/run\/vaultbox-test\/excludes"/'\'' "$HOME/vaultbox.toml"
+    : > "$HOME/excludes"
+    /app/bin/vaultbox --config "$HOME/vaultbox.toml" backup "$HOME/source"
     /app/bin/restic snapshots --json > "$HOME/snapshots.json"
     /app/bin/restic check
     /app/bin/restic restore latest --verify --target "$HOME/restored"

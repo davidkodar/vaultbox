@@ -13,6 +13,9 @@ pub struct DesktopApp {
     pub path: PathBuf,
 }
 pub fn installed() -> Vec<DesktopApp> {
+    if crate::sandbox::flatpak() {
+        return Vec::new();
+    }
     let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
     let mut roots = vec![
         std::env::var_os("XDG_DATA_HOME")
@@ -97,6 +100,13 @@ pub fn command(choice: &str, path: &Path) -> Result<Command> {
         path.is_absolute(),
         "The folder to open must be an absolute path"
     );
+    // xdg-open in the Flatpak runtime uses the desktop portal. Never try to
+    // execute a host desktop file or a terminal from inside the sandbox.
+    let choice = if crate::sandbox::flatpak() {
+        "system"
+    } else {
+        choice
+    };
     let mut cmd = match choice {
         "system" => Command::new("xdg-open"),
         "yazi" => {

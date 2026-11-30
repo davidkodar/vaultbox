@@ -108,9 +108,11 @@ fn path_arg(path: &Path) -> Result<String> {
 }
 impl Setup {
     pub fn prepare(config: &Config, cancel: &AtomicBool) -> Result<Self> {
+        vaultbox::sandbox::require_native(vaultbox::sandbox::MOUNTS)?;
         Self::prepare_mode(config, cancel, false)
     }
     pub fn prepare_edit(config: &Config, cancel: &AtomicBool) -> Result<Self> {
+        vaultbox::sandbox::require_native(vaultbox::sandbox::MOUNTS)?;
         Self::prepare_mode(config, cancel, true)
     }
     pub fn editing(&self) -> bool {
@@ -286,6 +288,7 @@ impl Setup {
         crate::transport_security::prepare(&command, cancel)
     }
     pub fn install(&self, cancel: &AtomicBool) -> Result<()> {
+        vaultbox::sandbox::require_native(vaultbox::sandbox::MOUNTS)?;
         self.check_transport(cancel)?;
         let content = self.render()?;
         if self.editing() {

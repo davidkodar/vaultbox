@@ -89,6 +89,12 @@ pub fn show(
     evidence: &Evidence,
 ) -> Option<Action> {
     let mut action = None;
+    if vaultbox::sandbox::flatpak() {
+        ui.label("Flatpak preview: reconnect your storage here. Native Vaultbox settings and schedules are kept separate; do not run duplicate schedules in both installations.");
+        if matches!(goal, Goal::Computer | Goal::Recover) {
+            ui.label(vaultbox::sandbox::COMPUTER);
+        }
+    }
     ui.label("Choose what you want to do. You can return here at any time; opening this guide changes no files or accounts.");
     ui.add_space(10.);
     if ui.button("Skip guide and open overview").clicked() {
@@ -100,7 +106,11 @@ pub fn show(
         ui.selectable_value(goal, Goal::Files, "Browse cloud files");
         ui.selectable_value(goal, Goal::Backups, "Protect my folders");
         ui.selectable_value(goal, Goal::Existing, "Use an existing setup");
-        ui.selectable_value(goal, Goal::Computer, "Protect this computer");
+        ui.add_enabled_ui(!vaultbox::sandbox::flatpak(), |ui| {
+            ui.selectable_value(goal, Goal::Computer, "Protect this computer");
+        })
+        .response
+        .on_disabled_hover_text(vaultbox::sandbox::COMPUTER);
     });
     ui.add_space(16.);
     if matches!(goal, Goal::Backups | Goal::Computer | Goal::Existing) {

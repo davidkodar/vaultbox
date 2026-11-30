@@ -123,7 +123,7 @@ pub fn status(c: &Config, cancel: &AtomicBool) -> Status {
             Err(e) => s.errors.push(format!("{name} mount status: {e}")),
         }
     }
-    if c.vault_enabled {
+    if c.vault_enabled && !vaultbox::sandbox::flatpak() {
         match crate::mount_monitor::read(&c.vault_service, cancel) {
             Ok(stats) => s.mount_cache = Some(stats),
             Err(e) => s.mount_cache_error = Some(format!("{e:#}")),
@@ -186,7 +186,7 @@ pub fn status(c: &Config, cancel: &AtomicBool) -> Status {
         }
     }
     s.identity_checks = std::mem::take(&mut s.checks);
-    if c.vault_enabled {
+    if c.vault_enabled && !vaultbox::sandbox::flatpak() {
         if let Ok(location) = capture(Command::new("rclone").args(["config", "file"]), cancel)
             && let Some(path) = location.lines().last()
         {

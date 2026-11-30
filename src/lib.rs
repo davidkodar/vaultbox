@@ -3,6 +3,7 @@ pub mod capacity;
 pub mod catalog;
 pub mod file_manager;
 pub mod password_file;
+pub mod sandbox;
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::{

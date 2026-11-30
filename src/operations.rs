@@ -363,9 +363,30 @@ fn literal_glob(path: &str) -> String {
     }
     result
 }
+/// Enforce the same capabilities for queued, imported and CLI jobs.
+fn validate_installation(task: &Task, flatpak: bool) -> Result<()> {
+    if flatpak
+        && matches!(
+            task,
+            Task::Backup {
+                computer: Some(_),
+                ..
+            } | Task::ApplyRecovered { .. }
+                | Task::UndoRecovery { .. }
+                | Task::DeleteRecoveryCopies { .. }
+                | Task::OpenPackageInstaller { .. }
+                | Task::OpenRecoveredFirefox { .. }
+        )
+    {
+        anyhow::bail!(vaultbox::sandbox::COMPUTER);
+    }
+    Ok(())
+}
+
 /// Read-only preflight for GUI review. Execution still enforces its own
 /// no-overwrite guards because local paths may change after review.
 pub fn validate_local_task(task: &Task) -> Result<()> {
+    validate_installation(task, vaultbox::sandbox::flatpak())?;
     match task {
         Task::Upload { source, .. } => {
             ensure!(
@@ -521,6 +542,7 @@ pub fn execute(
     cancel: &AtomicBool,
     notify: impl Fn(Update) + Send + Sync + 'static,
 ) -> Result<Output> {
+    validate_installation(task, vaultbox::sandbox::flatpak())?;
     ensure!(
         !cancel.load(Ordering::Relaxed),
         "Job cancelled before starting"
@@ -1142,6 +1164,36 @@ pub fn execute(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn sandbox_rejects_host_recovery_jobs_but_keeps_backup_browsing() {
+        let install = Task::OpenPackageInstaller {
+            manager: "pacman".into(),
+            package: "firefox".into(),
+        };
+        assert!(validate_installation(&install, true).is_err());
+        assert!(validate_installation(&install, false).is_ok());
+        assert!(
+            validate_installation(
+                &Task::UndoRecovery {
+                    transaction: "/tmp/undo".into()
+                },
+                true
+            )
+            .is_err()
+        );
+        assert!(validate_installation(&Task::Snapshots, true).is_ok());
+        assert!(
+            validate_installation(
+                &Task::Restore {
+                    snapshot: "fixture".into(),
+                    paths: vec![],
+                    destination: "/tmp/recovery".into()
+                },
+                true
+            )
+            .is_ok()
+        );
+    }
     #[test]
     fn backup_progress_handles_scanning_and_current_files() {
         let scanning = progress(r#"{"message_type":"status","total_files":12}"#).unwrap();

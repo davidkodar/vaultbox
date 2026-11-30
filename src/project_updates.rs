@@ -246,6 +246,11 @@ impl Panel {
         });
     }
     pub fn ui(&mut self, ui: &mut egui::Ui) -> Option<PathBuf> {
+        if vaultbox::sandbox::flatpak() {
+            ui.heading("Flatpak updates");
+            ui.label("Use your software manager or flatpak update to update this installation from the signed Vaultbox repository.");
+            return None;
+        }
         let mut open = None;
         ui.label("Check the project's published preview when you choose. No automatic checks, installation or restart.");
         if ui.add_enabled(!self.busy(),egui::Button::new("Check published updates")).on_hover_text("Contacts the Vaultbox project on GitHub; no storage configuration or credentials are sent").clicked(){self.start(|cancel|check(cancel).map(|(r,i)|Outcome::Checked(r,i)));}

@@ -42,7 +42,10 @@ flatpak build-bundle /tmp/vaultbox-flatpak-repo /tmp/vaultbox-preview.flatpak \
 
 The preparation step downloads Cargo.lock dependencies; compilation inside the
 sandbox is offline. rclone 1.76.0 and restic 0.19.1 downloads are checksum-pinned.
-The keyring helper comes from the matching SDK. These tools are maintained as
+libsecret 0.21.7 (the wallet helper) is built from checksum-pinned source.
+Preparation also downloads a pinned Go toolchain to collect backend licence
+notices. Cargo and backend notices and libsecret corresponding source are
+installed under `/app/share/doc/vaultbox`. These tools are maintained as
 part of the Flatpak; updating host packages does not update bundled tools.
 
 ## Permissions and current limits
@@ -58,10 +61,37 @@ Flatpak gives the app its own XDG configuration/data directories. Existing
 native configurations are not automatically migrated. Do not run native and
 Flatpak backup schedules against the same repository during preview testing.
 
-Host systemd mount management, FUSE mounts, login startup, host package inventory,
-app reinstallation and computer-settings recovery are NOT validated in Flatpak.
-The current UI is not yet adapted to disable every unavailable host operation.
-That is a blocker for general publication, not a claim of native feature parity.
+The preview supports in-app cloud-file browsing/transfers, encrypted folder
+backups, snapshot inspection, folder restores and schedules while Vaultbox is
+running. Closing to the tray keeps it running where the desktop supports a
+StatusNotifier tray. Quitting the app or logging out stops this scheduling;
+Flatpak does not install a host background service.
+
+Host systemd/FUSE mount management, login startup, package inventory,
+app reinstallation and computer-settings recovery are disabled. Use the native
+package for Protect this computer and guided computer setup recovery. Existing
+computer snapshots can still be browsed and their files restored to a separate
+folder. File-manager opening uses the desktop portal, and updates are managed
+by Flatpak rather than the native package downloader.
+
+Drive identity checks read `/run/udev` metadata without granting block-device
+access. Missing, ambiguous or changed identities block the backup. Some removable
+mounts become visible only after restarting the Flatpak; reconnect the drive and
+restart before retrying. If a filesystem has no usable UUID, drive protection
+cannot be enabled for it. Never remove protection merely to bypass a missing disk.
+
+Settings live under `~/.var/app/io.github.davidkodar.Vaultbox/`. Reconnect accounts
+through Add storage and select the existing backup repository; do not initialise
+an existing repository again. Re-enter its backup password or save it in the
+wallet. Native Vaultbox's encrypted credential store is not automatically copied.
+Pause the old installation's schedules before enabling the new ones. Other apps'
+private Flatpak directories may require explicit file permissions; selected
+inaccessible files must be reviewed rather than assumed backed up.
+
+For diagnostics, `flatpak run io.github.davidkodar.Vaultbox installation-info`
+reports the capabilities of the installed build. `drive-identity /absolute/path`
+reports the filesystem identity that drive protection will use. Neither command
+reads cloud credentials.
 
 ## Before enabling public downloads
 

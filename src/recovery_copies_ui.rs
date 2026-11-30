@@ -41,6 +41,10 @@ impl Manager {
         binary: bool,
         revision: String,
     ) -> Option<Task> {
+        if vaultbox::sandbox::flatpak() {
+            ui.label(vaultbox::sandbox::COMPUTER);
+            return None;
+        }
         if let Some(rx) = &self.receiver {
             match rx.try_recv() {
                 Ok(result) => {

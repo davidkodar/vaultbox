@@ -97,6 +97,7 @@ struct App {
 }
 impl App {
     fn unmount(&mut self) -> Result<()> {
+        vaultbox::sandbox::require_native(vaultbox::sandbox::MOUNTS)?;
         if mounted(&self.config.backup_mount)? {
             run(Command::new("fusermount")
                 .arg("-u")
@@ -122,6 +123,7 @@ impl App {
         Ok(())
     }
     fn mount(&mut self) -> Result<()> {
+        vaultbox::sandbox::require_native(vaultbox::sandbox::MOUNTS)?;
         if mounted(&self.config.backup_mount)? {
             return Ok(());
         }
@@ -314,6 +316,7 @@ impl App {
         )
     }
     fn service(&self) -> Result<()> {
+        vaultbox::sandbox::require_native(vaultbox::sandbox::MOUNTS)?;
         let action = ask("Service action (status/start/stop/restart): ")?;
         ensure!(
             ["status", "start", "stop", "restart"].contains(&action.as_str()),
@@ -401,7 +404,32 @@ fn main() -> Result<()> {
     }
     if args.first().is_some_and(|s| s == "--help" || s == "help") {
         println!(
-            "vaultbox [--config PATH] [open | tui | status [--json] | config-example | backup PATH...]\nNo command opens the native GUI. Paths in config must be absolute.\nOptional worker preview: worker run | status [--json] | pause | resume | stop | cancel-and-stop"
+            "vaultbox [--config PATH] [open | tui | status [--json] | config-example | installation-info | drive-identity PATH | backup PATH...]\nNo command opens the native GUI. Paths in config must be absolute.\nOptional worker preview: worker run | status [--json] | pause | resume | stop | cancel-and-stop"
+        );
+        return Ok(());
+    }
+    if args.first().is_some_and(|s| s == "installation-info") {
+        ensure!(args.len() == 1, "Usage: vaultbox installation-info");
+        println!(
+            "{}",
+            serde_json::json!({
+                "flatpak": vaultbox::sandbox::flatpak(),
+                "host_mount_management": !vaultbox::sandbox::flatpak(),
+                "computer_setup_recovery": !vaultbox::sandbox::flatpak(),
+                "login_startup": !vaultbox::sandbox::flatpak(),
+                "file_manager": if vaultbox::sandbox::flatpak() { "desktop portal" } else { "configured desktop application" },
+            })
+        );
+        return Ok(());
+    }
+    if args.first().is_some_and(|s| s == "drive-identity") {
+        ensure!(
+            args.len() == 2,
+            "Usage: vaultbox drive-identity ABSOLUTE_PATH"
+        );
+        println!(
+            "{}",
+            serde_json::to_string(&local_backup::inspect(Path::new(&args[1]))?)?
         );
         return Ok(());
     }

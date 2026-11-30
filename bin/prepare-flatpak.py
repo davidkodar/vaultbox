@@ -25,6 +25,13 @@ def prepare(destination):
         ['cargo', 'vendor', '--locked', 'vendor'], cwd=source, text=True)
     (source / '.cargo').mkdir()
     (source / '.cargo/config.toml').write_text(config)
+    (source / 'bin').mkdir()
+    shutil.copy2(root / 'bin/third-party-licenses.py', source / 'bin/third-party-licenses.py')
+    subprocess.run(['python3', str(source / 'bin/third-party-licenses.py'),
+                    '--target', 'x86_64-unknown-linux-gnu',
+                    '--output', str(source / 'THIRD_PARTY_LICENSES.txt')], check=True)
+    subprocess.run(['python3', str(root / 'bin/flatpak-tool-notices.py'),
+                    str(source / 'packaging/flatpak/tool-notices')], check=True)
     manifest = json.loads((root / 'packaging/flatpak/io.github.davidkodar.Vaultbox.json').read_text())
     (destination / 'io.github.davidkodar.Vaultbox.json').write_text(json.dumps(manifest, indent=2) + '\n')
     print(destination / 'io.github.davidkodar.Vaultbox.json')

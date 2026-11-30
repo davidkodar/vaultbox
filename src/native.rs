@@ -35,10 +35,22 @@ impl View {
             .with_inner_size(winit::dpi::LogicalSize::new(1180., 820.))
             .with_min_inner_size(winit::dpi::LogicalSize::new(780., 600.));
         let attributes = winit::platform::wayland::WindowAttributesExtWayland::with_name(
-            attributes, "vaultbox", "Vaultbox",
+            attributes,
+            if vaultbox::sandbox::flatpak() {
+                "io.github.davidkodar.Vaultbox"
+            } else {
+                "vaultbox"
+            },
+            "Vaultbox",
         );
         let attributes = winit::platform::x11::WindowAttributesExtX11::with_name(
-            attributes, "vaultbox", "Vaultbox",
+            attributes,
+            if vaultbox::sandbox::flatpak() {
+                "io.github.davidkodar.Vaultbox"
+            } else {
+                "vaultbox"
+            },
+            "Vaultbox",
         );
         let (window, config) = glutin_winit::DisplayBuilder::new()
             .with_window_attributes(Some(attributes))

@@ -19,6 +19,16 @@ def configured_key():
     return key
 
 
+def release_refs(refs):
+    app = 'app/io.github.davidkodar.Vaultbox/x86_64/preview'
+    locale = 'runtime/io.github.davidkodar.Vaultbox.Locale/x86_64/preview'
+    debug = 'runtime/io.github.davidkodar.Vaultbox.Debug/x86_64/preview'
+    allowed = {app, locale, debug, 'appstream/x86_64', 'appstream2/x86_64'}
+    if app not in refs or set(refs) - allowed:
+        raise ValueError('Repository contains missing or unexpected release refs')
+    return [ref for ref in (app, locale) if ref in refs], [debug] if debug in refs else []
+
+
 def package(source, destination, key, keyring):
     if key.upper() != configured_key():
         raise ValueError('Signing key does not match the configured Vaultbox release identity')
@@ -36,8 +46,15 @@ def package(source, destination, key, keyring):
     repo = destination / 'flatpak'
     shutil.copytree(source, repo)
     sign = [f'--gpg-sign={key}', f'--gpg-homedir={keyring}']
-    subprocess.run(['flatpak', 'build-sign', *sign, str(repo),
-                    'io.github.davidkodar.Vaultbox', 'preview'], check=True)
+    refs = subprocess.check_output(['ostree', f'--repo={repo}', 'refs'], text=True).splitlines()
+    signed, omitted = release_refs(refs)
+    for ref in omitted:
+        subprocess.run(['ostree', f'--repo={repo}', 'refs', '--delete', ref], check=True)
+    for ref in signed:
+        kind, app_id, architecture, branch = ref.split('/')
+        subprocess.run(['flatpak', 'build-sign', *sign, '--arch=' + architecture,
+                        *(['--runtime'] if kind == 'runtime' else []),
+                        str(repo), app_id, branch], check=True)
     subprocess.run(['flatpak', 'build-update-repo', *sign, '--prune', '--prune-depth=0',
                     '--title=Vaultbox preview', '--default-branch=preview', str(repo)], check=True)
     (repo / 'vaultbox.flatpakrepo').write_text(

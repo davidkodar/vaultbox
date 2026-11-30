@@ -84,6 +84,16 @@ impl Gui {
     }
 
     pub(super) fn settings_header(&mut self, ui: &mut egui::Ui) {
+        if vaultbox::sandbox::flatpak() {
+            Self::card(ui, |ui| {
+                ui.strong("Vaultbox · Flatpak preview");
+                ui.label("Cloud files, selected-folder backups and restores are available. Host drive mounts, login startup and computer setup recovery use the native package.");
+                ui.hyperlink_to(
+                    "Flatpak support and permissions",
+                    "https://github.com/davidkodar/vaultbox/blob/main/docs/FLATPAK.md",
+                );
+            });
+        }
         Self::heading(
             ui,
             "Settings",
@@ -211,6 +221,10 @@ impl Gui {
         if self.navigation.settings() == 2 {
             Self::card(ui, |ui| {
                 ui.heading("Start at login");
+                if vaultbox::sandbox::flatpak() {
+                    ui.label(vaultbox::sandbox::STARTUP);
+                    return;
+                }
                 ui.weak("Applies immediately");
                 ui.horizontal_wrapped(|ui| {
                     ui.strong(if self.startup_enabled {
@@ -312,6 +326,11 @@ impl Gui {
             });
             Self::card(ui, |ui| {
                 ui.heading("Opening files");
+                if vaultbox::sandbox::flatpak() {
+                    ui.label("System file manager · desktop portal");
+                    ui.small("Your desktop chooses the file manager. A native-app override does not apply inside Flatpak.");
+                    return;
+                }
                 let selected = match self.settings.file_manager.as_str() {
                     "system" => "System default file manager".to_owned(),
                     "yazi" => "Yazi in a terminal".to_owned(),

@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.davidkodar.Vaultbox</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-only</project_license>
+  <name>Vaultbox</name>
+  <summary>Manage cloud files and encrypted folder backups</summary>
+  <description>
+    <p>Connect supported cloud accounts, browse and transfer files, and protect selected folders with encrypted, versioned restic backups. Browse saved snapshots and restore files into a separate folder.</p>
+    <p>This Flatpak preview includes rclone and restic. Host-managed drive mounts, login startup and computer setup recovery require the native Vaultbox package. Schedules run while Vaultbox remains open or running in the tray.</p>
+  </description>
+  <developer id="io.github.davidkodar"><name>David Bolin</name></developer>
+  <launchable type="desktop-id">io.github.davidkodar.Vaultbox.desktop</launchable>
+  <url type="homepage">https://davidkodar.github.io/vaultbox/</url>
+  <url type="bugtracker">https://github.com/davidkodar/vaultbox/issues</url>
+  <url type="help">https://github.com/davidkodar/vaultbox/blob/main/docs/FLATPAK.md</url>
+  <provides><binary>vaultbox</binary></provides>
+  <content_rating type="oars-1.1"/>
+  <releases><release version="0.3.3" date="2026-11-30" type="development"/></releases>
+</component>

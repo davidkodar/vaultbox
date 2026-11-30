@@ -12,6 +12,16 @@ spec.loader.exec_module(module)
 
 
 class FlatpakSigningTests(unittest.TestCase):
+    def test_release_signs_language_extension_and_omits_debug(self):
+        app = 'app/io.github.davidkodar.Vaultbox/x86_64/preview'
+        locale = 'runtime/io.github.davidkodar.Vaultbox.Locale/x86_64/preview'
+        debug = 'runtime/io.github.davidkodar.Vaultbox.Debug/x86_64/preview'
+        self.assertEqual(module.release_refs([app, locale, debug, 'appstream/x86_64']),
+                         ([app, locale], [debug]))
+        for refs in ([], [locale], [app, 'app/foreign.App/x86_64/preview']):
+            with self.assertRaisesRegex(ValueError, 'unexpected release refs'):
+                module.release_refs(refs)
+
     def test_different_identity_rejected_before_accessing_keyring(self):
         with self.assertRaisesRegex(ValueError, 'does not match'):
             module.package(Path('/nonexistent'), Path('/nonexistent'), '0' * 40,

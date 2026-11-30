@@ -249,6 +249,7 @@ impl Host {
             paused: false,
         })
         .assume_sni_available(true)
+        .disable_dbus_name(vaultbox::sandbox::flatpak())
         .spawn()
         {
             Ok(h) => (Some(h), None),
