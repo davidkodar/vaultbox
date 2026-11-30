@@ -972,8 +972,7 @@ Unknown or stale detection does not impose an offline hold: the worker tries a
 fresh local check and otherwise lets the storage tool report connection failures.
 
 Local disk repositories and manual backups (including a plan's **Run now**) are
-not held by this network check. Protected NAS destinations in the development
-version use the network check even though their repositories have local paths. Cancel an already queued automatic run first if
+not held by this network check. Protected NAS destinations in version 0.3.4 and newer use the network check even though their repositories have local paths. Cancel an already queued automatic run first if
 you want to run the same plan manually; duplicate plan jobs remain blocked.
 Source-drive protection and credential requirements
 still apply. For a loopback server or a network setup that the detector cannot
@@ -1188,7 +1187,7 @@ checks use real local restic repositories and simulated filesystem identities.
 
 ## NAS and network backup shares
 
-Available in the development version; not yet in v0.3.3 download packages.
+Available in version 0.3.4 and newer.
 
 1. Connect your NAS in Linux as a mounted **NFS/NFS4** or **SMB (CIFS/SMB3)** filesystem. Confirm you can access it and have write permission. Vaultbox does not change system mounts, network settings or NAS accounts.
 2. Choose **Add storage → NAS or network storage…**. Select a discovered share or enter its mounted folder, choose **Create encrypted backup** or **Connect existing backup**, then **Check this share**.

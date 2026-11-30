@@ -66,14 +66,14 @@ backups; use **Check my backup** and restore into a new folder first.
 
 ## Recover from a NAS share
 
-In the development version, reconnect the share in Linux and choose **Add storage
+Starting with version 0.3.4, reconnect the share in Linux and choose **Add storage
 → NAS or network storage… → Connect existing backup**. Select the original restic
 repository, check the share and enter the original backup encryption password.
 The Linux NAS login and the restic password are separate. After adding the destination,
 browse saved backups and restore into a new folder first. You do not need the old
 Vaultbox catalog. Review paths and schedules before enabling backups on the new
 computer. See the [NAS guide](USER_GUIDE.md#nas-and-network-backup-shares) for mount
-requirements and testing limits. This flow is not in the v0.3.3 download packages.
+requirements and testing limits. Requires version 0.3.4 or newer.
 
 ## After a power cut or interrupted operation
 

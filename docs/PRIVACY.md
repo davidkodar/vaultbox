@@ -11,7 +11,7 @@ provider, browser, operating system or installed command-line tools.
 
 | Action | Where the connection goes |
 | --- | --- |
-| NAS backup or restore (development version) | Linux-mounted NFS/SMB share; Linux owns NAS login, restic uses the separate backup password |
+| NAS backup or restore (0.3.4+) | Linux-mounted NFS/SMB share; Linux owns NAS login, restic uses the separate backup password |
 | Local/USB backup or restore | Mounted filesystem through local restic; no cloud authorization is required |
 | Browse, transfer, mount or back up | Your configured provider, through local rclone, restic or SSH |
 | Google Drive, OneDrive or Dropbox setup | Provider authorization in your browser; rclone receives an access grant |

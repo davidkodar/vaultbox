@@ -55,13 +55,13 @@ the filesystem identity and waits when the expected drive is unavailable. Local
 backups use the same backup plans, snapshot browser and restore tools as remote
 backups. See the [local-drive guide](docs/USER_GUIDE.md#local-and-usb-backup-drives).
 
-## NAS backups (development version)
+## NAS backups (new in 0.3.4)
 
-The next release adds **Add storage → NAS or network storage…** for NFS and SMB
+Version 0.3.4 adds **Add storage → NAS or network storage…** for NFS and SMB
 shares already mounted by Linux. Create encrypted backups or connect an existing
 restic repository, with share-identity checks and a waiting state when the NAS is
 unavailable. Linux handles your NAS login; Vaultbox asks for the backup encryption
-password. This is not yet included in the v0.3.3 download packages.
+password. Available in version 0.3.4 and newer.
 See the [NAS guide](docs/USER_GUIDE.md#nas-and-network-backup-shares).
 
 ## Screenshots

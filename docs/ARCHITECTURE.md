@@ -108,7 +108,7 @@ Tool builders still encode repository/configuration selection in command argumen
 and guard metadata, interpreted by the launch helpers. Build a fresh command for
 each launch because preparation may install a descriptor-dependent pre-exec hook.
 
-In the development version, the same boundary supports Linux-mounted NFS/NFS4
+Starting with version 0.3.4, the same boundary supports Linux-mounted NFS/NFS4
 and CIFS/SMB3 shares. `DriveIdentity` retains legacy disk UUIDs and adds an optional
 network source. Network identities require an empty UUID and match source, mount
 target, filesystem type and root. Their monitor reads the kernel mount table without
