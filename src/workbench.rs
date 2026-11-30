@@ -4562,6 +4562,14 @@ mod tests {
     fn activity_distinguishes_password_waits_from_queue_and_finished_jobs() {
         let temp = tempfile::tempdir().unwrap();
         let mut w = super::Workbench::new(temp.path().join("jobs.json"));
+        // Queue persistence and password-file inspection finish independently.
+        // Hold the inspection so this transition never depends on thread timing.
+        let (file_ready, file_result) = std::sync::mpsc::channel();
+        let file_result = std::sync::Mutex::new(file_result);
+        w.file_inspection =
+            crate::inspection::Cache::new(std::time::Duration::from_secs(5), move |_| {
+                file_result.lock().unwrap().recv().unwrap_or(false)
+            });
         let p = vaultbox::catalog::Profile {
             id: "fixture".into(),
             config: vaultbox::Config::defaults(temp.path()),
@@ -4573,6 +4581,22 @@ mod tests {
                 .contains("Saving")
         );
         settle_manual_queue(&mut w);
+        assert_eq!(w.activity_status(&w.runtime.jobs()[0]), "Waiting");
+        assert!(
+            w.activity_wait_reason(&w.runtime.jobs()[0])
+                .unwrap()
+                .contains("Checking backup password file")
+        );
+        file_ready.send(false).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while w.activity_wait_reason(&w.runtime.jobs()[0]).is_some() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "File check did not settle"
+            );
+            w.tick(&egui::Context::default(), true);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         assert_eq!(w.activity_status(&w.runtime.jobs()[0]), "Queued");
         w.password_job = Some(w.runtime.jobs()[0].id.clone());
         assert_eq!(w.activity_status(&w.runtime.jobs()[0]), "Waiting");
