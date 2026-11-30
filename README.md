@@ -28,7 +28,11 @@ and required dependencies for confirmation. Then open **Vaultbox** from your app
 [Moving from a user-level installation](docs/INSTALLATION.md#arch-linux-omarchy-and-cachyos)
 <!-- published-release:end -->
 
-**Required:** rclone 1.76.0 or newer. If your
+**Flatpak preview · Linux x86_64:** [Install from our signed repository](docs/FLATPAK.md#install-and-update).
+Includes rclone and restic; supports cloud files and folder backups/restores.
+Host drive mounts and computer-settings recovery use the native package.
+
+**Native installation requires:** rclone 1.76.0 or newer. If your
 distribution has not packaged it yet, see the [Arch installation guide](docs/INSTALLATION.md#arch-linux-omarchy-and-cachyos).
 
 **Recovery essentials:** export a reviewed recovery checklist and printable sheet from
@@ -319,9 +323,8 @@ not automatically stop those mounts.
 
 ## Documentation
 
-An independently hosted Flatpak is being prepared. See the
-[Flatpak preview guide](docs/FLATPAK.md) for build instructions and remaining
-compatibility checks. Public Flatpak installation is not enabled yet.
+The [Flatpak preview guide](docs/FLATPAK.md) covers installation from our signed
+repository, updates, sandbox permissions and the differences from native packages.
 
 | Guide | Contents |
 | --- | --- |

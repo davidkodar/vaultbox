@@ -1,1 +1,4 @@
-null
+{
+  "url": "https://github.com/davidkodar/vaultbox/releases/download/flatpak-v0.3.3-preview.1/flatpak-repository.tar.gz",
+  "sha256": "373793602905a587b9fe150d3350f13ea18f9f53e5536e4f36bf08cbe890f675"
+}

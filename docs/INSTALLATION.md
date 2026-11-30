@@ -2,7 +2,15 @@
 
 [Back to README](../README.md)
 
-## Requirements
+## Flatpak preview
+
+For Linux x86_64 with Flatpak 1.14 or newer, use the
+[Flatpak installation guide](FLATPAK.md#install-and-update). This package includes
+rclone, restic and the wallet helper. It supports cloud files, encrypted folder
+backups and restores. Host mounts, login startup and computer-settings recovery
+require the native installation described below.
+
+## Native requirements
 
 Vaultbox is a Linux desktop application. Wayland and X11 are supported through
 winit/glutin and egui. A working OpenGL/EGL implementation is required; software

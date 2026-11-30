@@ -1,13 +1,52 @@
 # Self-hosted Flatpak preview
 
-Vaultbox's Flatpak packaging is in development. No public Flatpak remote is
-enabled yet. Use the native packages for production backups until the sandbox
-acceptance checks below are complete. This does not change the existing Arch,
-OmaStore or portable downloads.
+The **0.3.3 Flatpak preview** is available for Linux **x86_64** from Vaultbox's
+own signed repository. It includes rclone, restic and the wallet helper.
+Use the native package for host drive mounts and computer-settings recovery;
+those features are disabled in Flatpak. See [permissions and current limits](#permissions-and-current-limits).
+
+## Install and update
+
+Install Flatpak **1.14 or newer** using your distribution's software manager.
+Then run:
+
+```sh
+flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+flatpak remote-add --user --if-not-exists vaultbox https://davidkodar.github.io/vaultbox/flatpak/vaultbox.flatpakrepo
+flatpak install --user vaultbox io.github.davidkodar.Vaultbox//preview
+```
+
+Flathub supplies the Freedesktop runtime dependency; Vaultbox itself comes from
+our repository. Review Flatpak's permissions prompt, then open **Vaultbox
+(Flatpak preview)** from your launcher, or run:
+
+```sh
+flatpak run io.github.davidkodar.Vaultbox
+```
+
+Update through your software manager or:
+
+```sh
+flatpak update --user io.github.davidkodar.Vaultbox
+```
+
+A [downloadable Flatpak bundle](https://github.com/davidkodar/vaultbox/releases/tag/flatpak-v0.3.3-preview.1)
+is also available. The repository method is recommended for updates. Keep GPG
+verification enabled; the signing fingerprint is listed below.
+
+The native app's accounts and schedules are not automatically imported. Pause
+its schedules before configuring the same repositories in Flatpak. Connect an
+existing repository to browse and restore it; do not initialise it again.
+
+To uninstall the application without deleting its saved settings:
+
+```sh
+flatpak uninstall --user io.github.davidkodar.Vaultbox
+```
 
 ## Distribution
 
-The intended remote is `https://davidkodar.github.io/vaultbox/flatpak/`, hosted
+The remote is `https://davidkodar.github.io/vaultbox/flatpak/`, hosted
 beside the website in the existing repository's GitHub Pages deployment.
 Vaultbox does not need to be submitted to Flathub. The Freedesktop runtime and
 SDK currently come from Flathub; they are dependencies, not a Vaultbox listing.
@@ -93,7 +132,7 @@ reports the capabilities of the installed build. `drive-identity /absolute/path`
 reports the filesystem identity that drive protection will use. Neither command
 reads cloud credentials.
 
-## Before enabling public downloads
+## Maintaining signed releases
 
 The permanent release-signing identity is **David Bolin (Vaultbox release signing)**,
 with fingerprint `46439A29171F94EAAF57E642D6738559F63FFA5E`, expiring on
