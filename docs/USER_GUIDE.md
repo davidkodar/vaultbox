@@ -236,6 +236,21 @@ checks enforce strict host verification. Unlock passphrase-protected SSH keys
 with ssh-agent before opening the app. Host fingerprints must be verified with
 the provider before accepting them.
 
+Vaultbox checks imported rclone SFTP connections before starting operations,
+including connections wrapped by crypt, alias or composite remotes. Configure
+verified `host_keys` with an empty `known_hosts_file`, or use a known-hosts file
+containing the server's verified key. `known_hosts_file=none` is rejected even
+when pinned keys are also present: rclone gives that setting precedence over pins.
+Missing or mismatched keys stop the connection; Vaultbox never automatically
+accepts a new server key. These checks require the reviewed rclone 1.76.0 or newer
+baseline and do not rewrite existing configuration or restart external mounts.
+
+The named connection must contain inspectable verification settings. External
+`ssh` commands, automatic `pin_host_key` acceptance, and command-line/global
+environment overrides for SFTP trust settings are rejected with guidance.
+Per-connection environment settings are checked too. The security screen reports
+configuration-policy results; actual server identity is verified when connecting.
+
 The GUI prompts when no usable session, keyring credential, configured password
 file or restic environment option is available. Password retention is explicit:
 temporary session (the default), desktop keyring, or this operation only.
@@ -295,8 +310,16 @@ read-only result inspections. Download folders and restored output may contain
 partial results; rclone may remove an unfinished downloaded file. Use a new
 destination for recovery and inspect the original output first. Only read-only jobs offer reviewed retry; changed
 provider configurations require starting a fresh operation. A journal error
-blocks new jobs rather than silently losing recovery information. The most recent 250 job records, plus any older unfinished jobs, retain provider, reviewed paths, status,
-times and error details, but no prompted passwords. Jobs run while the app is running, including with its window closed.
+blocks new jobs rather than silently losing recovery information. Job history
+normally retains up to 250 records; older eligible completed records can be
+trimmed earlier to keep the journal below 16 MiB. Unfinished work, unresolved
+recovery records, retained recovery-test results and the latest operation/result
+are protected. Records retain provider, reviewed paths, status, times and error
+details, but no prompted passwords. Saved diagnostic text is limited to 32 KiB
+per job, keeping its beginning and end with an explicit shortening notice. Task
+instructions and recovery metadata are never shortened to fit. If protected
+records alone exceed capacity, saving stops with guidance and the existing
+journal is preserved. Jobs run while the app is running, including with its window closed.
 Diagnostic lines longer than 64 KiB are omitted as a whole so credential
 redaction cannot expose fragments across chunk boundaries. Structured command
 captures remain intact up to their separate 32 MiB limit.
@@ -562,6 +585,22 @@ Plan saves compare the on-disk file with the version loaded by Vaultbox before
 replacing it. External changes stop the save and pause scheduling; use **Reload
 saved plans** after resolving the conflict. Cancel any open plan draft before
 reloading. The app does not silently merge or overwrite external plan edits.
+
+**Reload saved plans** reads in the background. Plan editing and automatic
+scheduling wait until it finishes; a failed reload preserves the previous list
+and reports the error. Password-file availability is also checked in the
+background, with an explicit checking state until a current result is available.
+That cached observation does not authorize access: the private password file is
+validated again when the job runs. Disconnecting a provider checks saved plans
+on the worker immediately before saving, including plans added outside the app.
+
+Enabled plans and remembered drives are checked independently, so one delayed
+check does not hold back results for unrelated storage. Disabled schedules do
+not start these checks; queued manual jobs still check their remembered drives.
+Checks sharing a remembered mount are serialized, and each monitor allows at
+most four workers. If all slots are stuck, further checks wait rather than
+creating unlimited threads or assuming storage is ready. Linux filesystem calls
+can remain blocked until the affected storage or network recovers.
 
 
 ## Storage reports and recovery checks
@@ -882,8 +921,21 @@ and operating-system errors in Technical details. Correct the paths or access an
 start a new run. Scheduled runs use the same check and record a failure rather
 than silently dropping an unavailable source.
 
-Empty folders and working folder symlinks are valid. This is a shallow access
-check, not a full scan or a guarantee that every child file is readable. A source
+Empty folders are valid. A symbolic link selected as a source folder is rejected:
+restic would save the link itself, not the contents of its target. Select the real
+target folder instead and review the plan before saving it. In the plan editor,
+choose **Review symbolic links…** to see each selected link beside its actual
+folder. **Use these actual folders** updates only the draft; it also turns off
+scheduling and clears remembered source-drive protection because the paths changed.
+Review drive protection, re-enable scheduling if wanted, and **Save plan**.
+Cancelling the editor leaves the saved plan unchanged. Broken links, loops and
+non-folder targets are reported without changing the selection. Changing the
+original link later does not redirect a saved plan using the resolved folder.
+Manual backups and existing schedules still reject unresolved selected links;
+this guide does not silently rewrite them. Links inside a selected
+ordinary folder retain restic's normal behavior: the links are saved, without
+following them to copy other folders. This is a shallow access check, not a full
+scan or a guarantee that every child file is readable. A source
 can change after checking; restic still reports errors encountered during backup.
 An unmounted drive can leave an ordinary empty directory behind: this check does
 not establish removable-drive identity or prove the expected filesystem is mounted.

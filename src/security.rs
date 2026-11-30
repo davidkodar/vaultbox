@@ -46,13 +46,15 @@ pub fn audit_rclone(path: &Path, vault: &str, transport: &str) -> Vec<(bool, Str
         }
     };
     let get = |section, key| document.get(section, key);
+    match crate::transport_security::check_document(
+        &text,
+        &[format!("{vault}:"), format!("{transport}:")],
+        &std::process::Command::new("rclone"),
+    ) {
+        Ok(_) => checks.push((true, "Connection transport configuration passed verification-policy checks. This does not confirm a live connection.".into())),
+        Err(error) => checks.push((false, error.to_string())),
+    }
     if get(transport, "type") == "sftp" {
-        checks.push((
-            !get(transport, "host_keys").is_empty()
-                || !get(transport, "known_hosts_file").is_empty(),
-            "SFTP server verification is configured with pinned host keys or a known-hosts file."
-                .into(),
-        ));
         if transport == "hetzner-sftp" {
             checks.push((
                 get(transport, "port") == "23",
@@ -138,6 +140,32 @@ mod tests {
         }
     }
 
+    #[test]
+    fn disabled_sftp_verification_never_reports_a_pass_through_wrappers() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("rclone.conf");
+        for extra in [
+            "known_hosts_file=none",
+            "pin_host_key=true",
+            "ssh=ssh server",
+        ] {
+            fs::write(&path, format!("[storage]\ntype=sftp\nhost_keys=PRIVATE_HOST_VALUE\n{extra}\n[vault]\ntype=crypt\nremote=storage:vault\npassword=SECRET\n")).unwrap();
+            let checks = audit_rclone(&path, "vault:", "vault:");
+            assert!(
+                checks
+                    .iter()
+                    .any(|(ok, msg)| !ok && (msg.contains("SFTP") || msg.contains("SSH")))
+            );
+            assert!(
+                !checks
+                    .iter()
+                    .any(|(_, msg)| msg.contains("passed verification-policy"))
+            );
+            let rendered = format!("{checks:?}");
+            assert!(!rendered.contains("PRIVATE_HOST_VALUE"));
+            assert!(!rendered.contains("SECRET"));
+        }
+    }
     #[test]
     fn diagnostics_never_contain_secrets() {
         let d = tempfile::tempdir().unwrap();

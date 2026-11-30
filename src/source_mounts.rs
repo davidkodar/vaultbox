@@ -2,14 +2,10 @@
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use std::{
-    collections::BTreeMap,
     path::{Path, PathBuf},
     process::Command,
-    sync::{
-        atomic::AtomicBool,
-        mpsc::{self, Receiver},
-    },
-    time::{Duration, Instant},
+    sync::atomic::AtomicBool,
+    time::Duration,
 };
 
 pub use vaultbox::DriveIdentity as Guard;
@@ -263,83 +259,40 @@ pub fn verify(guards: &[Guard], cancel: &AtomicBool) -> Result<()> {
     Ok(())
 }
 
-type Results = BTreeMap<Guard, Result<(), String>>;
-#[derive(Default)]
 pub struct Monitor {
-    watched: Vec<Guard>,
-    results: Results,
-    checked: Option<Instant>,
-    rx: Option<Receiver<(Vec<Guard>, Results)>>,
+    checks: crate::background_checks::Checks<Guard, Result<(), String>>,
+}
+impl Default for Monitor {
+    fn default() -> Self {
+        Self {
+            checks: crate::background_checks::Checks::new(
+                |guard: Guard| {
+                    verify(std::slice::from_ref(&guard), &AtomicBool::new(false))
+                        .map_err(|e| format!("{e:#}"))
+                },
+                |a, b| a.target == b.target,
+            ),
+        }
+    }
 }
 impl Monitor {
     pub fn watch(&mut self, mut guards: Vec<Guard>) {
         guards.sort();
         guards.dedup();
-        if self.watched != guards {
-            self.watched = guards;
-            self.results.clear();
-            self.checked = None;
-        }
-        self.poll();
+        self.checks.watch(guards);
     }
     pub fn poll(&mut self) {
-        if let Some(rx) = &self.rx {
-            match rx.try_recv() {
-                Ok((guards, results)) => {
-                    self.rx = None;
-                    if guards == self.watched {
-                        self.results = results;
-                        self.checked = Some(Instant::now());
-                    }
-                }
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    self.rx = None;
-                    self.results.clear();
-                    self.checked = Some(Instant::now());
-                }
-                Err(mpsc::TryRecvError::Empty) => {}
-            }
-        }
-        if self.rx.is_none()
-            && !self.watched.is_empty()
-            && self
-                .checked
-                .is_none_or(|t| t.elapsed() >= Duration::from_secs(5))
-        {
-            let guards = self.watched.clone();
-            let (tx, rx) = mpsc::channel();
-            self.rx = Some(rx);
-            std::thread::spawn(move || {
-                let results = guards
-                    .iter()
-                    .map(|g| {
-                        (
-                            g.clone(),
-                            verify(std::slice::from_ref(g), &AtomicBool::new(false))
-                                .map_err(|e| format!("{e:#}")),
-                        )
-                    })
-                    .collect();
-                let _ = tx.send((guards, results));
-            });
-        }
+        self.checks.poll();
     }
     pub fn problem(&self, guards: &[Guard]) -> Option<String> {
-        if self
-            .checked
-            .is_none_or(|t| t.elapsed() > Duration::from_secs(20))
-        {
-            return Some("Checking source drives…".into());
-        }
-        guards.iter().find_map(|g| match self.results.get(g) {
+        guards.iter().find_map(|g| match self.checks.get(g) {
             Some(Ok(())) => None,
             Some(Err(e)) => Some(e.clone()),
             None => Some("Checking source drives…".into()),
         })
     }
     pub fn invalidate(&mut self) {
-        self.results.clear();
-        self.checked = None;
+        self.checks.invalidate();
     }
 }
 
@@ -459,8 +412,21 @@ mod tests {
         let guard = identity("/media/photos", "photos-uuid", "/");
         let mut monitor = Monitor::default();
         assert!(monitor.problem(std::slice::from_ref(&guard)).is_some());
-        monitor.results.insert(guard.clone(), Ok(()));
-        monitor.checked = Some(Instant::now());
+        monitor.checks = crate::background_checks::Checks::new(|_| Ok(()), |a, b| a == b);
+        monitor.watch(vec![guard.clone()]);
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while monitor.problem(std::slice::from_ref(&guard)).is_some() {
+            monitor.poll();
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        monitor.checks.expire();
+        assert!(monitor.problem(std::slice::from_ref(&guard)).is_some());
+        while monitor.problem(std::slice::from_ref(&guard)).is_some() {
+            monitor.poll();
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(1));
+        }
         assert!(monitor.problem(std::slice::from_ref(&guard)).is_none());
         monitor.invalidate();
         assert!(monitor.problem(&[guard]).is_some());

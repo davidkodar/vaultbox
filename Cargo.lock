@@ -3246,7 +3246,7 @@ dependencies = [
 
 [[package]]
 name = "vaultbox"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "anyhow",
  "argon2",

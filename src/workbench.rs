@@ -430,16 +430,12 @@ pub struct Workbench {
     completed: Vec<history::Entry>,
     plans: crate::plans::Plans,
     plans_error: Option<String>,
+    plan_reload: Option<Receiver<Result<crate::plans::Plans, String>>>,
     plan_name: String,
-    plan_new: bool,
-    plan_edit: Option<crate::plans::Plan>,
-    pending_plan_edit: Option<(String, crate::plans::Plan)>,
-    plan_remove: Option<crate::plans::Plan>,
-    plan_folders: String,
-    source_capture: Option<SourceCapture>,
+    plan_editor: plan_editor::State,
     file_inspection: crate::inspection::Files,
     exclude_inspection: crate::inspection::Text,
-    plan_excludes_pending: Option<(String, PathBuf)>,
+    source_link_inspection: plan_editor::LinkInspection,
     retention_confirmation: String,
     notifications: bool,
     scheduling_paused: bool,
@@ -466,16 +462,12 @@ impl Workbench {
             notification_rx,
             plans,
             plans_error,
+            plan_reload: None,
             plan_name: String::new(),
-            plan_new: false,
-            plan_edit: None,
-            pending_plan_edit: None,
-            plan_remove: None,
-            plan_folders: String::new(),
-            source_capture: None,
+            plan_editor: plan_editor::State::default(),
             file_inspection: crate::inspection::files(),
             exclude_inspection: crate::inspection::text(),
-            plan_excludes_pending: None,
+            source_link_inspection: plan_editor::link_inspection(),
             retention_confirmation: String::new(),
             runtime,
             path: path.clone(),
@@ -981,7 +973,7 @@ impl Workbench {
     }
     pub fn check_provider_removal(&self, provider: &str) -> anyhow::Result<()> {
         anyhow::ensure!(
-            !self.runtime.blocked() && self.plans_error.is_none(),
+            !self.runtime.blocked() && self.plans_error.is_none() && self.plan_reload.is_none(),
             "Resolve job or backup-plan storage errors before removing a provider"
         );
         anyhow::ensure!(
@@ -992,10 +984,8 @@ impl Workbench {
                 .any(|job| job.provider_id == provider && job.state.unfinished()),
             "This provider still has unfinished jobs. Finish or cancel them before removing it"
         );
-        let saved = crate::plans::Plans::load(&self.path.with_file_name("plans.json"))?;
         anyhow::ensure!(
-            self.provider_plan_names(provider).is_empty()
-                && !saved.items.iter().any(|plan| plan.provider_id == provider),
+            self.provider_plan_names(provider).is_empty(),
             "This provider has saved backup plans. Remove its plans from Backups > Plans first; stored snapshots will be kept"
         );
         Ok(())
@@ -1388,7 +1378,51 @@ impl Workbench {
         self.schedule(profiles, schedules_paused);
     }
 
+    fn reload_plans(&mut self, ctx: &egui::Context) {
+        if self.plan_reload.is_some()
+            || self.runtime.dispatch_pending()
+            || self.plan_editor.draft.is_some()
+            || self.plan_editor.removal.is_some()
+        {
+            return;
+        }
+        let path = self.path.with_file_name("plans.json");
+        let wake = ctx.clone();
+        let (tx, rx) = mpsc::channel();
+        self.plan_reload = Some(rx);
+        thread::spawn(move || {
+            let result = crate::plans::Plans::load(&path)
+                .map_err(|e| format!("Cannot reload backup plans: {e:#}"));
+            let _ = tx.send(result);
+            wake.request_repaint();
+        });
+    }
+    fn poll_plan_reload(&mut self, ctx: &egui::Context) {
+        let Some(rx) = &self.plan_reload else {
+            return;
+        };
+        let result = match rx.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                return;
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                Err("Backup-plan loading stopped unexpectedly. Retry Reload saved plans.".into())
+            }
+        };
+        self.plan_reload = None;
+        match result {
+            Ok(plans) => {
+                self.plans = plans;
+                self.plans_error = None;
+            }
+            Err(error) => self.plans_error = Some(error),
+        }
+    }
+
     pub fn tick(&mut self, ctx: &egui::Context, paused: bool) {
+        self.poll_plan_reload(ctx);
         let files: Vec<_> = self
             .runtime
             .jobs()
@@ -1466,7 +1500,7 @@ impl Workbench {
                     warning,
                 } => {
                     self.plans = plans;
-                    self.pending_plan_edit = None;
+                    self.plan_editor.saved();
                     self.completed.push(*entry);
                     if let Some(warning) = warning {
                         self.error = Some(warning);
@@ -1477,15 +1511,7 @@ impl Workbench {
                         "Scheduling paused after a plan-save failure: {error}"
                     ));
                     self.error = Some(error);
-                    if let Some((action, plan)) = self.pending_plan_edit.take() {
-                        if action == "Remove backup plan" {
-                            self.plan_remove = Some(plan);
-                        } else {
-                            self.plan_new = action == "Create backup plan";
-                            self.plan_folders = plan_folder_text(&plan.folders).unwrap_or_default();
-                            self.plan_edit = Some(plan);
-                        }
-                    }
+                    self.plan_editor.restore_failed_save();
                 }
                 crate::job_runtime::Event::Warning(error) => self.error = Some(error),
                 crate::job_runtime::Event::Log(line) => {
@@ -2349,8 +2375,8 @@ impl Workbench {
 
     pub fn has_drafts(&self) -> bool {
         self.password_job.is_some()
-            || self.plan_edit.is_some()
-            || self.plan_remove.is_some()
+            || self.plan_editor.draft.is_some()
+            || self.plan_editor.removal.is_some()
             || self.review.is_some()
             || self.recovery_apply.is_some()
             || self.compose.is_some()
@@ -2358,10 +2384,10 @@ impl Workbench {
     fn commit_plans(
         &mut self,
         next: crate::plans::Plans,
-        action: &str,
+        action: plan_editor::Action,
         plan: &crate::plans::Plan,
     ) -> bool {
-        if self.runtime.dispatch_pending() {
+        if self.runtime.dispatch_pending() || self.plan_reload.is_some() {
             self.error = Some(
                 "Backup plans are being saved. Wait for it to finish before saving plan changes."
                     .into(),
@@ -2375,7 +2401,7 @@ impl Workbench {
             time: history::now(),
             provider_id: plan.provider_id.clone(),
             provider_name: plan.config.name.clone(),
-            action: action.into(),
+            action: action.label().into(),
             source: "Manual".into(),
             outcome: "Succeeded".into(),
             seconds: 0.,
@@ -2392,7 +2418,7 @@ impl Workbench {
                 Some("Wait for the current operation to finish before saving plan changes.".into());
             return false;
         }
-        self.pending_plan_edit = Some((action.into(), plan.clone()));
+        self.plan_editor.submitted(action, plan.clone());
         true
     }
     fn plan_readiness(
@@ -2401,6 +2427,9 @@ impl Workbench {
         profile: &Profile,
         paused: bool,
     ) -> crate::scheduling::Readiness {
+        if self.plan_reload.is_some() {
+            return crate::scheduling::Readiness::LoadingPlans;
+        }
         crate::scheduling::readiness(
             plan,
             Some(profile),
@@ -2412,7 +2441,11 @@ impl Workbench {
     }
     pub fn schedule(&mut self, profiles: &[Profile], paused: bool) {
         self.scheduling_paused = paused;
-        if self.plans_error.is_some() || self.plan_edit.is_some() || self.plan_remove.is_some() {
+        if self.plan_reload.is_some()
+            || self.plans_error.is_some()
+            || self.plan_editor.draft.is_some()
+            || self.plan_editor.removal.is_some()
+        {
             return;
         }
         if let Err(error) = crate::scheduling::dispatch_due(
@@ -2429,20 +2462,24 @@ impl Workbench {
         self.runtime_error();
     }
     pub fn review_computer_plan(&mut self, plan: crate::plans::Plan) {
-        if self.runtime.dispatch_pending() {
+        if self.runtime.dispatch_pending() || self.plan_reload.is_some() {
             self.error = Some("Wait for backup plans to be saved before editing plans.".into());
             return;
         }
         match plan_folder_text(&plan.folders) {
             Ok(text) => {
-                self.plan_folders = text;
-                self.plan_new = true;
-                self.plan_edit = Some(plan);
+                self.plan_editor.begin(plan, true, text);
             }
             Err(e) => self.error = Some(e.to_string()),
         }
     }
     pub fn plans(&mut self, ui: &mut egui::Ui, p: &Profile, folders: &[PathBuf]) {
+        if self.plan_reload.is_some() {
+            ui.heading("Backup plans");
+            ui.spinner();
+            ui.label("Loading saved plans… Scheduling will resume when loading finishes.");
+            return;
+        }
         if self.runtime.dispatch_pending() {
             ui.heading("Backup plans");
             ui.spinner();
@@ -2464,20 +2501,14 @@ impl Workbench {
         });
         if ui
             .add_enabled(
-                self.plan_edit.is_none()
-                    && self.plan_remove.is_none()
+                self.plan_editor.draft.is_none()
+                    && self.plan_editor.removal.is_none()
                     && !self.runtime.dispatch_pending(),
                 egui::Button::new("Reload saved plans"),
             )
             .clicked()
         {
-            match crate::plans::Plans::load(&self.path.with_file_name("plans.json")) {
-                Ok(plans) => {
-                    self.plans = plans;
-                    self.plans_error = None;
-                }
-                Err(e) => self.plans_error = Some(format!("Cannot reload backup plans: {e:#}")),
-            }
+            self.reload_plans(ui.ctx());
         }
         if let Some(error) = &self.plans_error {
             ui.colored_label(ui.visuals().error_fg_color, error);
@@ -2519,7 +2550,7 @@ wait_for_network: true, conditions: Default::default(),
                         Ok(()) => {
                             let mut next = self.plans.clone();
                             next.items.push(plan.clone());
-                            if self.commit_plans(next, "Create backup plan", &plan) {
+                            if self.commit_plans(next, plan_editor::Action::Create, &plan) {
                                 self.plan_name.clear();
                             }
                         }
@@ -2569,10 +2600,10 @@ wait_for_network: true, conditions: Default::default(),
                 ui.add_space(8.);
                 ui.horizontal_wrapped(|ui|{
                     if ui.add_enabled(same && !self.runtime.blocked() && !pending,egui::Button::new(if self.runtime.condition_wait(&plan.conditions, &plan.config).is_some() { "Run anyway" } else { "Run now" })).on_hover_text("One manual run ignores power and metered preferences; bandwidth limits and drive/restore safeguards still apply").clicked(){self.enqueue(p,plan.task());}
-                    if ui.add_enabled(same && !self.runtime.blocked(),egui::Button::new("Edit plan…")).clicked(){match plan_folder_text(&plan.folders) { Ok(text) => { self.plan_folders=text;self.plan_new=false;self.plan_edit=Some(plan.clone()); }, Err(error) => self.error=Some(error.to_string()) }}
+                    if ui.add_enabled(same && !self.runtime.blocked(),egui::Button::new("Edit plan…")).clicked(){match plan_folder_text(&plan.folders) { Ok(text) => { self.plan_editor.begin(plan.clone(), false, text); }, Err(error) => self.error=Some(error.to_string()) }}
                     ui.menu_button("More", |ui| {
                         if ui.add_enabled(same && !self.runtime.blocked(),egui::Button::new("Preview retention")).clicked(){self.enqueue(p,Task::RetentionPreview {tag:plan.tag(),policy:plan.retention.clone()});ui.close_menu();}
-                        if ui.add_enabled(!self.runtime.blocked(),egui::Button::new("Remove plan…")).clicked(){self.plan_remove=Some(plan.clone());ui.close_menu();}
+                        if ui.add_enabled(!self.runtime.blocked(),egui::Button::new("Remove plan…")).clicked(){self.plan_editor.remove(plan.clone());ui.close_menu();}
                     });
                 });
                 ui.collapsing("Source folders and scheduling details", |ui| {
@@ -3330,9 +3361,7 @@ wait_for_network: true, conditions: Default::default(),
             };
             match plan_folder_text(&plan.folders) {
                 Ok(text) => {
-                    self.plan_folders = text;
-                    self.plan_new = true;
-                    self.plan_edit = Some(plan);
+                    self.plan_editor.begin(plan, true, text);
                 }
                 Err(e) => self.error = Some(e.to_string()),
             }
@@ -4484,7 +4513,7 @@ mod tests {
         assert!(w.browser.snapshot_filter.is_empty());
         click_restore_label(&mut w, &p, &ctx, "Create plan from this backup…");
         assert!(
-            w.plan_edit.is_none(),
+            w.plan_editor.draft.is_none(),
             "A recurring plan must not reuse the stale kit"
         );
         assert!(w.runtime.jobs().is_empty());
@@ -4704,12 +4733,18 @@ mod tests {
     fn settle_plan_checks(w: &mut Workbench) {
         w.runtime.watch_plans(&w.plans.items);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-        while w.plans.items.iter().any(|plan| {
-            matches!(
-                w.runtime.plan_status(plan),
-                crate::plan_monitor::Status::Checking
-            )
-        }) {
+        while w
+            .plans
+            .items
+            .iter()
+            .filter(|plan| plan.enabled)
+            .any(|plan| {
+                matches!(
+                    w.runtime.plan_status(plan),
+                    crate::plan_monitor::Status::Checking
+                )
+            })
+        {
             assert!(std::time::Instant::now() < deadline);
             w.tick(&egui::Context::default(), true);
             std::thread::sleep(std::time::Duration::from_millis(10));
@@ -6523,7 +6558,38 @@ mod tests {
     }
 
     #[test]
-    fn provider_removal_checks_saved_plans_and_unfinished_jobs() {
+    fn pending_plan_reload_is_nonblocking_and_blocks_scheduling_until_complete() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = Workbench::new(dir.path().join("jobs.json"));
+        let ctx = egui::Context::default();
+        let (tx, rx) = mpsc::channel();
+        w.plan_reload = Some(rx);
+        for _ in 0..100 {
+            w.poll_plan_reload(&ctx);
+            w.schedule(&[], false);
+            w.reload_plans(&ctx); // Does not replace an in-flight read.
+            assert!(w.plan_reload.is_some());
+            assert!(w.runtime.jobs().is_empty());
+            assert!(w.check_provider_removal("unused").is_err());
+        }
+        tx.send(Ok(crate::plans::Plans::default())).unwrap();
+        w.poll_plan_reload(&ctx);
+        assert!(w.plan_reload.is_none());
+        assert!(w.check_provider_removal("unused").is_ok());
+        let (tx, rx) = mpsc::channel();
+        w.plan_reload = Some(rx);
+        drop(tx);
+        w.poll_plan_reload(&ctx);
+        assert!(w.plan_reload.is_none());
+        assert!(
+            w.plans_error
+                .as_ref()
+                .unwrap()
+                .contains("stopped unexpectedly")
+        );
+    }
+    #[test]
+    fn provider_removal_checks_cached_plans_and_unfinished_jobs() {
         let dir = tempfile::tempdir().unwrap();
         let mut w = Workbench::new(dir.path().join("jobs.json"));
         let p = Profile {
@@ -6562,12 +6628,35 @@ mod tests {
             w.provider_plan_names(&p.id).is_empty(),
             "Fixture simulates externally added plan"
         );
+        // A disk recheck is performed by the catalog worker before save.
+        assert!(w.check_provider_removal(&p.id).is_ok());
+        let ctx = egui::Context::default();
+        w.reload_plans(&ctx);
+        assert!(w.check_provider_removal(&p.id).is_err());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while w.plan_reload.is_some() {
+            w.poll_plan_reload(&ctx);
+            assert!(std::time::Instant::now() < deadline);
+            thread::sleep(std::time::Duration::from_millis(1));
+        }
         assert!(
             w.check_provider_removal(&p.id).is_err(),
-            "Even disabled saved plans must remain reachable"
+            "Reloaded disabled plans must remain reachable"
         );
         assert!(w.check_provider_removal("other-provider").is_ok());
         std::fs::write(&path, "invalid plan data").unwrap();
+        w.reload_plans(&ctx);
+        while w.plan_reload.is_some() {
+            w.poll_plan_reload(&ctx);
+            assert!(std::time::Instant::now() < deadline);
+            thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(w.plans_error.is_some());
+        assert_eq!(
+            w.plans.items.len(),
+            1,
+            "A failed reload preserves the last plan list"
+        );
         assert!(w.check_provider_removal(&p.id).is_err());
     }
 
@@ -7210,7 +7299,7 @@ mod tests {
                 items: vec![plan.clone()],
                 revision: None
             },
-            "Create backup plan",
+            plan_editor::Action::Create,
             &plan
         ));
         settle_dispatch(&mut w);
@@ -7220,29 +7309,37 @@ mod tests {
         draft.interval_hours = 48;
         let spaced_folder = d.path().join("folder with trailing space ");
         std::fs::create_dir(&spaced_folder).unwrap();
-        w.plan_folders = spaced_folder.to_str().unwrap().to_owned();
-        w.plan_edit = Some(draft.clone());
+        w.plan_editor.begin(
+            draft.clone(),
+            false,
+            spaced_folder.to_str().unwrap().to_owned(),
+        );
         click_dialog(&mut w, &profile, "Cancel");
-        assert!(w.plan_edit.is_none());
+        assert!(w.plan_editor.draft.is_none());
         assert_eq!(
             std::fs::read(d.path().join("plans.json")).unwrap(),
             original
         );
         let mut invalid = plan.clone();
         invalid.name.clear();
-        w.plan_edit = Some(invalid);
+        w.plan_editor
+            .begin(invalid, false, spaced_folder.to_str().unwrap().to_owned());
         click_dialog(&mut w, &profile, "Save plan");
-        assert!(w.plan_edit.is_some(), "Invalid drafts must stay open");
+        assert!(
+            w.plan_editor.draft.is_some(),
+            "Invalid drafts must stay open"
+        );
         assert!(w.error.as_deref().unwrap().contains("name"));
         assert_eq!(
             std::fs::read(d.path().join("plans.json")).unwrap(),
             original
         );
         w.error = None;
-        w.plan_edit = Some(draft);
+        w.plan_editor
+            .begin(draft, false, spaced_folder.to_str().unwrap().to_owned());
         click_dialog(&mut w, &profile, "Save plan");
         assert!(
-            w.plan_edit.is_none(),
+            w.plan_editor.draft.is_none(),
             "Valid Save must close the editor: {:?}",
             w.error
         );
@@ -7252,9 +7349,9 @@ mod tests {
         assert_eq!(saved.items[0].interval_hours, 48);
         assert_eq!(saved.items[0].folders, vec![spaced_folder]);
         assert_eq!(saved.items[0].tag(), plan.tag());
-        w.plan_remove = Some(saved.items[0].clone());
+        w.plan_editor.removal = Some(saved.items[0].clone());
         click_dialog(&mut w, &profile, "Keep plan");
-        assert!(w.plan_remove.is_none());
+        assert!(w.plan_editor.removal.is_none());
         assert_eq!(w.plans.items.len(), 1);
         w.enqueue(
             &profile,
@@ -7269,14 +7366,14 @@ mod tests {
                 tag: Some(plan.tag()),
             },
         );
-        w.plan_remove = Some(saved.items[0].clone());
+        w.plan_editor.removal = Some(saved.items[0].clone());
         click_dialog(&mut w, &profile, "Remove plan");
-        assert!(w.plan_remove.is_some());
+        assert!(w.plan_editor.removal.is_some());
         assert_eq!(w.plans.items.len(), 1);
         settle_manual_queue(&mut w);
         w.runtime.fixture().jobs.last_mut().unwrap().state = State::Cancelled;
         click_dialog(&mut w, &profile, "Remove plan");
-        assert!(w.plan_remove.is_none());
+        assert!(w.plan_editor.removal.is_none());
         settle_dispatch(&mut w);
         assert!(
             crate::plans::Plans::load(&d.path().join("plans.json"))
@@ -7314,14 +7411,14 @@ mod tests {
             items: vec![plan.clone()],
             revision: None,
         };
-        assert!(w.commit_plans(next, "Create backup plan", &plan));
+        assert!(w.commit_plans(next, plan_editor::Action::Create, &plan));
         settle_dispatch(&mut w);
         let mut changed = plan.clone();
         changed.name = "Renamed".into();
         changed.interval_hours = 48;
         let mut next = w.plans.clone();
         next.items[0] = changed.clone();
-        assert!(w.commit_plans(next, "Update backup plan", &changed));
+        assert!(w.commit_plans(next, plan_editor::Action::Update, &changed));
         settle_dispatch(&mut w);
         assert_eq!(w.plans.items[0].tag(), plan.tag());
         let path = d.path().join("plans.json");
@@ -7330,10 +7427,10 @@ mod tests {
         std::fs::create_dir(&path).unwrap();
         let mut next = w.plans.clone();
         next.items[0].name = "Not saved".into();
-        assert!(w.commit_plans(next, "Update backup plan", &changed));
+        assert!(w.commit_plans(next, plan_editor::Action::Update, &changed));
         settle_dispatch(&mut w);
         assert!(w.plans_error.is_some());
-        assert_eq!(w.plan_edit.as_ref().unwrap().name, changed.name);
+        assert_eq!(w.plan_editor.draft.as_ref().unwrap().name, changed.name);
         assert_eq!(w.plans.items[0].name, "Renamed");
         assert_eq!(w.completed.len(), 2);
         std::fs::remove_dir(&path).unwrap();
@@ -7344,7 +7441,7 @@ mod tests {
         std::fs::write(&snapshot, "keep").unwrap();
         let mut next = w.plans.clone();
         next.items.clear();
-        assert!(w.commit_plans(next, "Remove backup plan", &changed));
+        assert!(w.commit_plans(next, plan_editor::Action::Remove, &changed));
         settle_dispatch(&mut w);
         assert!(w.plans.items.is_empty());
         assert_eq!(std::fs::read_to_string(snapshot).unwrap(), "keep");

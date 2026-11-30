@@ -92,18 +92,134 @@ type JournalStore = Arc<dyn Fn(&mut Journal, &std::path::Path) -> anyhow::Result
 type PlanStore =
     Arc<dyn Fn(&mut crate::plans::Plans, &std::path::Path) -> anyhow::Result<()> + Send + Sync>;
 
+/// A response channel and the worker that owns it move together. Normal
+/// transitions retire workers without joining on the UI thread; Drop disconnects
+/// every channel before joining workers and releasing the journal lock.
+struct Pending<T> {
+    rx: Receiver<T>,
+    worker: thread::JoinHandle<()>,
+    #[cfg(test)]
+    keepalive: Option<mpsc::Sender<T>>,
+}
+impl<T> Pending<T> {
+    fn new(rx: Receiver<T>, worker: thread::JoinHandle<()>) -> Self {
+        Self {
+            rx,
+            worker,
+            #[cfg(test)]
+            keepalive: None,
+        }
+    }
+    fn try_recv(&self) -> Result<T, mpsc::TryRecvError> {
+        self.rx.try_recv()
+    }
+    fn disconnect(self) -> thread::JoinHandle<()> {
+        drop(self.rx);
+        #[cfg(test)]
+        drop(self.keepalive);
+        self.worker
+    }
+}
+#[derive(Default)]
+enum JobLifecycle {
+    #[default]
+    Idle,
+    Starting {
+        id: String,
+        pending: Pending<Message>,
+    },
+    Running {
+        id: String,
+        pending: Pending<Message>,
+    },
+    SavingResult {
+        id: String,
+        pending: Pending<Commit>,
+    },
+}
+impl JobLifecycle {
+    fn id(&self) -> Option<&str> {
+        match self {
+            Self::Idle => None,
+            Self::Starting { id, .. }
+            | Self::Running { id, .. }
+            | Self::SavingResult { id, .. } => Some(id),
+        }
+    }
+    fn starting(&self) -> bool {
+        matches!(self, Self::Starting { .. })
+    }
+    fn finishing(&self) -> bool {
+        matches!(self, Self::SavingResult { .. })
+    }
+    fn inbox(&self) -> Option<&Receiver<Message>> {
+        match self {
+            Self::Starting { pending, .. } | Self::Running { pending, .. } => Some(&pending.rx),
+            _ => None,
+        }
+    }
+    fn completion(&self) -> Option<&Pending<Commit>> {
+        match self {
+            Self::SavingResult { pending, .. } => Some(pending),
+            _ => None,
+        }
+    }
+    fn acknowledge_start(&mut self) {
+        if self.starting() {
+            let Self::Starting { id, pending } = std::mem::take(self) else {
+                unreachable!()
+            };
+            *self = Self::Running { id, pending };
+        }
+    }
+    fn disconnect(self) -> Option<thread::JoinHandle<()>> {
+        match self {
+            Self::Idle => None,
+            Self::Starting { pending, .. } | Self::Running { pending, .. } => {
+                Some(pending.disconnect())
+            }
+            Self::SavingResult { pending, .. } => Some(pending.disconnect()),
+        }
+    }
+}
+
+/// Queue edits have a rollback snapshot before mutation and retain it across
+/// batched writes. A saving state cannot exist without its worker and snapshot.
+#[derive(Default)]
+enum QueuePersistence {
+    #[default]
+    Idle,
+    Editing {
+        before: Journal,
+    },
+    Saving {
+        before: Journal,
+        dirty: bool,
+        pending: Pending<Result<Journal, String>>,
+    },
+}
+impl QueuePersistence {
+    fn before(&self) -> Option<&Journal> {
+        match self {
+            Self::Idle => None,
+            Self::Editing { before } | Self::Saving { before, .. } => Some(before),
+        }
+    }
+    fn pending(&self) -> Option<&Pending<Result<Journal, String>>> {
+        match self {
+            Self::Saving { pending, .. } => Some(pending),
+            _ => None,
+        }
+    }
+}
+
 pub struct Runtime {
     plan_store: PlanStore,
     journal_store: JournalStore,
-    starting: bool,
-    state_save: Option<Receiver<Result<Journal, String>>>,
-    state_worker: Option<thread::JoinHandle<()>>,
-    state_before: Option<Journal>,
-    state_dirty: bool,
+    queue_persistence: QueuePersistence,
     pending_review: Option<Review>,
     deferred_cancels: Vec<String>,
-    dispatching: Option<Receiver<DispatchCommit>>,
-    dispatch_worker: Option<thread::JoinHandle<()>>,
+    dispatching: Option<Pending<DispatchCommit>>,
     journal: Journal,
     source_monitor: crate::source_mounts::Monitor,
     plan_monitor: crate::plan_monitor::Monitor,
@@ -112,11 +228,8 @@ pub struct Runtime {
     path: PathBuf,
     blocked: bool,
     error: Option<String>,
-    running: Option<String>,
-    rx: Option<Receiver<Message>>,
-    worker: Option<thread::JoinHandle<()>>,
-    finishing: Option<Receiver<Commit>>,
-    commit_worker: Option<thread::JoinHandle<()>>,
+    lifecycle: JobLifecycle,
+    retired: Vec<thread::JoinHandle<()>>,
     cancel: Arc<AtomicBool>,
     _lock: Option<std::fs::File>,
     execution: Execution,
@@ -176,7 +289,7 @@ pub enum StopOutcome {
 impl Runtime {
     /// Refresh watched inputs and adopt completions once per lifecycle iteration.
     pub fn tick(&mut self, plans: &[crate::plans::Plan]) -> Vec<Event> {
-        let observe = plans.iter().any(|p| p.conditions.observed())
+        let observe = plans.iter().any(|p| p.enabled && p.conditions.observed())
             || self.journal.jobs.iter().any(|j| {
                 j.automatic
                     && j.state.unfinished()
@@ -187,6 +300,7 @@ impl Runtime {
         self.watch_sources(
             plans
                 .iter()
+                .filter(|p| p.enabled)
                 .flat_map(|p| {
                     p.guarded_sources()
                         .into_iter()
@@ -260,23 +374,15 @@ impl Runtime {
             journal,
             plan_store: Arc::new(crate::plans::Plans::save),
             journal_store: Arc::new(Journal::save),
-            starting: false,
-            state_save: None,
-            state_worker: None,
-            state_before: None,
-            state_dirty: false,
+            lifecycle: JobLifecycle::Idle,
+            retired: Vec::new(),
+            queue_persistence: QueuePersistence::Idle,
             pending_review: None,
             deferred_cancels: Vec::new(),
             dispatching: None,
-            dispatch_worker: None,
             path,
             blocked,
             error,
-            running: None,
-            rx: None,
-            worker: None,
-            finishing: None,
-            commit_worker: None,
             cancel: Arc::new(AtomicBool::new(false)),
             _lock: lock,
             execution: Execution::default(),
@@ -285,6 +391,9 @@ impl Runtime {
     }
     pub fn watch_plans(&mut self, plans: &[crate::plans::Plan]) {
         self.plan_monitor.watch(plans);
+    }
+    pub fn plan_password_file_exists(&self, plan: &crate::plans::Plan) -> Option<bool> {
+        self.plan_monitor.password_file_exists(plan)
     }
     pub fn plan_status(&self, plan: &crate::plans::Plan) -> crate::plan_monitor::Status<'_> {
         self.plan_monitor.status(plan)
@@ -296,13 +405,13 @@ impl Runtime {
         self.blocked
     }
     pub fn running(&self) -> bool {
-        self.running.is_some()
+        self.lifecycle.id().is_some()
             || self.dispatch_pending()
             || self.state_pending()
             || !self.deferred_cancels.is_empty()
     }
     pub fn state_pending(&self) -> bool {
-        self.state_save.is_some()
+        self.queue_persistence.pending().is_some()
     }
     pub fn review_pending(&self, id: &str) -> bool {
         self.pending_review
@@ -317,7 +426,7 @@ impl Runtime {
                     .jobs
                     .iter()
                     .any(|job| job.id == id && job.state == State::Cancelled)
-                && self.state_before.as_ref().is_some_and(|before| {
+                && self.queue_persistence.before().is_some_and(|before| {
                     before
                         .jobs
                         .iter()
@@ -341,7 +450,7 @@ impl Runtime {
         self.cancel.store(true, Ordering::Relaxed);
     }
     pub fn cancel(&mut self, id: &str) {
-        if self.running.as_deref() == Some(id) {
+        if self.lifecycle.id() == Some(id) {
             self.request_cancel();
             return;
         }
@@ -356,7 +465,7 @@ impl Runtime {
         else {
             return;
         };
-        if self.finishing.is_some() || self.starting || self.dispatch_pending() {
+        if self.lifecycle.finishing() || self.lifecycle.starting() || self.dispatch_pending() {
             if !self.deferred_cancels.iter().any(|saved| saved == id) {
                 self.deferred_cancels.push(id.into());
             }
@@ -370,7 +479,7 @@ impl Runtime {
         self.persist_state();
     }
     fn apply_deferred_cancellations(&mut self) {
-        if self.starting || self.finishing.is_some() || self.dispatch_pending() {
+        if self.lifecycle.starting() || self.lifecycle.finishing() || self.dispatch_pending() {
             return;
         }
         for id in std::mem::take(&mut self.deferred_cancels) {
@@ -410,7 +519,7 @@ impl Runtime {
         if self.state_pending() {
             return true;
         }
-        if self.running.is_none() {
+        if self.lifecycle.id().is_none() {
             let Some(permit) = self.execution.acquire(self.cancel.clone(), shutdown) else {
                 self.error = Some(
                     "Wait for the current operation to finish before changing the queue.".into(),
@@ -419,16 +528,22 @@ impl Runtime {
             };
             self.permit = Some(permit);
         }
-        self.state_before = Some(self.journal.clone());
+        self.queue_persistence = QueuePersistence::Editing {
+            before: self.journal.clone(),
+        };
         true
     }
     fn persist_state(&mut self) {
-        if self.state_pending() {
+        if let QueuePersistence::Saving { dirty, .. } = &mut self.queue_persistence {
             // More clicks may arrive while fsync is in progress. Keep their
             // order in the live projection and flush it before permitting launch.
-            self.state_dirty = true;
+            *dirty = true;
             return;
         }
+        let QueuePersistence::Editing { before } = std::mem::take(&mut self.queue_persistence)
+        else {
+            unreachable!("Queue writes require a rollback snapshot before mutation");
+        };
         let mut journal = self.journal.clone();
         if let Some(review) = &self.pending_review {
             review.apply(&mut journal);
@@ -436,16 +551,19 @@ impl Runtime {
         let path = self.path.clone();
         let store = self.journal_store.clone();
         let (tx, rx) = mpsc::channel();
-        self.state_save = Some(rx);
-        self.state_dirty = false;
-        self.state_worker = Some(thread::spawn(move || {
+        let worker = thread::spawn(move || {
             let result = store(&mut journal, &path).map(|()| journal)
                 .map_err(|error| format!("Cannot save job journal: {error:#}. Job state changes were not saved; new jobs are stopped."));
             let _ = tx.send(result);
-        }));
+        });
+        self.queue_persistence = QueuePersistence::Saving {
+            before,
+            dirty: false,
+            pending: Pending::new(rx, worker),
+        };
     }
     fn state_save_failed(&mut self, error: String) -> Vec<Event> {
-        if let Some(mut before) = self.state_before.take() {
+        if let Some(mut before) = self.clear_queue_persistence() {
             for mut job in self
                 .journal
                 .jobs
@@ -460,10 +578,9 @@ impl Runtime {
             }
             self.journal = before;
         }
-        self.state_dirty = false;
         self.pending_review = None;
         self.blocked = true;
-        if self.running.is_none() {
+        if self.lifecycle.id().is_none() {
             // A failed preflight save can restore a durable Running record even
             // though its command worker has already stopped before storage work.
             for job in self
@@ -476,7 +593,7 @@ impl Runtime {
                 job.detail = "Storage work was not started, but its waiting state could not be saved. Restart to review interrupted work.".into();
             }
         }
-        if self.running.is_none() {
+        if self.lifecycle.id().is_none() {
             self.permit = None;
         }
         self.error = Some(error.clone());
@@ -501,7 +618,7 @@ impl Runtime {
             self.error = Some("Recovery history cannot be applied. Compare the recovered files again to review a new plan.".into());
             return false;
         }
-        if self.starting || self.finishing.is_some() || self.dispatch_pending() {
+        if self.lifecycle.starting() || self.lifecycle.finishing() || self.dispatch_pending() {
             self.error = Some("A job is saving its state. Retry when saving has finished.".into());
             return false;
         }
@@ -525,7 +642,7 @@ impl Runtime {
         mut plans: crate::plans::Plans,
         plans_path: PathBuf,
     ) -> bool {
-        if self.blocked || self.running() || self.finishing.is_some() {
+        if self.blocked || self.running() || self.lifecycle.finishing() {
             return false;
         }
         let Some(permit) = self.execution.acquire(self.cancel.clone(), false) else {
@@ -537,9 +654,8 @@ impl Runtime {
         let store = self.journal_store.clone();
         let plan_store = self.plan_store.clone();
         let (tx, rx) = mpsc::channel();
-        self.dispatching = Some(rx);
         self.permit = Some(permit);
-        self.dispatch_worker = Some(thread::spawn(move || {
+        let worker = thread::spawn(move || {
             // The ordering is a recovery contract: never advance the schedule
             // unless an interrupted job can be discovered after a crash.
             let result = match store(&mut journal, &path) {
@@ -566,13 +682,14 @@ impl Runtime {
                 },
             };
             let _ = tx.send(result);
-        }));
+        });
+        self.dispatching = Some(Pending::new(rx, worker));
         true
     }
 
     /// Accepted edits stay invisible until the durable save completes.
     pub fn edit_plans(&mut self, mut plans: crate::plans::Plans, entry: history::Entry) -> bool {
-        if self.blocked || self.running() || self.finishing.is_some() {
+        if self.blocked || self.running() || self.lifecycle.finishing() {
             return false;
         }
         let Some(permit) = self.execution.acquire(self.cancel.clone(), false) else {
@@ -582,9 +699,8 @@ impl Runtime {
         let history_path = self.path.with_file_name("history.jsonl");
         let store = self.plan_store.clone();
         let (tx, rx) = mpsc::channel();
-        self.dispatching = Some(rx);
         self.permit = Some(permit);
-        self.dispatch_worker = Some(thread::spawn(move || {
+        let worker = thread::spawn(move || {
             let result = match (|| -> anyhow::Result<()> {
                 let previous = crate::plans::Plans::load(&path)?;
                 for plan in &plans.items {
@@ -612,7 +728,8 @@ impl Runtime {
                 }
             };
             let _ = tx.send(result);
-        }));
+        });
+        self.dispatching = Some(Pending::new(rx, worker));
         true
     }
 
@@ -632,7 +749,7 @@ impl Runtime {
     }
     pub fn confirm_restore(&mut self, id: &str, profile: &Profile) -> bool {
         // A pending completion owns a journal snapshot. Do not race its commit.
-        if self.active() || self.finishing.is_some() || self.blocked {
+        if self.active() || self.lifecycle.finishing() || self.blocked {
             return false;
         }
         let Some(index) = self.journal.jobs.iter().position(|j| {
@@ -660,8 +777,8 @@ impl Runtime {
     }
 
     pub fn acknowledge_recovery(&mut self, id: &str) {
-        if self.starting
-            || self.finishing.is_some()
+        if self.lifecycle.starting()
+            || self.lifecycle.finishing()
             || self.dispatch_pending()
             || self.state_pending()
             || self.blocked
@@ -699,8 +816,7 @@ impl Runtime {
         } else {
             detail
         };
-        self.running = None;
-        self.rx = None;
+        self.clear_job();
         self.persist_state();
     }
     pub fn watch_sources(&mut self, mut guards: Vec<crate::source_mounts::Guard>) {
@@ -798,14 +914,12 @@ impl Runtime {
         let mut journal = self.journal.clone();
         let path = self.path.clone();
         let store = self.journal_store.clone();
-        self.starting = true;
         self.journal.jobs[index].detail = "Saving operation before starting…".into();
         self.permit = Some(permit);
-        self.running = Some(job.id.clone());
+        let running_id = job.id.clone();
         self.cancel.store(false, Ordering::Relaxed);
         let cancel = self.cancel.clone();
         let (tx, rx) = mpsc::sync_channel(128);
-        self.rx = Some(rx);
         let wake = Arc::new(wake);
         let credentials = credentials.clone();
         let access = job.task.needs_password().then(|| {
@@ -818,7 +932,7 @@ impl Runtime {
         });
         let network_probe = self.network_monitor.probe();
         let unattended = crate::worker::active();
-        self.worker = Some(thread::spawn(move || {
+        let worker = thread::spawn(move || {
             // Admission remains held while this worker performs the durable
             // write. No credential lookup or storage command may precede it.
             if let Err(error) = store(&mut journal, &path) {
@@ -928,60 +1042,102 @@ impl Runtime {
             };
             let _ = tx.send(message);
             wake();
-        }));
+        });
+        self.lifecycle = JobLifecycle::Starting {
+            id: running_id,
+            pending: Pending::new(rx, worker),
+        };
+    }
+    fn clear_job(&mut self) {
+        if let Some(worker) = std::mem::take(&mut self.lifecycle).disconnect() {
+            self.retired.push(worker);
+        }
+    }
+    fn clear_queue_persistence(&mut self) -> Option<Journal> {
+        match std::mem::take(&mut self.queue_persistence) {
+            QueuePersistence::Idle => None,
+            QueuePersistence::Editing { before } => Some(before),
+            QueuePersistence::Saving {
+                before, pending, ..
+            } => {
+                self.retired.push(pending.disconnect());
+                Some(before)
+            }
+        }
+    }
+    fn clear_dispatch(&mut self) {
+        if let Some(pending) = self.dispatching.take() {
+            self.retired.push(pending.disconnect());
+        }
+    }
+    fn reap_workers(&mut self) {
+        let mut index = 0;
+        while index < self.retired.len() {
+            if self.retired[index].is_finished() {
+                let _ = self.retired.swap_remove(index).join();
+            } else {
+                index += 1;
+            }
+        }
     }
     pub fn poll(&mut self) -> Vec<Event> {
+        self.reap_workers();
         self.source_monitor.poll();
         self.plan_monitor.poll();
         self.network_monitor.poll();
         self.apply_deferred_cancellations();
-        if let Some(rx) = &self.state_save {
-            match rx.try_recv() {
-                Ok(result) => {
-                    self.state_save = None;
-                    match result {
-                        Ok(journal) if self.state_dirty => {
-                            // Apply retention from the completed save without
-                            // discarding queue actions received during that save.
-                            if let Some(before) = &self.state_before {
-                                let retained: std::collections::HashSet<_> =
-                                    journal.jobs.iter().map(|job| job.id.as_str()).collect();
-                                let removed: std::collections::HashSet<_> = before
-                                    .jobs
-                                    .iter()
-                                    .filter(|job| !retained.contains(job.id.as_str()))
-                                    .map(|job| job.id.as_str())
-                                    .collect();
-                                self.journal
-                                    .jobs
-                                    .retain(|job| !removed.contains(job.id.as_str()));
-                            }
-                            self.state_before = Some(journal);
-                            self.persist_state();
-                            return vec![];
-                        }
-                        Ok(journal) => {
-                            self.journal = journal;
-                            self.state_before = None;
-                            self.pending_review = None;
-                            if self.running.is_none() {
-                                self.permit = None;
-                            }
-                        }
-                        Err(error) => return self.state_save_failed(error),
+        if let Some(pending) = self.queue_persistence.pending() {
+            let result = match pending.try_recv() {
+                Err(mpsc::TryRecvError::Empty) => return vec![],
+                Ok(result) => result,
+                Err(mpsc::TryRecvError::Disconnected) => Err("Job state persistence stopped unexpectedly. Jobs are blocked; restart to review interrupted work.".into()),
+            };
+            let QueuePersistence::Saving {
+                before,
+                dirty,
+                pending,
+            } = std::mem::take(&mut self.queue_persistence)
+            else {
+                unreachable!()
+            };
+            self.retired.push(pending.disconnect());
+            match result {
+                Ok(journal) if dirty => {
+                    // Retention from the acknowledged save cannot discard newer
+                    // requests from the live projection. Roll back to this latest
+                    // durable snapshot if the follow-up batch fails.
+                    let retained: std::collections::HashSet<_> =
+                        journal.jobs.iter().map(|job| job.id.as_str()).collect();
+                    let removed: std::collections::HashSet<_> = before
+                        .jobs
+                        .iter()
+                        .filter(|job| !retained.contains(job.id.as_str()))
+                        .map(|job| job.id.as_str())
+                        .collect();
+                    self.journal
+                        .jobs
+                        .retain(|job| !removed.contains(job.id.as_str()));
+                    self.queue_persistence = QueuePersistence::Editing { before: journal };
+                    self.persist_state();
+                    return vec![];
+                }
+                Ok(journal) => {
+                    self.journal = journal;
+                    self.pending_review = None;
+                    if self.lifecycle.id().is_none() {
+                        self.permit = None;
                     }
                 }
-                Err(mpsc::TryRecvError::Empty) => return vec![],
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    self.state_save = None;
-                    return self.state_save_failed("Job state persistence stopped unexpectedly. Jobs are blocked; restart to review interrupted work.".into());
+                Err(error) => {
+                    self.queue_persistence = QueuePersistence::Editing { before };
+                    return self.state_save_failed(error);
                 }
             }
         }
         if let Some(rx) = &self.dispatching {
             match rx.try_recv() {
                 Ok(commit) => {
-                    self.dispatching = None;
+                    self.clear_dispatch();
                     self.permit = None;
                     match commit {
                         DispatchCommit::Edited(result) => {
@@ -1015,20 +1171,19 @@ impl Runtime {
                 }
                 Err(mpsc::TryRecvError::Empty) => return vec![],
                 Err(mpsc::TryRecvError::Disconnected) => {
-                    self.dispatching = None;
+                    self.clear_dispatch();
                     self.permit = None;
                     self.blocked = true;
                     return vec![Event::Warning("Plan persistence stopped unexpectedly. Jobs are blocked; restart to review interrupted work.".into())];
                 }
             }
         }
-        if let Some(rx) = &self.finishing {
+        if let Some(rx) = self.lifecycle.completion() {
             match rx.try_recv() {
                 Ok(commit) => {
-                    self.finishing = None;
+                    self.clear_job();
                     self.journal = commit.journal;
                     self.blocked |= !commit.persisted;
-                    self.running = None;
                     self.permit = None;
                     self.apply_deferred_cancellations();
                     let mut events: Vec<_> =
@@ -1043,22 +1198,21 @@ impl Runtime {
                 }
                 Err(mpsc::TryRecvError::Empty) => return Vec::new(),
                 Err(mpsc::TryRecvError::Disconnected) => {
-                    self.finishing = None;
+                    self.clear_job();
                     self.blocked = true;
-                    self.running = None;
                     self.permit = None;
                     return vec![Event::Warning("The persistence worker stopped. Jobs are blocked; restart to review interrupted work.".into())];
                 }
             }
         }
         let mut messages = Vec::new();
-        if let Some(rx) = &self.rx {
+        if let Some(rx) = self.lifecycle.inbox() {
             for _ in 0..128 {
                 match rx.try_recv() {
                     Ok(message) => messages.push(message),
                     Err(mpsc::TryRecvError::Empty) => break,
                     Err(mpsc::TryRecvError::Disconnected) => {
-                        if self.running.is_some()
+                        if self.lifecycle.id().is_some()
                             && !messages.iter().any(|m| {
                                 matches!(
                                     m,
@@ -1073,7 +1227,7 @@ impl Runtime {
                             })
                         {
                             let reason = "The job worker stopped unexpectedly. Inspect partial output before trying again.".to_string();
-                            if self.starting
+                            if self.lifecycle.starting()
                                 && !messages
                                     .iter()
                                     .any(|message| matches!(message, Message::StartSaved(_)))
@@ -1094,7 +1248,7 @@ impl Runtime {
                 .journal
                 .jobs
                 .iter()
-                .position(|j| Some(&j.id) == self.running.as_ref())
+                .position(|j| Some(j.id.as_str()) == self.lifecycle.id())
             else {
                 continue;
             };
@@ -1103,16 +1257,14 @@ impl Runtime {
                     // No journal mutation was admitted while this snapshot was
                     // in flight. Adopt retention changes before later updates.
                     self.journal = journal;
-                    self.starting = false;
+                    self.lifecycle.acknowledge_start();
                 }
                 Message::StartFailed(reason) => {
-                    self.starting = false;
                     self.blocked = true;
                     self.journal.jobs[index].state = State::Interrupted;
                     self.journal.jobs[index].detail = reason.clone();
-                    self.running = None;
+                    self.clear_job();
                     self.permit = None;
-                    self.rx = None;
                     events.push(Event::Warning(reason));
                 }
                 Message::CredentialWarning(error) => events.push(Event::Warning(error)),
@@ -1157,7 +1309,9 @@ impl Runtime {
                         Ok(output) => {
                             job.state = State::Succeeded;
                             match &output {
-                                Output::Completed(detail) => job.detail = detail.clone(),
+                                Output::Completed(detail) => {
+                                    job.detail = jobs::bounded_detail(detail)
+                                }
                                 Output::Comparison(result) => {
                                     job.detail = format!(
                                         "Comparison complete: {} added, {} removed, {} changed entries. Detailed paths remain in memory; reopen What changed between backups to compare again after restart.",
@@ -1178,14 +1332,15 @@ impl Runtime {
                             } else {
                                 State::Failed
                             };
-                            job.detail = error.clone();
+                            job.detail = jobs::bounded_detail(&error);
                             if job.state != State::Cancelled
                                 || !matches!(job.task, Task::List { .. })
                             {
                                 events.push(Event::Warning(format!(
-                                    "{} / {}: {error}",
+                                    "{} / {}: {}",
                                     job.provider_name,
-                                    job.task.label()
+                                    job.task.label(),
+                                    job.detail
                                 )));
                             }
                             None
@@ -1214,9 +1369,7 @@ impl Runtime {
                     self.journal.jobs[index].detail = "Saving operation result…".into();
                     let path = self.path.clone();
                     let (tx, rx) = mpsc::channel();
-                    self.finishing = Some(rx);
-                    self.rx = None;
-                    self.commit_worker = Some(thread::spawn(move || {
+                    let worker = thread::spawn(move || {
                         let mut warnings = Vec::new();
                         let persisted = match journal.save(&path) {
                             Ok(()) => true,
@@ -1243,7 +1396,17 @@ impl Runtime {
                             persisted,
                             warnings,
                         });
-                    }));
+                    });
+                    let id = self
+                        .lifecycle
+                        .id()
+                        .expect("Completion belongs to a running job")
+                        .to_owned();
+                    self.clear_job();
+                    self.lifecycle = JobLifecycle::SavingResult {
+                        id,
+                        pending: Pending::new(rx, worker),
+                    };
                 }
             }
         }
@@ -1254,7 +1417,13 @@ impl Runtime {
     }
     #[cfg(test)]
     pub fn test_receive(&mut self, rx: Receiver<Message>) {
-        self.rx = Some(rx);
+        match &mut self.lifecycle {
+            JobLifecycle::Starting { pending, .. } | JobLifecycle::Running { pending, .. } => {
+                pending.rx = rx;
+                pending.keepalive = None;
+            }
+            _ => panic!("A fixture job must be active before assigning its inbox"),
+        }
     }
     #[cfg(test)]
     pub fn save_fixture(&mut self) -> bool {
@@ -1286,7 +1455,13 @@ impl Runtime {
     }
     #[cfg(test)]
     pub fn test_running(&mut self, running: Option<String>) {
-        self.running = running;
+        self.clear_job();
+        if let Some(id) = running {
+            let (tx, rx) = mpsc::channel();
+            let mut pending = Pending::new(rx, thread::spawn(|| {}));
+            pending.keepalive = Some(tx);
+            self.lifecycle = JobLifecycle::Running { id, pending };
+        }
     }
     #[cfg(test)]
     pub fn test_unblock(&mut self) {
@@ -1294,7 +1469,7 @@ impl Runtime {
     }
     #[cfg(test)]
     pub fn test_receiver(&self) -> Option<&Receiver<Message>> {
-        self.rx.as_ref()
+        self.lifecycle.inbox()
     }
     #[cfg(test)]
     pub fn test_cancelled(&self) -> bool {
@@ -1302,7 +1477,7 @@ impl Runtime {
     }
     #[cfg(test)]
     pub fn running_id(&self) -> Option<&str> {
-        self.running.as_deref()
+        self.lifecycle.id()
     }
 }
 impl Drop for Runtime {
@@ -1310,20 +1485,10 @@ impl Drop for Runtime {
         self.request_cancel();
         // Disconnect bounded channels before joining: an abandoned UI must not
         // leave its worker blocked while holding storage ownership.
-        self.rx.take();
-        self.finishing.take();
-        self.dispatching.take();
-        self.state_save.take();
-        if let Some(worker) = self.state_worker.take() {
-            let _ = worker.join();
-        }
-        if let Some(worker) = self.dispatch_worker.take() {
-            let _ = worker.join();
-        }
-        if let Some(worker) = self.commit_worker.take() {
-            let _ = worker.join();
-        }
-        if let Some(worker) = self.worker.take() {
+        self.clear_job();
+        self.clear_dispatch();
+        self.clear_queue_persistence();
+        for worker in self.retired.drain(..) {
             let _ = worker.join();
         }
         if let Some(lock) = &self._lock {
@@ -1340,6 +1505,102 @@ impl Drop for Runtime {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn disconnected_job_worker_has_distinct_start_and_running_outcomes() {
+        use std::time::{Duration, Instant};
+        for starting in [true, false] {
+            let root = tempfile::tempdir().unwrap();
+            let mut runtime = Runtime::new(root.path().join("jobs.json"));
+            let profile = queue_profile(root.path());
+            assert!(runtime.enqueue_fixture(&profile, Task::Snapshots, false));
+            let id = runtime.jobs()[0].id.clone();
+            runtime.journal.jobs[0].state = State::Running;
+            runtime.permit = runtime.execution.acquire(runtime.cancel.clone(), false);
+            let (tx, rx) = mpsc::channel();
+            let pending = Pending::new(rx, thread::spawn(move || drop(tx)));
+            runtime.lifecycle = if starting {
+                JobLifecycle::Starting { id, pending }
+            } else {
+                JobLifecycle::Running { id, pending }
+            };
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while runtime.running() {
+                runtime.poll();
+                assert!(Instant::now() < deadline);
+                thread::sleep(Duration::from_millis(1));
+            }
+            assert!(matches!(runtime.lifecycle, JobLifecycle::Idle));
+            assert_eq!(runtime.blocked(), starting);
+            assert_eq!(
+                runtime.jobs()[0].state,
+                if starting {
+                    State::Interrupted
+                } else {
+                    State::Failed
+                }
+            );
+            assert!(
+                runtime
+                    .execution
+                    .acquire(Arc::new(AtomicBool::new(false)), false)
+                    .is_some()
+            );
+        }
+    }
+    #[test]
+    fn disconnected_queue_writer_rolls_back_without_losing_unsaved_intent() {
+        use std::time::{Duration, Instant};
+        let root = tempfile::tempdir().unwrap();
+        let mut runtime = Runtime::new(root.path().join("jobs.json"));
+        runtime.journal_store = Arc::new(|_, _| panic!("synthetic writer failure"));
+        assert!(runtime.enqueue_source(&queue_profile(root.path()), Task::Snapshots, false));
+        assert!(matches!(
+            runtime.queue_persistence,
+            QueuePersistence::Saving { .. }
+        ));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while runtime.state_pending() {
+            runtime.poll();
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(matches!(runtime.queue_persistence, QueuePersistence::Idle));
+        assert!(runtime.blocked());
+        assert_eq!(runtime.jobs()[0].state, State::Interrupted);
+        assert!(runtime.jobs()[0].detail.contains("not started"));
+    }
+    #[test]
+    fn dropping_runtime_disconnects_bounded_job_inbox_before_joining_worker() {
+        use std::time::Duration;
+        let root = tempfile::tempdir().unwrap();
+        let mut runtime = Runtime::new(root.path().join("jobs.json"));
+        let (tx, rx) = mpsc::sync_channel(1);
+        let (started_tx, started_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            tx.send(Message::Update(Update::Log("first".into())))
+                .unwrap();
+            started_tx.send(()).unwrap();
+            while tx
+                .send(Message::Update(Update::Log("blocked producer".into())))
+                .is_ok()
+            {}
+            done_tx.send(()).unwrap();
+        });
+        runtime.lifecycle = JobLifecycle::Running {
+            id: "fixture".into(),
+            pending: Pending::new(rx, worker),
+        };
+        started_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        let (dropped_tx, dropped_rx) = mpsc::channel();
+        let owner = thread::spawn(move || {
+            drop(runtime);
+            dropped_tx.send(()).unwrap();
+        });
+        dropped_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        done_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        owner.join().unwrap();
+    }
     use crate::credentials::{Credentials, Retention};
     #[test]
     fn automatic_laptop_hold_does_not_block_an_explicit_manual_run() {
@@ -1765,10 +2026,10 @@ mod tests {
             false
         ));
         runtime.journal.jobs[0].state = State::Running;
-        runtime.running = Some(runtime.jobs()[0].id.clone());
+        runtime.test_running(Some(runtime.jobs()[0].id.clone()));
         runtime.permit = runtime.execution.acquire(runtime.cancel.clone(), false);
         let (tx, rx) = mpsc::channel();
-        runtime.rx = Some(rx);
+        runtime.test_receive(rx);
         assert!(runtime.enqueue_source(&profile, Task::Snapshots, false));
         tx.send(Message::Done(Ok(Output::Completed(
             "fixture finished".into(),
@@ -2054,7 +2315,7 @@ mod tests {
                     runtime.journal.jobs[0].state = State::Running;
                     runtime.journal.jobs[0].started = Some(1);
                     assert!(runtime.save_fixture());
-                    runtime.running = Some(runtime.jobs()[0].id.clone());
+                    runtime.test_running(Some(runtime.jobs()[0].id.clone()));
                     runtime.permit = runtime.execution.acquire(runtime.cancel.clone(), false);
                     if cancelled {
                         runtime.request_cancel();
@@ -2070,7 +2331,7 @@ mod tests {
                         journal.save(path)
                     });
                     let (tx, rx) = mpsc::channel();
-                    runtime.rx = Some(rx);
+                    runtime.test_receive(rx);
                     tx.send(match reason {
                         0 => Message::NetworkOffline,
                         1 => Message::SourceUnavailable("fixture drive disconnected".into()),
@@ -2248,10 +2509,10 @@ mod tests {
             },
             false
         ));
-        runtime.running = Some(runtime.jobs()[0].id.clone());
+        runtime.test_running(Some(runtime.jobs()[0].id.clone()));
         runtime.journal.jobs[0].state = State::Running;
         let (tx, rx) = mpsc::channel();
-        runtime.rx = Some(rx);
+        runtime.test_receive(rx);
         tx.send(Message::CloudLocked).unwrap();
         drop(tx);
         let events = runtime.poll();
@@ -2294,11 +2555,11 @@ mod tests {
             },
             true,
         );
-        runtime.running = Some(runtime.jobs()[0].id.clone());
+        runtime.test_running(Some(runtime.jobs()[0].id.clone()));
         runtime.journal.jobs[0].state = State::Running;
         runtime.request_cancel();
         let (tx, rx) = mpsc::channel();
-        runtime.rx = Some(rx);
+        runtime.test_receive(rx);
         tx.send(Message::NetworkOffline).unwrap();
         drop(tx);
         runtime.poll();
@@ -2337,10 +2598,10 @@ mod tests {
             },
             true,
         );
-        runtime.running = Some(runtime.jobs()[0].id.clone());
+        runtime.test_running(Some(runtime.jobs()[0].id.clone()));
         runtime.journal.jobs[0].state = State::Running;
         let (tx, rx) = mpsc::channel();
-        runtime.rx = Some(rx);
+        runtime.test_receive(rx);
         tx.send(Message::SourceUnavailable(
             "Expected drive disconnected".into(),
         ))
@@ -2356,6 +2617,55 @@ mod tests {
         assert!(
             matches!(&saved.jobs[0].task, Task::Backup { source_mounts: Some(guards), .. } if guards == &[guard])
         );
+    }
+    #[test]
+    fn oversized_error_persists_completion_and_admits_the_next_job() {
+        use std::time::{Duration, Instant};
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("jobs.json");
+        let mut runtime = Runtime::new(path.clone());
+        let profile = queue_profile(d.path());
+        assert!(runtime.enqueue_fixture(
+            &profile,
+            Task::Mkdir {
+                path: "fixture".into()
+            },
+            false
+        ));
+        let id = runtime.jobs()[0].id.clone();
+        runtime.test_running(Some(id.clone()));
+        runtime.journal.jobs[0].state = State::Running;
+        runtime.permit = runtime.execution.acquire(runtime.cancel.clone(), false);
+        let (tx, rx) = mpsc::channel();
+        runtime.test_receive(rx);
+        tx.send(Message::Done(Err(format!(
+            "initial failure:{}:final tool error",
+            "x".repeat(17 * 1024 * 1024)
+        ))))
+        .unwrap();
+        drop(tx);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut finished = false;
+        while !finished {
+            for event in runtime.poll() {
+                if let Event::Finished { job, persisted, .. } = event {
+                    assert_eq!(job.id, id);
+                    assert_eq!(job.state, State::Failed);
+                    assert!(persisted);
+                    assert!(job.detail.starts_with("initial failure:"));
+                    assert!(job.detail.ends_with(":final tool error"));
+                    assert!(job.detail.contains("Diagnostic shortened"));
+                    finished = true;
+                }
+            }
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(!runtime.blocked());
+        assert!(!runtime.running());
+        assert_eq!(Journal::load(&path).unwrap().jobs[0].state, State::Failed);
+        assert!(runtime.enqueue_fixture(&profile, Task::Snapshots, false));
+        assert_eq!(runtime.jobs().len(), 2);
     }
     #[test]
     fn completion_persistence_does_not_block_poll_or_release_admission_early() {
@@ -2384,12 +2694,12 @@ mod tests {
         assert!(runtime.enqueue_fixture(&profile, Task::Snapshots, false));
         let queued = runtime.jobs()[1].id.clone();
         let id = runtime.jobs()[0].id.clone();
-        runtime.running = Some(id);
+        runtime.test_running(Some(id));
         runtime.permit = runtime.execution.acquire(runtime.cancel.clone(), false);
         let lock = std::fs::File::create(d.path().join("history.history-lock")).unwrap();
         assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) }, 0);
         let (tx, rx) = mpsc::channel();
-        runtime.rx = Some(rx);
+        runtime.test_receive(rx);
         tx.send(Message::Done(Ok(Output::Completed(
             "fixture complete".into(),
         ))))
@@ -2491,8 +2801,8 @@ mod tests {
             if fail_completion {
                 // Wait for start persistence without consuming completion.
                 let Message::StartSaved(journal) = runtime
-                    .rx
-                    .as_ref()
+                    .lifecycle
+                    .inbox()
                     .unwrap()
                     .recv_timeout(std::time::Duration::from_secs(5))
                     .unwrap()
@@ -2500,7 +2810,7 @@ mod tests {
                     panic!("Storage worker must report durable start before operation output");
                 };
                 runtime.journal = journal;
-                runtime.starting = false;
+                runtime.lifecycle.acknowledge_start();
                 std::fs::remove_file(&path).unwrap();
                 std::fs::create_dir(&path).unwrap();
             }

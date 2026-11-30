@@ -64,6 +64,22 @@ unavailable. Linux handles your NAS login; Vaultbox asks for the backup encrypti
 password. Available in version 0.3.4 and newer.
 See the [NAS guide](docs/USER_GUIDE.md#nas-and-network-backup-shares).
 
+## Changes in the 0.3.5 source
+
+The published downloads above remain version **0.3.4**. Version 0.3.5 is being prepared; these source changes are not included in those
+existing packages:
+
+- Selected source symlinks are rejected before backup, with an explicit target-folder
+  review in the plan editor. See [source checks](docs/USER_GUIDE.md#backup-source-preflight).
+- Imported rclone SFTP connections use the same host-verification policy for
+  diagnostics and execution, including supported wrapper and environment settings.
+- Plan reloads and recurring filesystem checks run in the background, with bounded,
+  independent observations so a slow source does not block unrelated checks while
+  capacity remains available.
+- Saved diagnostics and completed job history have size limits that preserve
+  unfinished work and recovery records. Runtime and plan-editor state ownership
+  is clearer, with regression tests for failure and shutdown transitions.
+
 ## Screenshots
 
 Actual Vaultbox interface with fictional demo data and simulated offline provider

@@ -8,6 +8,52 @@ use std::{
 };
 use vaultbox::Config;
 
+const JOURNAL_LIMIT: usize = 16 * 1024 * 1024;
+const DETAIL_LIMIT: usize = 32 * 1024;
+const DETAIL_OMISSION: &str =
+    "\n[Diagnostic shortened for saved history; beginning and end retained.]\n";
+const JOURNAL_CAPACITY_ERROR: &str = "Job journal cannot fit within its size limit without removing protected jobs or recovery records. Existing history was preserved. Finish or cancel queued work and review pending recovery records before retrying; do not delete the journal to bypass recovery checks.";
+
+/// Bound diagnostic text, not executable intent or recovery metadata. UTF-8
+/// boundaries and both the initial context and final tool error are preserved.
+pub(crate) fn bounded_detail(text: &str) -> String {
+    if text.len() <= DETAIL_LIMIT {
+        return text.to_owned();
+    }
+    let budget = DETAIL_LIMIT - DETAIL_OMISSION.len();
+    let mut head = budget / 2;
+    while !text.is_char_boundary(head) {
+        head -= 1;
+    }
+    let mut tail = text.len() - (budget - head);
+    while !text.is_char_boundary(tail) {
+        tail += 1;
+    }
+    format!("{}{}{}", &text[..head], DETAIL_OMISSION, &text[tail..])
+}
+
+// Count exactly what the compact serializer writes, including JSON escaping,
+// without allocating an additional copy of potentially large recovery metadata.
+fn serialized_size(value: &impl Serialize) -> Result<usize> {
+    #[derive(Default)]
+    struct Counter(usize);
+    impl Write for Counter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 = self
+                .0
+                .checked_add(bytes.len())
+                .ok_or_else(|| std::io::Error::other("Serialized journal size overflow"))?;
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut counter = Counter::default();
+    serde_json::to_writer(&mut counter, value)?;
+    Ok(counter.0)
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Task {
@@ -366,7 +412,7 @@ impl Journal {
         let mut journal = match fs::read_to_string(path) {
             Ok(text) => {
                 ensure!(
-                    text.len() < 16 * 1024 * 1024,
+                    text.len() < JOURNAL_LIMIT,
                     "Job journal exceeds its size limit"
                 );
                 let j: Self = serde_json::from_str(&text)
@@ -393,23 +439,29 @@ impl Journal {
             // Restarted jobs are never executable approvals. Legacy compact
             // apply records are normalized here as well as full old manifests.
             job.task = job.task.clone().into_history();
+            job.detail = bounded_detail(&job.detail);
         }
         Ok(journal)
     }
     pub fn save(&mut self, path: &Path) -> Result<()> {
-        let mut remove = self.jobs.len().saturating_sub(250);
-        let mut keep: Vec<bool> = self
+        let mut protected: Vec<bool> = self
             .jobs
             .iter()
-            .map(|job| {
-                if remove > 0 && !job.state.unfinished() && !job.needs_recovery() {
-                    remove -= 1;
-                    false
-                } else {
-                    true
-                }
-            })
+            .map(|job| job.state.unfinished() || job.needs_recovery())
             .collect();
+        // Keep the latest operation's outcome, even under byte pressure.
+        if let Some(last) = protected.last_mut() {
+            *last = true;
+        }
+        if let Some((index, _)) = self
+            .jobs
+            .iter()
+            .enumerate()
+            .filter(|(_, job)| !job.state.unfinished())
+            .max_by_key(|(index, job)| (job.finished.unwrap_or(job.created), *index))
+        {
+            protected[index] = true;
+        }
         let mut seen = std::collections::BTreeSet::new();
         for (index, job) in self.jobs.iter().enumerate().rev() {
             if matches!(job.task, Task::RehearseRestore { .. }) {
@@ -419,10 +471,10 @@ impl Journal {
                     serde_json::to_string(&job.config)?
                 );
                 if seen.insert((setup.clone(), false)) {
-                    keep[index] = true;
+                    protected[index] = true;
                 }
                 if job.state == State::Succeeded && seen.insert((setup, true)) {
-                    keep[index] = true;
+                    protected[index] = true;
                 }
             }
         }
@@ -431,20 +483,61 @@ impl Journal {
             version: u32,
             jobs: Vec<Job>,
         }
+        let mut remove = self.jobs.len().saturating_sub(250);
+        let mut keep: Vec<bool> = protected
+            .iter()
+            .map(|protected| {
+                if remove > 0 && !protected {
+                    remove -= 1;
+                    false
+                } else {
+                    true
+                }
+            })
+            .collect();
+        let normalized: Vec<Job> = self
+            .jobs
+            .iter()
+            .map(|job| {
+                let mut job = job.clone();
+                job.detail = bounded_detail(&job.detail);
+                if !job.state.unfinished() {
+                    job.task = job.task.into_history();
+                }
+                job
+            })
+            .collect();
+        let sizes: Vec<usize> = normalized
+            .iter()
+            .zip(&keep)
+            .map(|(job, keep)| if *keep { serialized_size(job) } else { Ok(0) })
+            .collect::<Result<_>>()?;
+        let mut count = keep.iter().filter(|keep| **keep).count();
+        // An empty envelope includes [] already; jobs add their exact sizes and
+        // separating commas. The persisted trailing newline counts too.
+        let mut bytes = serialized_size(&SavedJournal {
+            version: self.version,
+            jobs: vec![],
+        })? + 1
+            + sizes.iter().sum::<usize>()
+            + count.saturating_sub(1);
+        for index in 0..keep.len() {
+            if bytes < JOURNAL_LIMIT {
+                break;
+            }
+            if keep[index] && !protected[index] {
+                keep[index] = false;
+                bytes -= sizes[index] + usize::from(count > 1);
+                count -= 1;
+            }
+        }
+        ensure!(bytes < JOURNAL_LIMIT, JOURNAL_CAPACITY_ERROR);
         let saved = SavedJournal {
             version: self.version,
-            jobs: self
-                .jobs
-                .iter()
+            jobs: normalized
+                .into_iter()
                 .zip(&keep)
-                .filter(|(_, keep)| **keep)
-                .map(|(job, _)| {
-                    let mut job = job.clone();
-                    if !job.state.unfinished() {
-                        job.task = job.task.into_history();
-                    }
-                    job
-                })
+                .filter_map(|(job, keep)| keep.then_some(job))
                 .collect(),
         };
         let parent = path
@@ -460,11 +553,11 @@ impl Journal {
         let mut temp = tempfile::NamedTempFile::new_in(parent)?;
         temp.as_file()
             .set_permissions(fs::Permissions::from_mode(0o600))?;
-        serde_json::to_writer_pretty(&mut temp, &saved)?;
+        serde_json::to_writer(&mut temp, &saved)?;
         temp.write_all(b"\n")?;
         ensure!(
-            temp.as_file().metadata()?.len() < 16 * 1024 * 1024,
-            "Job journal would exceed its size limit. Existing history was preserved; use a smaller recovery component"
+            temp.as_file().metadata()?.len() < JOURNAL_LIMIT as u64,
+            JOURNAL_CAPACITY_ERROR
         );
         temp.as_file().sync_all()?;
         temp.persist(path)?;
@@ -489,6 +582,145 @@ pub fn id() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn diagnostic_job(root: &Path, id: usize) -> Job {
+        Job {
+            id: id.to_string(),
+            provider_id: "fixture".into(),
+            provider_name: "Fixture".into(),
+            config: Config::defaults(root),
+            task: Task::Snapshots,
+            state: State::Failed,
+            created: id as u64,
+            started: Some(id as u64),
+            finished: Some(id as u64),
+            detail: String::new(),
+            progress: None,
+            automatic: false,
+            recovery_reviewed: false,
+            restore_confirmed: None,
+            retention: None,
+        }
+    }
+    #[test]
+    fn long_diagnostics_keep_utf8_context_and_tail_and_no_longer_fill_history() {
+        let text = format!("initial context:{}:final tool error", "å🦀".repeat(20000));
+        let short = bounded_detail(&text);
+        assert!(short.len() <= DETAIL_LIMIT);
+        assert!(short.starts_with("initial context:"));
+        assert!(short.ends_with(":final tool error"));
+        assert!(short.contains(DETAIL_OMISSION));
+        assert_eq!(bounded_detail(&short), short);
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("jobs.json");
+        let mut journal = Journal {
+            version: 1,
+            jobs: (0..180)
+                .map(|id| {
+                    let mut job = diagnostic_job(d.path(), id);
+                    job.detail = "x".repeat(100_000);
+                    job
+                })
+                .collect(),
+        };
+        journal.save(&path).unwrap();
+        assert_eq!(
+            journal.jobs.len(),
+            180,
+            "The audit reproduction must fit without losing jobs"
+        );
+        assert!(
+            journal
+                .jobs
+                .iter()
+                .all(|job| job.detail.len() <= DETAIL_LIMIT)
+        );
+        let loaded = Journal::load(&path).unwrap();
+        assert_eq!(loaded.jobs.len(), 180);
+        assert_eq!(
+            fs::metadata(path).unwrap().len() as usize,
+            serialized_size(&journal).unwrap() + 1
+        );
+    }
+    #[test]
+    fn byte_retention_accounts_for_json_escaping_and_preserves_protected_records() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("jobs.json");
+        let mut journal = Journal {
+            version: 1,
+            jobs: (0..120)
+                .map(|id| {
+                    let mut job = diagnostic_job(d.path(), id);
+                    job.detail = "\0".repeat(100_000);
+                    job
+                })
+                .collect(),
+        };
+        journal.jobs[0].state = State::Queued;
+        journal.jobs[1].state = State::Interrupted;
+        journal.jobs[1].task = Task::Mkdir {
+            path: "unfinished mutation".into(),
+        };
+        for id in [2, 3] {
+            journal.jobs[id].task = Task::RehearseRestore {
+                snapshot: "a".repeat(64),
+                paths: vec!["/sample".into()],
+                destination: d.path().join("rehearsal"),
+            };
+        }
+        journal.jobs[2].state = State::Succeeded;
+        journal.jobs[2].restore_confirmed = Some(2);
+        journal.save(&path).unwrap();
+        assert!(
+            journal.jobs.len() < 120,
+            "Byte retention must apply before the 250-job threshold"
+        );
+        for id in [0, 1, 2, 3, 119] {
+            assert!(
+                journal.jobs.iter().any(|job| job.id == id.to_string()),
+                "Lost protected record {id}"
+            );
+        }
+        assert!(journal.jobs[1].needs_recovery());
+        let bytes = fs::metadata(&path).unwrap().len() as usize;
+        assert!(bytes < JOURNAL_LIMIT);
+        assert_eq!(bytes, serialized_size(&journal).unwrap() + 1);
+        // A filesystem failure cannot commit retention to memory.
+        let before = serde_json::to_string(&journal).unwrap();
+        let blocked = d.path().join("directory");
+        fs::create_dir(&blocked).unwrap();
+        assert!(journal.save(&blocked).is_err());
+        assert_eq!(serde_json::to_string(&journal).unwrap(), before);
+    }
+    #[test]
+    fn oversized_protected_intent_is_not_truncated_or_discarded() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("jobs.json");
+        let mut journal = Journal {
+            version: 1,
+            jobs: vec![diagnostic_job(d.path(), 0)],
+        };
+        journal.save(&path).unwrap();
+        let saved = fs::read(&path).unwrap();
+        let mut queued = diagnostic_job(d.path(), 1);
+        queued.state = State::Queued;
+        queued.task = Task::Mkdir {
+            path: "x".repeat(JOURNAL_LIMIT),
+        };
+        queued.detail = "d".repeat(DETAIL_LIMIT * 2);
+        journal.jobs.push(queued);
+        let error = journal.save(&path).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("protected jobs or recovery records")
+        );
+        assert_eq!(fs::read(path).unwrap(), saved);
+        assert_eq!(journal.jobs.len(), 2);
+        assert_eq!(journal.jobs[1].detail.len(), DETAIL_LIMIT * 2);
+        assert!(
+            matches!(&journal.jobs[1].task, Task::Mkdir { path } if path.len() == JOURNAL_LIMIT)
+        );
+    }
     #[test]
     fn rehearsal_results_survive_history_trimming_without_losing_snapshot_scope() {
         let d = tempfile::tempdir().unwrap();

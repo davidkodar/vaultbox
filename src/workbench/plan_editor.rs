@@ -1,15 +1,120 @@
 //! Plan editing, inspection and review before the durable runtime commit.
 use super::*;
+
+pub(super) type LinkInspection =
+    crate::inspection::Cache<String, Result<vaultbox::backup_sources::LinkReview, String>>;
+pub(super) fn link_inspection() -> LinkInspection {
+    crate::inspection::Cache::new(std::time::Duration::from_secs(3600), |text: String| {
+        let folders: Vec<_> = text
+            .split('\n')
+            .filter(|line| !line.is_empty())
+            .map(PathBuf::from)
+            .collect();
+        vaultbox::backup_sources::review_links(&folders).map_err(|error| format!("{error:#}"))
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Action {
+    Create,
+    Update,
+    Remove,
+}
+impl Action {
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::Create => "Create backup plan",
+            Self::Update => "Update backup plan",
+            Self::Remove => "Remove backup plan",
+        }
+    }
+}
+
+/// Owns the editable draft and its asynchronous observations. The runtime owns
+/// durable writes; this state retains the submitted intent until acknowledgement.
+#[derive(Default)]
+pub(super) struct State {
+    pub(super) creating: bool,
+    pub(super) draft: Option<crate::plans::Plan>,
+    pub(super) removal: Option<crate::plans::Plan>,
+    pub(super) folders: String,
+    pub(super) source_capture: Option<SourceCapture>,
+    pub(super) excludes_pending: Option<(String, PathBuf)>,
+    pending: Option<(Action, crate::plans::Plan)>,
+    link_review: Option<String>,
+}
+impl State {
+    pub(super) fn begin(&mut self, plan: crate::plans::Plan, creating: bool, folders: String) {
+        self.close();
+        self.creating = creating;
+        self.folders = folders;
+        self.draft = Some(plan);
+    }
+    pub(super) fn remove(&mut self, plan: crate::plans::Plan) {
+        self.close();
+        self.removal = Some(plan);
+    }
+    fn close(&mut self) {
+        self.draft = None;
+        self.removal = None;
+        self.creating = false;
+        self.folders.clear();
+        self.source_capture = None;
+        self.excludes_pending = None;
+        self.link_review = None;
+    }
+    fn confirm_links(
+        &mut self,
+        selected: &str,
+        review: &vaultbox::backup_sources::LinkReview,
+        plan: &mut crate::plans::Plan,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.link_review.as_deref() == Some(selected) && self.folders == selected,
+            "Folders changed. Review symbolic links again."
+        );
+        anyhow::ensure!(
+            self.source_capture.is_none(),
+            "Wait for source-drive detection to finish."
+        );
+        let text = plan_folder_text(&review.folders)?;
+        self.folders = text;
+        plan.source_mounts = None;
+        plan.enabled = false;
+        self.link_review = None;
+        Ok(())
+    }
+    pub(super) fn submitted(&mut self, action: Action, plan: crate::plans::Plan) {
+        self.close();
+        self.pending = Some((action, plan));
+    }
+    pub(super) fn saved(&mut self) {
+        self.pending = None;
+    }
+    pub(super) fn restore_failed_save(&mut self) {
+        if let Some((action, plan)) = self.pending.take() {
+            match action {
+                Action::Remove => self.remove(plan),
+                Action::Create | Action::Update => {
+                    let folders = plan_folder_text(&plan.folders).unwrap_or_default();
+                    self.begin(plan, action == Action::Create, folders);
+                }
+            }
+        }
+    }
+}
+
 impl Workbench {
     pub(super) fn plan_dialogs(&mut self, ctx: &egui::Context) {
-        if let Some(mut plan) = self.plan_edit.take() {
+        if let Some(mut plan) = self.plan_editor.draft.take() {
             let mut keep = true;
-            if let Some(rx) = &self.source_capture {
+            if let Some(rx) = &self.plan_editor.source_capture {
                 match rx.try_recv() {
                     Ok((folders, result)) => {
-                        self.source_capture = None;
+                        self.plan_editor.source_capture = None;
                         let current: Vec<PathBuf> = self
-                            .plan_folders
+                            .plan_editor
+                            .folders
                             .split('\n')
                             .filter(|s| !s.is_empty())
                             .map(PathBuf::from)
@@ -24,7 +129,7 @@ impl Workbench {
                         }
                     }
                     Err(mpsc::TryRecvError::Disconnected) => {
-                        self.source_capture = None;
+                        self.plan_editor.source_capture = None;
                         self.error = Some("Source-drive detection stopped. Try again.".into());
                     }
                     Err(mpsc::TryRecvError::Empty) => {
@@ -32,7 +137,7 @@ impl Workbench {
                     }
                 }
             }
-            crate::dialog::window(ctx, if self.plan_new && plan.computer.is_some() {"Create computer backup plan"} else if self.plan_new {"Create plan from existing backup"} else {"Edit backup plan"}).default_width(560.).max_height(ctx.available_rect().height() * 0.85).show(ctx,|ui| {
+            crate::dialog::window(ctx, if self.plan_editor.creating && plan.computer.is_some() {"Create computer backup plan"} else if self.plan_editor.creating {"Create plan from existing backup"} else {"Edit backup plan"}).default_width(560.).max_height(ctx.available_rect().height() * 0.85).show(ctx,|ui| {
                 ui.label("Use the existing repository; saved snapshots are kept. No retention deletion runs automatically.");
                 if let Some(recipe) = &mut plan.computer {
                     ui.strong("Recurring computer setup");
@@ -40,11 +145,11 @@ impl Workbench {
                     ui.collapsing("Reviewed computer-backup exclusions", |ui| {
                         for pattern in &recipe.extra_excludes { ui.label(pattern); }
                         ui.monospace(&recipe.expected_excludes);
-                        if ui.add_enabled(self.plan_excludes_pending.is_none(), egui::Button::new("Review current exclusion file for this plan")).clicked() { self.exclude_inspection.invalidate(); self.plan_excludes_pending = Some((plan.id.clone(), plan.config.excludes.clone())); }
-                        if self.plan_excludes_pending.as_ref().is_some_and(|(id, path)| id == &plan.id && path == &plan.config.excludes) {
+                        if ui.add_enabled(self.plan_editor.excludes_pending.is_none(), egui::Button::new("Review current exclusion file for this plan")).clicked() { self.exclude_inspection.invalidate(); self.plan_editor.excludes_pending = Some((plan.id.clone(), plan.config.excludes.clone())); }
+                        if self.plan_editor.excludes_pending.as_ref().is_some_and(|(id, path)| id == &plan.id && path == &plan.config.excludes) {
                             match self.exclude_inspection.get(plan.config.excludes.clone(), ctx).cloned() {
-                                Some(Ok(text)) => { recipe.expected_excludes = text; self.plan_excludes_pending = None; }
-                                Some(Err(error)) => { self.error = Some(error); self.plan_excludes_pending = None; }
+                                Some(Ok(text)) => { recipe.expected_excludes = text; self.plan_editor.excludes_pending = None; }
+                                Some(Err(error)) => { self.error = Some(error); self.plan_editor.excludes_pending = None; }
                                 None => { ui.label("Reading exclusions…"); }
                             }
                         }
@@ -52,7 +157,40 @@ impl Workbench {
                     });
                 }
                 ui.label("Plan name");ui.text_edit_singleline(&mut plan.name);
-                ui.label("Source folders — one absolute path per line");ui.add(egui::TextEdit::multiline(&mut self.plan_folders).desired_rows(3).desired_width(f32::INFINITY));
+                ui.label("Source folders — one absolute path per line");ui.add(egui::TextEdit::multiline(&mut self.plan_editor.folders).desired_rows(3).desired_width(f32::INFINITY));
+                if ui.button("Review symbolic links…").clicked() {
+                    self.source_link_inspection.invalidate();
+                    self.plan_editor.link_review = Some(self.plan_editor.folders.clone());
+                }
+                if let Some(selected) = self.plan_editor.link_review.clone() {
+                    if selected != self.plan_editor.folders {
+                        self.plan_editor.link_review = None;
+                    } else {
+                        ui.group(|ui| {
+                            ui.strong("Review actual backup folders");
+                            match self.source_link_inspection.get(selected.clone(), ctx).cloned() {
+                                None => { ui.spinner(); ui.label("Checking source folders…"); }
+                                Some(Err(error)) => { ui.label(error); }
+                                Some(Ok(review)) => {
+                                    if review.replacements.is_empty() { ui.label("These selected folders are not symbolic links."); }
+                                    else {
+                                        ui.label("A selected symbolic link saves the link itself, not its contents. To back up the files, use the actual folder shown below.");
+                                        for (link, target) in &review.replacements {
+                                            ui.label("Selected link"); ui.monospace(link.display().to_string());
+                                            ui.label("Actual folder to back up"); ui.monospace(target.display().to_string());
+                                        }
+                                        ui.small("This updates the draft, turns off its schedule and clears remembered source drives. Review drive protection and re-enable scheduling before saving. Later link changes will not redirect the saved backup.");
+                                        if ui.add_enabled(self.plan_editor.source_capture.is_none(), egui::Button::new("Use these actual folders")).clicked()
+                                            && let Err(error) = self.plan_editor.confirm_links(&selected, &review, &mut plan) {
+                                            self.error = Some(error.to_string());
+                                        }
+                                    }
+                                }
+                            }
+                            if ui.button("Close folder review").clicked() { self.plan_editor.link_review = None; }
+                        });
+                    }
+                }
                 ui.separator();
                 ui.strong("Source-drive protection");
                 ui.small("Connect ALL intended source drives before remembering them. Vaultbox cannot tell whether an empty mount folder is intentional during setup. Only UUID-backed local filesystems are supported.");
@@ -61,14 +199,14 @@ impl Workbench {
                         for guard in guards { ui.label(format!("{} · Mounted at {} · {}", guard.folder.display(), guard.target.display(), guard.label())); }
                     });
                 } else { ui.label("Not configured — folders are checked for access only."); }
-                if ui.add_enabled(self.source_capture.is_none(), egui::Button::new("Remember connected source drives")).clicked() {
-                    let folders: Vec<PathBuf> = self.plan_folders.split('\n').filter(|s| !s.is_empty()).map(PathBuf::from).collect();
-                    let (tx, rx) = mpsc::channel(); self.source_capture = Some(rx);
+                if ui.add_enabled(self.plan_editor.source_capture.is_none(), egui::Button::new("Remember connected source drives")).clicked() {
+                    let folders: Vec<PathBuf> = self.plan_editor.folders.split('\n').filter(|s| !s.is_empty()).map(PathBuf::from).collect();
+                    let (tx, rx) = mpsc::channel(); self.plan_editor.source_capture = Some(rx);
                     let repaint = ctx.clone();
                     std::thread::spawn(move || { let result = crate::source_mounts::capture(&folders).map_err(|e| format!("{e:#}")); let _ = tx.send((folders, result)); repaint.request_repaint(); });
                 }
-                if self.source_capture.is_some() { ui.label("Detecting source filesystems…"); }
-                if plan.source_mounts.is_some() && ui.add_enabled(self.source_capture.is_none(), egui::Button::new("Remove drive protection")).clicked() { plan.source_mounts = None; }
+                if self.plan_editor.source_capture.is_some() { ui.label("Detecting source filesystems…"); }
+                if plan.source_mounts.is_some() && ui.add_enabled(self.plan_editor.source_capture.is_none(), egui::Button::new("Remove drive protection")).clicked() { plan.source_mounts = None; }
                 ui.small("Review the detected filesystems, then Save plan. Already queued jobs retain their original protection.");
                 ui.separator();
                 let credentials=plan.config.password_file.as_ref().and_then(|p| self.file_inspection.get(p.clone(), ctx)).copied().unwrap_or(false) || self.credentials.remembered(&plan.config.repository);
@@ -87,36 +225,143 @@ impl Workbench {
                 ui.label("Retention policy — preview and review are required before deleting snapshots");
                 ui.horizontal_wrapped(|ui|{for (label,value) in [("Latest",&mut plan.retention.last),("Daily",&mut plan.retention.daily),("Weekly",&mut plan.retention.weekly),("Monthly",&mut plan.retention.monthly)]{ui.label(label);ui.add(egui::DragValue::new(value).range(0..=10000));}});
                 ui.small("Changing folders preserves this plan's snapshot tag. Retention previews include its earlier backups. Already queued jobs keep their original settings.");
-                if ui.add_enabled(self.source_capture.is_none(), egui::Button::new("Save plan")).clicked(){
-                    plan.folders=self.plan_folders.split('\n').filter(|s|!s.is_empty()).map(PathBuf::from).collect();
+                if ui.add_enabled(self.plan_editor.source_capture.is_none(), egui::Button::new("Save plan")).clicked(){
+                    plan.folders=self.plan_editor.folders.split('\n').filter(|s|!s.is_empty()).map(PathBuf::from).collect();
                     match plan_folder_text(&plan.folders).and_then(|_|plan.validate()){Err(e)=>self.error=Some(e.to_string()),Ok(())=>{
                         let mut next=self.plans.clone();
                         if let Some(old)=next.items.iter_mut().find(|p|p.id==plan.id){
                             if plan.interval_hours!=old.interval_hours || (plan.enabled && !old.enabled){plan.advance(history::now());}
-                            *old=plan.clone();if self.commit_plans(next,"Update backup plan",&plan){keep=false;}
-                        }else if self.plan_new {
+                            *old=plan.clone();if self.commit_plans(next,plan_editor::Action::Update,&plan){keep=false;}
+                        }else if self.plan_editor.creating {
                             plan.advance(history::now()); next.items.push(plan.clone());
-                            if self.commit_plans(next,"Create backup plan",&plan){keep=false;self.plan_new=false;}
+                            if self.commit_plans(next,plan_editor::Action::Create,&plan){keep=false;self.plan_editor.creating=false;}
                         }else{self.error=Some("Plan no longer exists".into());}
                     }}
                 }
                 if ui.button("Cancel").clicked(){keep=false;}
             });
             if keep {
-                self.plan_edit = Some(plan);
+                self.plan_editor.draft = Some(plan);
             } else {
-                self.source_capture = None;
-                self.plan_excludes_pending = None;
+                self.plan_editor.close();
             }
         }
-        if let Some(plan) = self.plan_remove.clone() {
+        if let Some(plan) = self.plan_editor.removal.clone() {
             crate::dialog::window(ctx, "Remove backup plan?").show(ctx,|ui|{
                 ui.strong(&plan.name);ui.label("Remove this schedule and its saved policy. Existing snapshots, restored files and activity history are kept.");
                 let pending=self.runtime.jobs().iter().any(|j|j.state.unfinished() && matches!(&j.task,Task::Backup{tag:Some(tag),..} if *tag==plan.tag()));
                 if pending{ui.label("Finish or cancel this plan's queued and running backups before removing it.");}
-                if ui.add_enabled(!pending,egui::Button::new("Remove plan")).clicked(){let mut next=self.plans.clone();next.items.retain(|p|p.id!=plan.id);if self.commit_plans(next,"Remove backup plan",&plan){self.plan_remove=None;}}
-                if ui.button("Keep plan").clicked(){self.plan_remove=None;}
+                if ui.add_enabled(!pending,egui::Button::new("Remove plan")).clicked(){let mut next=self.plans.clone();next.items.retain(|p|p.id!=plan.id);if self.commit_plans(next,plan_editor::Action::Remove,&plan){self.plan_editor.removal=None;}}
+                if ui.button("Keep plan").clicked(){self.plan_editor.removal=None;}
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn plan() -> crate::plans::Plan {
+        crate::plans::Plan {
+            id: "draft".into(),
+            name: "My backup".into(),
+            provider_id: "local".into(),
+            config: vaultbox::Config::defaults(std::path::Path::new("/tmp/vaultbox-editor")),
+            folders: vec![PathBuf::from("/tmp/source with trailing space ")],
+            interval_hours: 24,
+            enabled: false,
+            next_due: 0,
+            retention: Default::default(),
+            computer: None,
+            wait_for_network: true,
+            conditions: Default::default(),
+            source_mounts: None,
+        }
+    }
+
+    #[test]
+    fn confirming_links_requires_current_review_and_preserves_saved_intent_until_save() {
+        let mut state = State::default();
+        let mut draft = plan();
+        draft.enabled = true;
+        draft.source_mounts = Some(vec![]);
+        let original = draft.folders.clone();
+        state.begin(draft.clone(), false, "/tmp/link".into());
+        state.link_review = Some("/tmp/link".into());
+        let review = vaultbox::backup_sources::LinkReview {
+            folders: vec!["/tmp/actual".into()],
+            replacements: vec![("/tmp/link".into(), "/tmp/actual".into())],
+        };
+        state.folders = "/tmp/different".into();
+        assert!(
+            state
+                .confirm_links("/tmp/link", &review, &mut draft)
+                .is_err()
+        );
+        assert!(draft.enabled);
+        state.folders = "/tmp/link".into();
+        state
+            .confirm_links("/tmp/link", &review, &mut draft)
+            .unwrap();
+        assert_eq!(state.folders, "/tmp/actual");
+        assert_eq!(draft.folders, original); // Save applies the edited text.
+        assert!(!draft.enabled);
+        assert!(draft.source_mounts.is_none());
+        assert!(state.link_review.is_none());
+        assert!(
+            state
+                .confirm_links("/tmp/link", &review, &mut draft)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn failed_write_restores_typed_intent_and_exact_source_paths() {
+        for action in [Action::Create, Action::Update, Action::Remove] {
+            let mut state = State::default();
+            state.submitted(action, plan());
+            assert!(state.draft.is_none());
+            state.restore_failed_save();
+            if action == Action::Remove {
+                assert_eq!(state.removal.as_ref().unwrap().id, "draft");
+                assert!(state.draft.is_none());
+            } else {
+                assert_eq!(state.creating, action == Action::Create);
+                assert_eq!(state.draft.as_ref().unwrap().name, "My backup");
+                assert_eq!(state.folders, "/tmp/source with trailing space ");
+                assert!(state.removal.is_none());
+            }
+            assert!(state.pending.is_none());
+        }
+    }
+
+    #[test]
+    fn switching_or_closing_a_draft_retires_its_observations() {
+        let mut state = State::default();
+        state.begin(plan(), true, "old folders".into());
+        let (tx, rx) = mpsc::channel();
+        state.source_capture = Some(rx);
+        state.excludes_pending = Some(("draft".into(), PathBuf::from("/tmp/excludes")));
+        state.begin(plan(), false, "new folders".into());
+        assert!(tx.send((vec![], Ok(vec![]))).is_err());
+        assert!(state.excludes_pending.is_none());
+        assert!(!state.creating);
+        assert_eq!(state.folders, "new folders");
+        state.remove(plan());
+        assert!(state.draft.is_none());
+        assert!(state.folders.is_empty());
+        state.close();
+        assert!(state.removal.is_none());
+    }
+
+    #[test]
+    fn acknowledged_save_cannot_resurrect_a_draft() {
+        let mut state = State::default();
+        state.submitted(Action::Create, plan());
+        state.saved();
+        state.restore_failed_save();
+        assert!(state.draft.is_none());
+        assert!(state.removal.is_none());
     }
 }

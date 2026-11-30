@@ -417,6 +417,25 @@ impl Worker {
             }
             Action::Catalog(catalog) => {
                 catalog.validate()?;
+                // The GUI checks in-memory jobs/plans; disk validation belongs
+                // on this worker, under the shared execution permit, before save.
+                let removed: Vec<_> = self
+                    .catalog
+                    .profiles
+                    .iter()
+                    .filter(|old| !catalog.profiles.iter().any(|new| new.id == old.id))
+                    .collect();
+                if !removed.is_empty() {
+                    let saved =
+                        crate::plans::Plans::load(&self.history.with_file_name("plans.json"))?;
+                    ensure!(
+                        !saved
+                            .items
+                            .iter()
+                            .any(|plan| removed.iter().any(|p| p.id == plan.provider_id)),
+                        "This provider has saved backup plans. Remove its plans from Backups > Plans first; stored snapshots will be kept"
+                    );
+                }
                 if *catalog.active_config() != self.c && self.c.backup_enabled {
                     if self.mount.is_some() {
                         self.unmount()?;
@@ -4508,6 +4527,50 @@ mod tests {
             .unwrap()
             .0;
         assert_eq!(saved.active, "second");
+    }
+    #[test]
+    fn catalog_worker_rechecks_external_plans_before_removal() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = worker(dir.path());
+        let mut second = w.catalog.profiles[0].clone();
+        second.id = "external".into();
+        second.config.name = "Other storage".into();
+        second.config.vault_mount = dir.path().join("other-vault");
+        second.config.backup_mount = dir.path().join("other-backup");
+        w.catalog.profiles.push(second.clone());
+        let next = Catalog::initial(w.c.clone());
+        let path = w.history.with_file_name("plans.json");
+        let mut plans = crate::plans::Plans::load(&path).unwrap();
+        plans.items.push(crate::plans::Plan {
+            id: "external-plan".into(),
+            name: "Disabled but retained".into(),
+            provider_id: second.id.clone(),
+            config: second.config,
+            computer: None,
+            folders: vec![dir.path().into()],
+            source_mounts: None,
+            wait_for_network: false,
+            conditions: Default::default(),
+            interval_hours: 24,
+            enabled: false,
+            next_due: 0,
+            retention: Default::default(),
+        });
+        plans.save(&path).unwrap();
+        let request = || Request {
+            retention: Default::default(),
+            action: Action::Catalog(Box::new(next.clone())),
+            password: Zeroizing::new(String::new()),
+            automatic: false,
+        };
+        let error = w.action(request()).unwrap_err();
+        assert!(error.to_string().contains("saved backup plans"));
+        assert_eq!(w.catalog.profiles.len(), 2);
+        assert!(!w.path.exists());
+        fs::write(&path, "invalid plan data").unwrap();
+        assert!(w.action(request()).is_err());
+        assert_eq!(w.catalog.profiles.len(), 2);
+        assert!(!w.path.exists());
     }
     #[test]
     fn failed_settings_save_preserves_live_config() {

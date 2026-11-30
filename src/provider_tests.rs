@@ -295,6 +295,41 @@ fn sftp_key_auth_host_pinning_and_file_lifecycle() {
     );
     fs::write(root.join("client.conf"), &config).unwrap();
     lifecycle(root);
+    for unsafe_config in [
+        config.replace("known_hosts_file =", "known_hosts_file = none"),
+        config.replace(&format!("host_keys = {host_public}"), "host_keys ="),
+    ] {
+        fs::write(root.join("client.conf"), unsafe_config).unwrap();
+        let Err(error) = run(
+            root,
+            Task::List {
+                directory: String::new(),
+            },
+        ) else {
+            panic!("SFTP without server verification must be refused");
+        };
+        assert!(
+            error.to_string().contains("SFTP server verification"),
+            "{error}"
+        );
+    }
+    let known_hosts = root.join("known_hosts");
+    fs::write(&known_hosts, format!("[127.0.0.1]:{port} {host_public}\n")).unwrap();
+    fs::write(
+        root.join("client.conf"),
+        config.replace(
+            "known_hosts_file =",
+            &format!("known_hosts_file = {}", known_hosts.display()),
+        ),
+    )
+    .unwrap();
+    run(
+        root,
+        Task::List {
+            directory: String::new(),
+        },
+    )
+    .unwrap();
     let wrong = ssh_key(&root.join("untrusted"));
     fs::write(
         root.join("client.conf"),

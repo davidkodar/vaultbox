@@ -52,7 +52,7 @@ pub(crate) fn require_rclone_security(program: &Path, cancel: &AtomicBool) -> an
     let version = probe(program, "version", cancel)?;
     anyhow::ensure!(
         supported_rclone(&version),
-        "This connection requires rclone 1.76.0 or newer for secure redirect handling. Update rclone using your distribution's supported package source, then retry. Existing jobs and mounts were not stopped."
+        "This connection requires rclone 1.76.0 or newer to meet Vaultbox's reviewed transport-security baseline. Update rclone using your distribution's supported package source, then retry. Existing jobs and mounts were not stopped."
     );
     Ok(())
 }

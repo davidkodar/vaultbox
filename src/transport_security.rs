@@ -106,6 +106,52 @@ fn disabled(value: &str) -> bool {
         "" | "false" | "0" | "off" | "no"
     )
 }
+// SFTP can bypass rclone's host-key callback through `ssh`, or override
+// pinned keys with known_hosts_file=none. Keep admission and diagnostics on
+// this same policy; configured keys alone are not evidence of verification.
+fn sftp_identity(
+    command: &Command,
+    document: &crate::rclone_document::Document<'_>,
+    name: &str,
+) -> Result<()> {
+    for key in ["ssh", "known_hosts_file", "host_keys", "pin_host_key"] {
+        let flag = format!("--sftp-{}", key.replace('_', "-"));
+        ensure!(
+            !command.get_args().any(|arg| {
+                let arg = arg.to_string_lossy();
+                arg == flag || arg.starts_with(&format!("{flag}="))
+            }) && env(
+                command,
+                &format!("RCLONE_SFTP_{}", key.to_ascii_uppercase())
+            )
+            .is_none(),
+            "SFTP server verification cannot use command-line or global environment overrides. Store verified host keys or a known-hosts file in the named connection instead"
+        );
+    }
+    ensure!(
+        option(command, document, name, "ssh", "sftp")
+            .trim()
+            .is_empty(),
+        "External SSH commands have their own server-verification rules which Vaultbox cannot inspect. Use rclone's built-in SFTP connection with verified host keys or a known-hosts file"
+    );
+    ensure!(
+        disabled(&option(command, document, name, "pin_host_key", "sftp")),
+        "Automatic SFTP host-key acceptance is not allowed. Verify the server's public key through a trusted source and save it as a pinned host key before connecting"
+    );
+    let known_hosts = option(command, document, name, "known_hosts_file", "sftp");
+    ensure!(
+        !known_hosts.trim().eq_ignore_ascii_case("none"),
+        "SFTP server verification is disabled (known_hosts_file=none), even if pinned keys are present. Remove this setting and configure verified pinned host keys or a known-hosts file before connecting"
+    );
+    ensure!(
+        !known_hosts.trim().is_empty()
+            || !option(command, document, name, "host_keys", "sftp")
+                .trim()
+                .is_empty(),
+        "SFTP server verification is missing. Configure verified pinned host keys or a known-hosts file before connecting"
+    );
+    Ok(())
+}
 fn transport_options(
     command: &Command,
     document: &crate::rclone_document::Document<'_>,
@@ -181,6 +227,10 @@ pub fn check_document(text: &str, remotes: &[String], command: &Command) -> Resu
         )
         .unwrap_or_else(|| document.get(name, "type").to_owned());
         transport_options(command, &document, name, &kind)?;
+        if kind == "sftp" {
+            sftp_identity(command, &document, name)?;
+            needs_baseline = true;
+        }
         if kind == "webdav" {
             let address = option(command, &document, name, "url", "webdav");
             webdav_url(&address)?;
@@ -233,6 +283,10 @@ pub fn prepare(command: &Command, cancel: &std::sync::atomic::AtomicBool) -> Res
         .windows(2)
         .find(|a| a[0] == "--config")
         .map(|a| PathBuf::from(&a[1]))
+        .or_else(|| {
+            args.iter()
+                .find_map(|a| a.strip_prefix("--config=").map(PathBuf::from))
+        })
         .or_else(|| env(command, "RCLONE_CONFIG").map(PathBuf::from))
         .unwrap_or_else(|| {
             let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
@@ -265,6 +319,105 @@ pub fn prepare(command: &Command, cancel: &std::sync::atomic::AtomicBool) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn sftp_verification_rejects_disabled_or_uninspectable_trust() {
+        let safe = "[box]\ntype=sftp\nhost_keys=ssh-ed25519 fixture\n[wrapped]\ntype=crypt\nremote=box:vault\n";
+        let command = Command::new("rclone");
+        assert!(check_document(safe, &["wrapped:".into()], &command).unwrap());
+        for extra in [
+            "known_hosts_file=none",
+            "ssh=ssh -o StrictHostKeyChecking=no server",
+            "pin_host_key=true",
+        ] {
+            let config = safe.replace("type=sftp", &format!("type=sftp\n{extra}"));
+            assert!(check_document(&config, &["wrapped:".into()], &command).is_err());
+        }
+        let missing = "[box]\ntype=sftp\n";
+        assert!(check_document(missing, &["box:".into()], &command).is_err());
+        assert!(
+            check_document(
+                &format!("{missing}known_hosts_file=/fixture/known_hosts\n"),
+                &["box:".into()],
+                &command
+            )
+            .unwrap()
+        );
+        // Unsafe unused accounts do not prevent unrelated connections.
+        check_document(safe, &["/tmp/local".into()], &command).unwrap();
+    }
+    #[test]
+    fn sftp_overrides_cannot_bypass_named_connection_policy() {
+        let config = "[box]\ntype=sftp\nhost_keys=ssh-ed25519 fixture\n";
+        for (key, value) in [
+            ("KNOWN_HOSTS_FILE", "none"),
+            ("SSH", "ssh -o StrictHostKeyChecking=no server"),
+            ("PIN_HOST_KEY", "true"),
+            ("HOST_KEYS", ""),
+        ] {
+            let mut command = Command::new("rclone");
+            command.env(format!("RCLONE_CONFIG_BOX_{key}"), value);
+            assert!(
+                check_document(config, &["box:".into()], &command).is_err(),
+                "{key}"
+            );
+            let mut command = Command::new("rclone");
+            command.env(format!("RCLONE_SFTP_{key}"), value);
+            assert!(
+                check_document(config, &["box:".into()], &command).is_err(),
+                "{key}"
+            );
+            for args in [
+                vec![format!(
+                    "--sftp-{}={value}",
+                    key.to_ascii_lowercase().replace('_', "-")
+                )],
+                vec![
+                    format!("--sftp-{}", key.to_ascii_lowercase().replace('_', "-")),
+                    value.into(),
+                ],
+            ] {
+                let mut command = Command::new("rclone");
+                command.args(args);
+                assert!(check_document(config, &["box:".into()], &command).is_err());
+            }
+        }
+        let mut command = Command::new("rclone");
+        command.env("RCLONE_CONFIG_BOX_KNOWN_HOSTS_FILE", "/fixture/known_hosts");
+        check_document(config, &["box:".into()], &command).unwrap();
+    }
+    #[test]
+    fn storage_launch_blocks_unverified_sftp_before_starting_process() {
+        use std::{fs, os::unix::fs::PermissionsExt, sync::atomic::AtomicBool};
+        let temp = tempfile::tempdir().unwrap();
+        let config = temp.path().join("connection.conf");
+        fs::write(
+            &config,
+            "[box]\ntype=sftp\nknown_hosts_file=none\nhost_keys=fixture\n",
+        )
+        .unwrap();
+        let tool = temp.path().join("rclone");
+        let marker = temp.path().join("started");
+        fs::write(&tool, "#!/bin/sh\ntouch \"$MARKER\"\n").unwrap();
+        fs::set_permissions(&tool, fs::Permissions::from_mode(0o700)).unwrap();
+        for equals in [false, true] {
+            let mut command = Command::new(&tool);
+            command.arg("lsjson").arg("box:").env("MARKER", &marker);
+            if equals {
+                command.arg(format!("--config={}", config.display()));
+            } else {
+                command.arg("--config").arg(&config);
+            }
+            let Err(error) = crate::storage_process::spawn(&mut command, &AtomicBool::new(false))
+            else {
+                panic!("unverified SFTP must not launch");
+            };
+            assert!(
+                error.to_string().contains("verification is disabled"),
+                "{error}"
+            );
+            assert!(!marker.exists());
+        }
+    }
     #[test]
     fn effective_transport_rejects_overrides_and_traverses_only_used_upstreams() {
         let mut cmd = Command::new("rclone");

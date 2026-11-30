@@ -1,12 +1,6 @@
-//! Off-thread checks of every backup plan’s selected folders and exclusions. Cached results authorize
-//! scheduling only; execution repeats the checks before contacting the repository.
+//! Independent off-thread checks for enabled schedules. Execution rechecks sources.
 use crate::{computer_recovery::Recipe, plans::Plan};
-use std::{
-    collections::BTreeMap,
-    path::PathBuf,
-    sync::mpsc,
-    time::{Duration, Instant},
-};
+use std::path::PathBuf;
 
 #[derive(Clone, PartialEq)]
 struct Request {
@@ -14,14 +8,62 @@ struct Request {
     recipe: Option<Recipe>,
     folders: Vec<PathBuf>,
     excludes: PathBuf,
+    password_file: Option<PathBuf>,
+    mounts: Vec<PathBuf>,
 }
-type Results = BTreeMap<String, Result<(), String>>;
-#[derive(Default)]
+impl From<&Plan> for Request {
+    fn from(plan: &Plan) -> Self {
+        Self {
+            id: plan.id.clone(),
+            recipe: plan.computer.clone(),
+            folders: plan.folders.clone(),
+            excludes: plan.config.excludes.clone(),
+            password_file: plan.config.password_file.clone(),
+            mounts: plan
+                .guarded_sources()
+                .iter()
+                .map(|g| g.target.clone())
+                .collect(),
+        }
+    }
+}
+fn conflicts(a: &Request, b: &Request) -> bool {
+    a.id == b.id
+        || a.mounts.iter().any(|m| b.mounts.contains(m))
+        || a.folders.iter().any(|a| {
+            b.folders
+                .iter()
+                .any(|b| a.starts_with(b) || b.starts_with(a))
+        })
+}
+struct Inspection {
+    sources: Result<(), String>,
+    password_file_exists: bool,
+}
 pub struct Monitor {
-    watched: Vec<Request>,
-    results: Results,
-    checked: Option<Instant>,
-    rx: Option<mpsc::Receiver<(Vec<Request>, Results)>>,
+    checks: crate::background_checks::Checks<Request, Inspection>,
+}
+impl Default for Monitor {
+    fn default() -> Self {
+        Self {
+            checks: crate::background_checks::Checks::new(
+                |request: Request| Inspection {
+                    password_file_exists: request
+                        .password_file
+                        .as_ref()
+                        .is_some_and(|p| p.is_file()),
+                    sources: match &request.recipe {
+                        Some(recipe) => recipe.review(&request.folders, &request.excludes),
+                        None => {
+                            vaultbox::backup_sources::validate(&request.folders, &request.excludes)
+                        }
+                    }
+                    .map_err(|error| format!("{error:#}")),
+                },
+                conflicts,
+            ),
+        }
+    }
 }
 pub enum Status<'a> {
     Checking,
@@ -30,85 +72,31 @@ pub enum Status<'a> {
 }
 impl Monitor {
     pub fn watch(&mut self, plans: &[Plan]) {
-        let watched = plans
-            .iter()
-            .map(|plan| Request {
-                id: plan.id.clone(),
-                recipe: plan.computer.clone(),
-                folders: plan.folders.clone(),
-                excludes: plan.config.excludes.clone(),
-            })
-            .collect::<Vec<_>>();
-        if watched != self.watched {
-            self.watched = watched;
-            self.results.clear();
-            self.checked = None;
-        }
-        self.poll();
+        self.checks.watch(
+            plans
+                .iter()
+                .filter(|p| p.enabled)
+                .map(Request::from)
+                .collect(),
+        );
     }
     pub fn poll(&mut self) {
-        if let Some(rx) = &self.rx {
-            match rx.try_recv() {
-                Ok((requests, results)) => {
-                    self.rx = None;
-                    if requests == self.watched {
-                        self.results = results;
-                        self.checked = Some(Instant::now());
-                    }
-                }
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    self.rx = None;
-                    self.results.clear();
-                    self.checked = None;
-                }
-                Err(mpsc::TryRecvError::Empty) => {}
-            }
+        self.checks.poll();
+    }
+    pub fn password_file_exists(&self, plan: &Plan) -> Option<bool> {
+        if plan.config.password_file.is_none() {
+            return Some(false);
         }
-        if self.rx.is_none()
-            && !self.watched.is_empty()
-            && self
-                .checked
-                .is_none_or(|time| time.elapsed() >= Duration::from_secs(5))
-        {
-            let requests = self.watched.clone();
-            let (tx, rx) = mpsc::channel();
-            self.rx = Some(rx);
-            std::thread::spawn(move || {
-                let results = requests
-                    .iter()
-                    .map(|request| {
-                        (
-                            request.id.clone(),
-                            match &request.recipe {
-                                Some(recipe) => recipe.review(&request.folders, &request.excludes),
-                                None => vaultbox::backup_sources::validate(
-                                    &request.folders,
-                                    &request.excludes,
-                                ),
-                            }
-                            .map_err(|error| format!("{error:#}")),
-                        )
-                    })
-                    .collect();
-                let _ = tx.send((requests, results));
-            });
-        }
+        self.checks
+            .get(&Request::from(plan))
+            .map(|result| result.password_file_exists)
     }
     pub fn status(&self, plan: &Plan) -> Status<'_> {
-        // An edited plan must not inherit its previous selection's cached success.
-        if self
-            .checked
-            .is_none_or(|time| time.elapsed() > Duration::from_secs(20))
-            || !self.watched.iter().any(|request| {
-                request.id == plan.id
-                    && request.recipe.as_ref() == plan.computer.as_ref()
-                    && request.folders == plan.folders
-                    && request.excludes == plan.config.excludes
-            })
+        match self
+            .checks
+            .get(&Request::from(plan))
+            .map(|result| &result.sources)
         {
-            return Status::Checking;
-        }
-        match self.results.get(&plan.id) {
             Some(Ok(())) => Status::Ready,
             Some(Err(error)) => Status::Attention(error),
             None => Status::Checking,
@@ -119,6 +107,73 @@ impl Monitor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{Duration, Instant};
+    #[test]
+    fn disabled_and_stalled_plans_do_not_block_an_independent_plan() {
+        use std::sync::{Arc, Mutex, mpsc};
+        let make_plan = |id: &str| Plan {
+            id: id.into(),
+            name: id.into(),
+            provider_id: "fixture".into(),
+            config: vaultbox::Config::defaults(std::path::Path::new("/fixture")),
+            folders: vec![PathBuf::from(format!("/fixture/{id}"))],
+            enabled: true,
+            computer: None,
+            source_mounts: None,
+            wait_for_network: false,
+            conditions: Default::default(),
+            interval_hours: 24,
+            next_due: 1,
+            retention: Default::default(),
+        };
+        let mut disabled = make_plan("disabled");
+        disabled.enabled = false;
+        let blocked = make_plan("blocked");
+        let healthy = make_plan("healthy");
+        let (release, rx) = mpsc::channel();
+        let rx = Arc::new(Mutex::new(rx));
+        let mut monitor = Monitor {
+            checks: crate::background_checks::Checks::new(
+                move |request: Request| {
+                    assert_ne!(
+                        request.id, "disabled",
+                        "Disabled schedules must not consume inspection workers"
+                    );
+                    if request.id == "blocked" {
+                        let _ = rx.lock().unwrap().recv();
+                    }
+                    Inspection {
+                        sources: Ok(()),
+                        password_file_exists: false,
+                    }
+                },
+                conflicts,
+            ),
+        };
+        monitor.watch(&[disabled, blocked.clone(), healthy.clone()]);
+        assert_eq!(
+            monitor.checks.pending_count(),
+            2,
+            "Only enabled plans are inspected"
+        );
+        settle(&mut monitor, &healthy);
+        assert!(matches!(monitor.status(&healthy), Status::Ready));
+        assert!(matches!(monitor.status(&blocked), Status::Checking));
+        // Updating the blocked plan must not erase the other plan's result.
+        let mut changed = blocked.clone();
+        changed.folders.push("/other".into());
+        monitor.watch(&[changed, healthy.clone()]);
+        assert!(matches!(monitor.status(&healthy), Status::Ready));
+        monitor.watch(std::slice::from_ref(&healthy));
+        release.send(()).unwrap();
+        assert!(matches!(monitor.status(&blocked), Status::Checking));
+        // Plans with different IDs but the same remembered mount share a slot.
+        let mut first = Request::from(&blocked);
+        let mut second = Request::from(&healthy);
+        first.mounts = vec!["/mnt/nas".into()];
+        second.mounts = first.mounts.clone();
+        assert!(conflicts(&first, &second));
+    }
     fn settle(monitor: &mut Monitor, plan: &Plan) {
         let deadline = Instant::now() + Duration::from_secs(3);
         while matches!(monitor.status(plan), Status::Checking) {
@@ -185,5 +240,35 @@ mod tests {
         monitor.watch(std::slice::from_ref(&plan));
         settle(&mut monitor, &plan);
         assert!(matches!(monitor.status(&plan), Status::Ready));
+        // Ordinary scheduled folder backups must reject linked selections too,
+        // rather than authorizing a snapshot containing only the link.
+        plan.computer = None;
+        let link = temp.path().join("linked settings");
+        std::os::unix::fs::symlink(&folder, &link).unwrap();
+        plan.folders = vec![link];
+        monitor.watch(std::slice::from_ref(&plan));
+        settle(&mut monitor, &plan);
+        assert!(
+            matches!(monitor.status(&plan), Status::Attention(reason) if reason.contains("Select the real target folder"))
+        );
+        assert_eq!(plan.folders.len(), 1);
+        assert_eq!(plan.next_due, 1);
+        // Password-file readiness is an expiring observation, not filesystem
+        // work performed by each render/scheduling query.
+        plan.computer = None;
+        plan.folders = vec![folder];
+        let password = temp.path().join("password");
+        std::fs::write(&password, "fixture").unwrap();
+        plan.config.password_file = Some(password.clone());
+        assert_eq!(monitor.password_file_exists(&plan), None);
+        monitor.watch(std::slice::from_ref(&plan));
+        settle(&mut monitor, &plan);
+        assert_eq!(monitor.password_file_exists(&plan), Some(true));
+        std::fs::remove_file(password).unwrap();
+        assert_eq!(monitor.password_file_exists(&plan), Some(true));
+        monitor.checks.expire();
+        assert_eq!(monitor.password_file_exists(&plan), None);
+        settle(&mut monitor, &plan);
+        assert_eq!(monitor.password_file_exists(&plan), Some(false));
     }
 }

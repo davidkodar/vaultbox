@@ -16,6 +16,9 @@ Vaultbox does not implement its own encryption or backup format.
 | Diagnostics | `status.rs` | Read-only collection and categorized checks shared by GUI and CLI |
 | Terminal jobs | `terminal.rs` | Adapter to the shared durable runtime, with signal cancellation |
 | Backup selection | `backup_browser.rs` | Snapshot/folder transitions, restore scope and request identity for rejecting stale results |
+| Plan editing | `workbench/plan_editor.rs` | Draft lifetime, source-link review and failed-save recovery; durable writes remain in the runtime |
+| Background observations | `background_checks.rs`, `plan_monitor.rs`, `inspection.rs` | Bounded filesystem inspection, independent freshness and stale-result rejection |
+| Transport policy | `transport_security.rs` | Shared effective rclone transport admission and configuration diagnostics |
 | Path editing | `path_edit.rs` | Lossless text conversion and representation checks |
 | Processes | `storage_process.rs`, `process.rs` | Shared secure launch and child resource lifetime; process groups, bounded output, cancellation, timeouts and password redaction |
 | Providers | `catalog.rs`, `onboarding.rs`, `account.rs`, `rclone_document.rs` | Profiles, private staged rclone setup and supported token renewal |
@@ -175,6 +178,22 @@ resolution or storage commands. Execution admission stays occupied during that
 write; competing journal mutations are rejected until polling adopts the saved
 snapshot. A failed start write blocks new jobs and reports an interrupted operation.
 Cancellation during the write prevents storage work after the write completes.
+
+`JobLifecycle` represents `Idle`, `Starting`, `Running` and `SavingResult`.
+Each active variant owns its job ID and the correctly typed pending worker,
+so start/completion flags cannot disagree with an unrelated job or inbox.
+`QueuePersistence` separately represents `Idle`, `Editing` and `Saving`; a
+saving state owns its rollback snapshot, dirty-batch flag and pending writer.
+These are orthogonal: queue changes may be persisted while a storage job runs.
+The shared admission permit remains with the runtime across both lifecycles,
+including preflight holds and durable completion.
+
+`Pending<T>` pairs a worker handle with its result channel. Transitions retire
+the pair without waiting on the event thread; polling reaps finished handles.
+Shutdown disconnects all channels before joining active and retired workers,
+then releases the journal lock. Retired workers are not silently detached when
+another job or persistence batch starts.
+
 Scheduled dispatch also runs on a worker: it saves queue intent before advancing
 the plan's due time. The runtime reserves execution admission for the complete
 transaction and permits the queued job to launch only after both writes succeed. Polling
@@ -202,6 +221,18 @@ preflight holds (network, source drive and cloud unlock). Review flags are appli
 to the saved snapshot, not the visible journal: recovery holds and unconfirmed
 restore indicators remain until polling adopts the durable result. Failures retain
 the last acknowledged state.
+
+Journal retention enforces both a 250-record target and a strict 16 MiB serialized
+byte limit. Diagnostics are UTF-8-safe head/tail summaries capped at 32 KiB per
+job. Compact JSON byte counting includes escaping, delimiters and the final
+newline, without building another serialized copy of large recovery metadata.
+Oldest eligible completed records are removed first. Unfinished work, unresolved
+recovery, the latest queued/recorded operation, the latest completed result and
+the retained latest/successful rehearsal records are protected. Executable
+intent and recovery metadata are not truncated. An oversized protected set fails
+closed with capacity guidance. Retention and diagnostic normalization are adopted
+in memory only after the atomic journal replacement is durable; failed writes
+leave the prior in-memory records intact. Legacy journals within the existing read-size limit remain readable.
 
 Manual plan edits and their Activity entries also persist on the runtime worker.
 Execution admission, scheduling and shutdown wait for acknowledgement. The UI
@@ -353,6 +384,22 @@ Updating source does not automatically change the published preview or its diges
 
 ## UI inspection and navigation
 
+`background_checks::Checks` owns independent observations for `plan_monitor` and
+`source_mounts::Monitor`. Each monitor has at most four in-flight probes, with
+per-request five-second refresh and twenty-second freshness limits. Polling only
+reads channels and memory. Requests sharing a remembered mount are serialized;
+plan checks also serialize overlapping source selections and the same plan ID.
+Round-robin admission prevents early entries from continually taking free slots.
+Edits, removal and invalidation retire observation tickets without dropping the
+running probe's slot. Late results cannot authorize a changed or re-added request.
+A blocked syscall is not replaced by another worker. Exhausted capacity leaves
+unobserved or expired requests pending, never implicitly ready.
+
+Only enabled schedules request recurring plan/drive observations. Unfinished
+jobs independently retain their drive checks, including manually queued backups.
+These observations authorize scheduling only: execution still validates source,
+drive and credential state before contacting the repository.
+
 `inspection::Cache` provides bounded single-flight filesystem inspection for the
 GUI. Each cache has at most one in-flight read and 16 retained keys. Requests
 never wait on disk; invalidation generations prevent old reads from replacing
@@ -368,8 +415,36 @@ rendering, asynchronous inspection adoption, backup-plan editing and destination
 selection live in focused modules under `gui/` and `workbench/`. The established
 execution permit and durable job runtime retain ownership of storage operations.
 
+`workbench::plan_editor::State` owns draft source text, creation/removal intent,
+source-drive detection, exclusion review and the submitted plan awaiting durable
+acknowledgement. Beginning or closing a draft drops its pending observations;
+results from that draft cannot be adopted by a replacement draft. A typed
+create/update/remove action supplies the history label and determines which
+review is restored after a failed save, so UI wording does not control recovery.
+The runtime still owns persistence, while Workbench owns the saved plan catalog
+and asynchronous reload admission. Backup selection and recovery retain their
+existing focused modules; this ownership change does not alter their execution.
+
+Plan-source link review uses the bounded single-flight inspection cache, outside
+GUI rendering. The review is keyed to the exact draft source text and invalidated
+on a new request. Confirmation requires that text to remain unchanged; only then
+are resolved paths copied into the draft. It clears old drive guards and disables
+scheduling for explicit re-review. Persistence still requires Save plan; execution
+revalidates folders through backup source preflight. This does not provide an
+atomic filesystem snapshot or protect against later source changes.
+
 Transport admission resolves the selected remote's named wrapper/upstream graph,
 including environment-defined accounts. Certificate and HTTPS-downgrade overrides
 are rejected. Composite quoting or inline connection syntax that cannot be
 inspected is rejected with guidance rather than silently accepted. Unrelated
 remote sections do not affect the selected connection's result.
+
+
+For rclone SFTP, this policy requires pinned host keys or a known-hosts file,
+rejects disabled checking (`known_hosts_file=none`) even alongside pins, and
+rejects external SSH commands, automatic key acceptance and global/CLI trust
+overrides. Supported per-remote environment settings are included in inspection.
+Configuration checks establish policy eligibility, not proof of the connected
+server's identity; rclone verifies that identity during connection. The policy
+also applies through supported wrappers. It does not rewrite independently
+managed mount services or replace restic's OpenSSH configuration.

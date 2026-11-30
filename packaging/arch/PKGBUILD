@@ -1,6 +1,6 @@
 # Maintainer: David Bolin <fds.bolin@gmail.com>
 pkgname=vaultbox
-pkgver=0.3.4
+pkgver=0.3.5
 pkgrel=1
 pkgdesc='Native cloud storage manager and encrypted local/remote backups for Linux'
 arch=('x86_64')

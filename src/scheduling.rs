@@ -24,6 +24,8 @@ pub enum Readiness {
     DestinationDrive,
     DestinationNetwork,
     CheckingSources,
+    CheckingCredentials,
+    LoadingPlans,
     SourceAttention,
     Offline,
     Laptop(&'static str),
@@ -49,6 +51,12 @@ impl Readiness {
     pub fn explanation(self) -> &'static str {
         match self {
             Self::Laptop(reason) => reason,
+            Self::LoadingPlans => {
+                "Loading saved plans in the background. Scheduling waits until loading finishes."
+            }
+            Self::CheckingCredentials => {
+                "Checking the backup password file in the background. No backup has started."
+            }
             Self::CheckingSources => {
                 "Checking selected backup folders and exclusions in the background. No backup has started."
             }
@@ -102,6 +110,10 @@ impl Readiness {
                     "paused for this session"
                 } else if self == Self::Pending {
                     "waiting for current backup"
+                } else if self == Self::LoadingPlans {
+                    "loading saved plans"
+                } else if self == Self::CheckingCredentials {
+                    "checking credentials"
                 } else if self == Self::CheckingSources {
                     "checking selected folders"
                 } else if self == Self::SourceAttention {
@@ -166,13 +178,12 @@ pub fn readiness(
     }
     if !(credentials.remembered(&plan.config.repository)
         && credentials.available(&plan.config.repository))
-        && !plan
-            .config
-            .password_file
-            .as_ref()
-            .is_some_and(|p| p.is_file())
     {
-        return Readiness::Credentials;
+        match jobs.plan_password_file_exists(plan) {
+            Some(true) => {}
+            Some(false) => return Readiness::Credentials,
+            None => return Readiness::CheckingCredentials,
+        }
     }
     let guarded_sources = plan.guarded_sources();
     if !guarded_sources.is_empty() && jobs.source_problem(&guarded_sources).is_some() {
@@ -326,7 +337,7 @@ mod tests {
     fn settle_plans(runtime: &mut Runtime, plans: &Plans) {
         runtime.watch_plans(&plans.items);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-        while plans.items.iter().any(|plan| {
+        while plans.items.iter().filter(|plan| plan.enabled).any(|plan| {
             matches!(
                 runtime.plan_status(plan),
                 crate::plan_monitor::Status::Checking
@@ -657,6 +668,20 @@ mod tests {
         };
         let guards = vec![guard.clone()];
         plans.items[0].source_mounts = Some(guards.clone());
+        // Changing remembered mounts changes the inspection request. It must
+        // obtain fresh observations instead of inheriting the old readiness.
+        assert_eq!(
+            readiness(
+                &plans.items[0],
+                Some(&profile),
+                &jobs,
+                &credentials,
+                false,
+                false
+            ),
+            Readiness::CheckingCredentials
+        );
+        settle_plans(&mut jobs, &plans);
         let write_report = |uuid: &str, target: &std::path::Path| {
             std::fs::write(&report, serde_json::json!({"filesystems":[{"target":target,"uuid":uuid,"fstype":"ext4","fsroot":"/"}]}).to_string()).unwrap();
         };
@@ -836,6 +861,8 @@ mod tests {
             plans.items[0].enabled = expected != Readiness::Disabled;
             if expected == Readiness::Credentials {
                 std::fs::remove_file(profile.config.password_file.as_ref().unwrap()).unwrap();
+                jobs.watch_plans(&[]);
+                settle_plans(&mut jobs, &plans);
             }
             if expected == Readiness::ChangedProvider {
                 candidate.config.repository = "different".into();
@@ -866,6 +893,8 @@ mod tests {
             assert_eq!(plans.items[0].next_due, 1);
         }
         std::fs::write(profile.config.password_file.as_ref().unwrap(), "fixture").unwrap();
+        jobs.watch_plans(&[]);
+        settle_plans(&mut jobs, &plans);
         dispatch_due(
             &mut plans,
             &d.path().join("plans.json"),

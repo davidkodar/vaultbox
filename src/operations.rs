@@ -1172,6 +1172,43 @@ pub fn execute(
 mod tests {
     use super::*;
     #[test]
+    fn backup_rejects_selected_directory_link_before_contacting_repository() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("real folder");
+        fs::create_dir(&source).unwrap();
+        fs::write(source.join("important.txt"), "must not be silently omitted").unwrap();
+        let selected = temp.path().join("selected link");
+        std::os::unix::fs::symlink(&source, &selected).unwrap();
+        let mut config = vaultbox::Config::defaults(temp.path());
+        config.excludes = temp.path().join("excludes");
+        fs::write(&config.excludes, "").unwrap();
+        config.repository = temp.path().join("absent repository").display().to_string();
+        let task = Task::Backup {
+            folders: vec![selected],
+            computer: None,
+            tag: None,
+            source_mounts: None,
+            extra_excludes: vec![],
+            expected_excludes: None,
+            wait_for_network: false,
+            conditions: Default::default(),
+        };
+        let Err(error) = execute(
+            &task,
+            &Runtime {
+                config: &config,
+                password: "unused",
+                rclone_config: None,
+            },
+            &AtomicBool::new(false),
+            |_| {},
+        ) else {
+            panic!("a selected directory link must not start a backup");
+        };
+        assert!(error.to_string().contains("Select the real target folder"));
+        assert!(!std::path::Path::new(&config.repository).exists());
+    }
+    #[test]
     fn sandbox_rejects_host_recovery_jobs_but_keeps_backup_browsing() {
         let install = Task::OpenPackageInstaller {
             manager: "pacman".into(),
