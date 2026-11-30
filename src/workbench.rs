@@ -1024,7 +1024,11 @@ impl Workbench {
                 .source_problem(std::slice::from_ref(drive))
                 .is_some()
         {
-            return Some(crate::local_backup::WAITING);
+            return Some(if drive.is_network() {
+                crate::local_backup::WAITING_NETWORK
+            } else {
+                crate::local_backup::WAITING
+            });
         }
         if let Task::Backup {
             source_mounts: Some(guards),
@@ -2564,7 +2568,7 @@ wait_for_network: true, conditions: Default::default(),
                 if !plan.enabled { ui.small("Run now performs one backup. Enable scheduled backups in Edit plan for recurring protection."); }
                 ui.add_space(8.);
                 ui.horizontal_wrapped(|ui|{
-                    if ui.add_enabled(same && !self.runtime.blocked() && !pending,egui::Button::new(if self.runtime.condition_wait(&plan.conditions, &plan.config.repository).is_some() { "Run anyway" } else { "Run now" })).on_hover_text("One manual run ignores power and metered preferences; bandwidth limits and drive/restore safeguards still apply").clicked(){self.enqueue(p,plan.task());}
+                    if ui.add_enabled(same && !self.runtime.blocked() && !pending,egui::Button::new(if self.runtime.condition_wait(&plan.conditions, &plan.config).is_some() { "Run anyway" } else { "Run now" })).on_hover_text("One manual run ignores power and metered preferences; bandwidth limits and drive/restore safeguards still apply").clicked(){self.enqueue(p,plan.task());}
                     if ui.add_enabled(same && !self.runtime.blocked(),egui::Button::new("Edit plan…")).clicked(){match plan_folder_text(&plan.folders) { Ok(text) => { self.plan_folders=text;self.plan_new=false;self.plan_edit=Some(plan.clone()); }, Err(error) => self.error=Some(error.to_string()) }}
                     ui.menu_button("More", |ui| {
                         if ui.add_enabled(same && !self.runtime.blocked(),egui::Button::new("Preview retention")).clicked(){self.enqueue(p,Task::RetentionPreview {tag:plan.tag(),policy:plan.retention.clone()});ui.close_menu();}
@@ -2574,7 +2578,7 @@ wait_for_network: true, conditions: Default::default(),
                 ui.collapsing("Source folders and scheduling details", |ui| {
                     for folder in &plan.folders { ui.label(folder.display().to_string()); }
                     if readiness == crate::scheduling::Readiness::Ready { ui.label(readiness.explanation()); }
-                    if plan.wait_for_network && crate::network_status::remote_repository(&plan.config.repository) {
+                    if plan.wait_for_network && crate::network_status::config_uses_network(&plan.config) {
                         ui.small(match self.runtime.network_state() {
                             crate::network_status::State::Available => "Network interface available; provider reachability is checked when the backup runs.",
                             crate::network_status::State::Offline => "No active network interface detected. Reconnecting releases waiting automatic backups.",

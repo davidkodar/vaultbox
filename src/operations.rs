@@ -797,6 +797,13 @@ pub fn execute(
             {
                 watched.push(guard.clone());
             }
+            watched.extend(runtime.config.destination_drive.clone());
+            if watched
+                .iter()
+                .any(|guard| matches!(guard.fstype.as_str(), "cifs" | "smb3"))
+            {
+                vaultbox::smb_compatibility(&mut cmd);
+            }
             crate::source_mounts::during_backup(&watched, cancel, || {
                 process::run(&mut cmd, Duration::from_secs(86400), cancel, move |line| {
                     if let Some(report) = backup_summary(&line) {

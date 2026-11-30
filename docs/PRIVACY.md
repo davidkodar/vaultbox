@@ -11,6 +11,7 @@ provider, browser, operating system or installed command-line tools.
 
 | Action | Where the connection goes |
 | --- | --- |
+| NAS backup or restore (development version) | Linux-mounted NFS/SMB share; Linux owns NAS login, restic uses the separate backup password |
 | Local/USB backup or restore | Mounted filesystem through local restic; no cloud authorization is required |
 | Browse, transfer, mount or back up | Your configured provider, through local rclone, restic or SSH |
 | Google Drive, OneDrive or Dropbox setup | Provider authorization in your browser; rclone receives an access grant |
@@ -30,7 +31,7 @@ Review the provider's consent screen before granting access.
 | Managed cloud credentials, tokens and crypt secrets | `~/.config/vaultbox/cloud/rclone.conf`, encrypted; associated `store.json` contains recovery metadata |
 | Remembered unlock keys and backup passwords | Optional desktop Secret Service wallet, protected according to the wallet's configuration |
 | Existing external rclone configuration or restic password file | Original location and protection; migration does not automatically remove the original |
-| Profiles, plans and settings | Vaultbox configuration files; may contain addresses, names, folder paths and remembered filesystem UUIDs, not encrypted by the cloud store |
+| Profiles, plans and settings | Vaultbox configuration files; may contain addresses, names, folder paths and remembered filesystem UUIDs or NAS share addresses, not encrypted by the cloud store |
 | Action history and job records | `~/.local/state/vaultbox/history.jsonl` and `jobs.json`; private file permissions, not cloud-store encryption |
 | Mounted-drive cache, downloads and restored files | Configured local locations; may contain decrypted file contents |
 

@@ -100,6 +100,7 @@ impl Action {
     fn label(&self) -> &str {
         match self {
             Self::AccountTypes => "Inspect provider capabilities",
+            Self::LocalBackup(spec) if spec.drive.is_network() => "Set up NAS backup",
             Self::LocalBackup(_) => "Set up local backup drive",
             Self::ReloadExclusions => "Reload saved exclusions",
             Self::Startup(_, enabled, _) => {
@@ -1384,6 +1385,7 @@ impl Gui {
                 ui.small(match self.c.capacity_source {
                 CapacitySource::Ssh => "Reported by the storage server · Shared space for files, backups and other data",
                 CapacitySource::Rclone => "Reported by the provider · Account quota may include data outside Vaultbox",
+                CapacitySource::Local if self.c.destination_drive.as_ref().is_some_and(|d| d.is_network()) => "Reported by the network share · May reflect its filesystem or user quota, not the NAS's total disk capacity",
                 CapacitySource::Local => "Reported by the mounted filesystem · Space shared with other files on this drive",
             });
             } else {
@@ -1513,10 +1515,14 @@ impl Gui {
         }
     }
     fn files(&mut self, ui: &mut egui::Ui) {
-        if self.c.destination_drive.is_some() {
+        if let Some(drive) = &self.c.destination_drive {
             Self::heading(
                 ui,
-                "Encrypted local backups",
+                if drive.is_network() {
+                    "Encrypted NAS backups"
+                } else {
+                    "Encrypted local backups"
+                },
                 "Browse saved files through Backups. The repository on disk contains encrypted restic data, not ordinary copies of your files.",
             );
             if ui.button("Browse saved backups").clicked() {
@@ -2216,7 +2222,7 @@ impl Gui {
                 if checked {
                     ui.small(if self.status.capacity.is_some() {
                         if self.c.capacity_source == CapacitySource::Local {
-                            "Local access: the drive identity and capacity request succeeded."
+                            "Mounted storage: the filesystem identity and capacity request succeeded."
                         } else {
                             "Provider access: the capacity request succeeded. Backup repository access is tested separately when you load or check backups."
                         }
@@ -2347,7 +2353,14 @@ impl Gui {
                         SecuritySection::Connection => vec![
                             (
                                 "Connection",
-                                if self.c.capacity_source == CapacitySource::Local {
+                                if self
+                                    .c
+                                    .destination_drive
+                                    .as_ref()
+                                    .is_some_and(|d| d.is_network())
+                                {
+                                    "NAS share · mount identity protected".into()
+                                } else if self.c.capacity_source == CapacitySource::Local {
                                     "Local filesystem · drive identity protected".into()
                                 } else if self.c.capacity_source == CapacitySource::Ssh {
                                     "SSH / SFTP".into()
@@ -2357,7 +2370,13 @@ impl Gui {
                             ),
                             (
                                 "Account",
-                                if self.c.capacity_source == CapacitySource::Ssh {
+                                if let Some(drive) = &self.c.destination_drive {
+                                    if drive.is_network() {
+                                        "Managed by Linux".into()
+                                    } else {
+                                        "No account required".into()
+                                    }
+                                } else if self.c.capacity_source == CapacitySource::Ssh {
                                     self.c.ssh_alias.clone()
                                 } else {
                                     self.c.quota_remote.clone()
@@ -2784,6 +2803,9 @@ impl Gui {
             "Storage providers",
             "Your storage accounts and the workflows configured for each one.",
         );
+        if ui.button("NAS or network storage…").clicked() {
+            self.local_backup = Some(crate::local_backup::Wizard::network());
+        }
         if ui.button("Local or USB backup drive…").clicked() {
             self.local_backup = Some(Default::default());
         }
@@ -2859,7 +2881,7 @@ impl Gui {
                     ui.small("The logo identifies the service visually; it does not verify the connection. Select a logo for custom-named or imported storage.");
                     if let Some(drive) = &p.config.destination_drive {
                         ui.label("No cloud account is required. Manage the repository password in Backups.");
-                        ui.label(format!("Expected filesystem: {} · {}", drive.uuid, drive.target.display()));
+                        ui.label(format!("Expected filesystem: {} · {}", drive.label(), drive.target.display()));
                     } else {
                     ui.small("Reconnect an existing account or manage its access permissions.");
                     if self.account_types.is_none() && ui.button("Check account capabilities").clicked() {
@@ -3058,11 +3080,7 @@ impl Gui {
                     if self.workbench.active() {
                         wizard.failed("Wait for the current storage job to finish, then enter the password and retry.".into());
                     } else {
-                        self.send(
-                            Action::LocalBackup(Box::new(spec)),
-                            password.to_string(),
-                            false,
-                        );
+                        self.send(Action::LocalBackup(spec), password.to_string(), false);
                     }
                 }
                 Some(crate::local_backup::Choice::Add(profile)) => {
@@ -3165,10 +3183,10 @@ impl Gui {
                             field(ui,"Display name",&mut c.name);
                             ui.add_space(8.);
                             if let Some(drive) = &c.destination_drive {
-                                ui.strong("Protected local backup drive");
+                                ui.strong(if drive.is_network() { "Protected NAS backup" } else { "Protected local backup drive" });
                                 ui.label(&c.repository);
                                 ui.label(format!("{} · {}", drive.fstype, drive.target.display()));
-                                ui.small("The repository and filesystem identity are kept together. To use a new location, connect it through Local or USB drive → Connect existing backup.");
+                                ui.small("The repository and filesystem identity are kept together. To use a new location, connect it through Local or USB drive or NAS setup → Connect existing backup.");
                             } else {
                             field(ui,"Provider remote",&mut c.quota_remote);
                             ui.small("Existing rclone account, for example my-drive:. This is also the underlying account for an encrypted drive.");
@@ -4309,6 +4327,11 @@ impl Gui {
             self.cloud_credentials.prepare_guided(ctx);
             self.credential_guide = true;
             self.wizard = Some(wizard);
+            return;
+        }
+        if outcome.network {
+            wizard.cancel();
+            self.local_backup = Some(crate::local_backup::Wizard::network());
             return;
         }
         if outcome.local {

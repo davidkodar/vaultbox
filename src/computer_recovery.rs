@@ -719,7 +719,7 @@ mod tests {
         .unwrap();
         let result = crate::operations::execute(
             &crate::jobs::Task::Backup {
-                computer: Some(recipe.clone()),
+                computer: Some(Box::new(recipe.clone())),
                 folders: sources.clone(),
                 tag: Some("vaultbox-plan-fixture".into()),
                 source_mounts: None,

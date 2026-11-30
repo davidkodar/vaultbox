@@ -102,10 +102,15 @@ pub fn status(c: &Config, cancel: &AtomicBool) -> Status {
         s.checks.push((
             s.capacity.is_some(),
             format!(
-                "Local drive identity and capacity · {} · {} · UUID {}",
+                "{} identity and capacity · {} · {} · {}",
+                if drive.is_network() {
+                    "Network share"
+                } else {
+                    "Local drive"
+                },
                 drive.fstype,
                 drive.target.display(),
-                drive.uuid
+                drive.label()
             ),
         ));
     }

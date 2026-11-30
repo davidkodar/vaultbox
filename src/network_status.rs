@@ -15,6 +15,13 @@ pub enum State {
 pub const WAITING: &str = "Waiting for a network connection — automatic backup has not started";
 pub type Probe = Arc<dyn Fn() -> State + Send + Sync>;
 
+pub fn config_uses_network(config: &vaultbox::Config) -> bool {
+    config
+        .destination_drive
+        .as_ref()
+        .is_some_and(|d| d.is_network())
+        || remote_repository(&config.repository)
+}
 pub fn remote_repository(repository: &str) -> bool {
     [
         "sftp:", "s3:", "gs:", "azure:", "b2:", "swift:", "rest:", "rclone:",
@@ -138,6 +145,21 @@ mod tests {
         assert!(!usable(libc::IFF_UP as u32, libc::AF_INET));
         assert!(!usable(libc::IFF_RUNNING as u32, libc::AF_INET));
         assert!(!usable(up, libc::AF_PACKET));
+    }
+    #[test]
+    fn mounted_nas_destinations_use_network_preferences_despite_local_paths() {
+        let mut config = vaultbox::Config::defaults(std::path::Path::new("/home/fixture"));
+        config.repository = "/mnt/nas/repo".into();
+        assert!(!config_uses_network(&config));
+        config.destination_drive = Some(vaultbox::DriveIdentity {
+            folder: "/mnt/nas/repo".into(),
+            target: "/mnt/nas".into(),
+            uuid: String::new(),
+            network_source: Some("nas:/backup".into()),
+            fstype: "nfs4".into(),
+            fsroot: "/".into(),
+        });
+        assert!(config_uses_network(&config));
     }
     #[test]
     fn local_repositories_are_not_network_gated() {

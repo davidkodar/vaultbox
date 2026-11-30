@@ -17,9 +17,71 @@ use std::{
 pub struct DriveIdentity {
     pub folder: PathBuf,
     pub target: PathBuf,
+    #[serde(default)]
     pub uuid: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_source: Option<String>,
     pub fstype: String,
     pub fsroot: String,
+}
+
+impl DriveIdentity {
+    pub fn network_filesystem(kind: &str) -> bool {
+        matches!(kind, "nfs" | "nfs4" | "cifs" | "smb3")
+    }
+    pub fn is_network(&self) -> bool {
+        self.network_source.is_some()
+    }
+    pub fn label(&self) -> &str {
+        self.network_source.as_deref().unwrap_or(&self.uuid)
+    }
+    pub fn valid(&self) -> bool {
+        let identity = match &self.network_source {
+            Some(source) => {
+                let address = if matches!(self.fstype.as_str(), "cifs" | "smb3") {
+                    source.strip_prefix("//").and_then(|s| s.split_once('/'))
+                } else if matches!(self.fstype.as_str(), "nfs" | "nfs4") {
+                    source.split_once(":/")
+                } else {
+                    None
+                };
+                self.uuid.is_empty()
+                    && !source.chars().any(char::is_control)
+                    && !source.contains(['@', '?', '#'])
+                    && address.is_some_and(|(host, share)| {
+                        !host.is_empty()
+                            && (!share.is_empty() || matches!(self.fstype.as_str(), "nfs" | "nfs4"))
+                    })
+            }
+            None => !self.uuid.is_empty() && !Self::network_filesystem(&self.fstype),
+        };
+        identity
+            && self.folder.is_absolute()
+            && self.target.is_absolute()
+            && self.folder.starts_with(&self.target)
+            && !self.fstype.is_empty()
+            && self.fsroot.starts_with('/')
+            && [&self.folder, &self.target, Path::new(&self.fsroot)]
+                .iter()
+                .all(|p| !p.components().any(|c| c == std::path::Component::ParentDir))
+    }
+}
+
+/// Restic documents this compatibility setting for Linux CIFS mounts. Apply
+/// only to the child command, preserving unrelated Go runtime settings.
+pub fn smb_compatibility(cmd: &mut Command) {
+    let current = match cmd.get_envs().find(|(key, _)| *key == "GODEBUG") {
+        Some((_, value)) => value
+            .map(|v| v.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        None => std::env::var("GODEBUG").unwrap_or_default(),
+    };
+    let mut values: Vec<_> = current
+        .split(',')
+        .filter(|s| !s.is_empty() && !s.starts_with("asyncpreemptoff="))
+        .collect();
+    values.push("asyncpreemptoff=1");
+    cmd.env("GODEBUG", values.join(","));
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
@@ -124,17 +186,11 @@ impl Config {
                 self.capacity_source == CapacitySource::Local
                     && !self.vault_enabled
                     && self.backup_enabled,
-                "Protected local storage supports the backup workflow only"
+                "Protected mounted storage supports the backup workflow only"
             );
             ensure!(
-                drive.folder.is_absolute()
-                    && drive.folder == Path::new(&self.repository)
-                    && drive.target.is_absolute()
-                    && drive.folder.starts_with(&drive.target)
-                    && !drive.uuid.is_empty()
-                    && !drive.fstype.is_empty()
-                    && drive.fsroot.starts_with('/'),
-                "Local destination identity does not match the repository; reconnect it through Local or USB drive setup"
+                drive.valid() && drive.folder == Path::new(&self.repository),
+                "Destination identity does not match the repository; reconnect it through Local or USB drive or NAS setup"
             );
         }
         if self.capacity_source == CapacitySource::Local {
@@ -191,6 +247,9 @@ impl Config {
     pub fn restic(&self) -> Command {
         let mut cmd = Command::new("restic");
         if let Some(drive) = &self.destination_drive {
+            if drive.is_network() && matches!(drive.fstype.as_str(), "cifs" | "smb3") {
+                smb_compatibility(&mut cmd);
+            }
             // A command launched without the checked process adapter must fail closed.
             cmd.env("RESTIC_REPOSITORY", "/proc/self/fd/-1").env(
                 "VAULTBOX_DESTINATION_GUARD",
@@ -311,6 +370,58 @@ pub fn save_excludes(path: &Path, original: &str, updated: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn mounted_storage_identities_preserve_disks_and_reject_unsafe_network_paths() {
+        let mut disk: DriveIdentity = serde_json::from_value(serde_json::json!({
+            "folder":"/mnt/backup/repo", "target":"/mnt/backup", "uuid":"disk-id", "fstype":"ext4", "fsroot":"/"
+        })).unwrap();
+        assert!(disk.valid());
+        assert!(
+            !serde_json::to_string(&disk)
+                .unwrap()
+                .contains("network_source")
+        );
+        disk.fstype = "nfs4".into();
+        disk.network_source = Some("nas:/".into());
+        assert!(
+            !disk.valid(),
+            "Network identity must not masquerade as a UUID disk"
+        );
+        disk.uuid.clear();
+        assert!(disk.valid());
+        disk.folder = "/mnt/backup/../../etc".into();
+        assert!(!disk.valid());
+        disk.folder = "/mnt/backup/repo".into();
+        disk.fstype = "cifs".into();
+        for source in ["//nas/share", "//192.168.1.2/backups"] {
+            disk.network_source = Some(source.into());
+            assert!(disk.valid());
+        }
+        for source in [
+            "//nas/",
+            "//user:password@nas/share",
+            "//nas/share?secret=x",
+            "//nas/share\n",
+        ] {
+            disk.network_source = Some(source.into());
+            assert!(!disk.valid());
+        }
+    }
+    #[test]
+    fn smb_compatibility_preserves_other_runtime_options_and_is_idempotent() {
+        let mut cmd = Command::new("restic");
+        cmd.env("GODEBUG", "foo=1,asyncpreemptoff=0,bar=2");
+        smb_compatibility(&mut cmd);
+        smb_compatibility(&mut cmd);
+        assert_eq!(
+            cmd.get_envs()
+                .find(|(k, _)| *k == "GODEBUG")
+                .unwrap()
+                .1
+                .unwrap(),
+            "foo=1,bar=2,asyncpreemptoff=1"
+        );
+    }
     #[test]
     fn restic_password_file_arguments_match_regular_file_prompt_policy() {
         let d = tempfile::tempdir().unwrap();

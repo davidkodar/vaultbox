@@ -637,11 +637,7 @@ fn computer_recovery_requires_review_and_queues_selected_components_with_exclusi
                 |_| {},
             )
             .unwrap_err();
-            assert!(
-                error
-                    .to_string()
-                    .contains("Source drive unavailable or changed")
-            );
+            assert!(error.to_string().contains("Storage unavailable or changed"));
             assert!(
                 !root.join("backup-args").exists(),
                 "Wrong drive must prevent restic from starting"
@@ -1430,6 +1426,72 @@ fn local_backup_import_uses_drive_checks_without_cloud_setup() {
             assert!(!root.join("config/vaultbox/cloud.enabled").exists());
             h.click("Files");
             h.wait_for("Encrypted local backups");
+            assert!(
+                h.jobs().is_empty(),
+                "Raw repository browsing must not enqueue rclone file operations"
+            );
+        },
+    );
+}
+
+#[test]
+fn nas_backup_import_guides_users_without_cloud_or_nas_passwords() {
+    isolated(
+        "gui::workflow_tests::nas_backup_import_guides_users_without_cloud_or_nas_passwords",
+        |root| {
+            fs::write(
+                root.join("bin/findmnt"),
+                "#!/bin/sh\n/bin/cat \"$VAULTBOX_UI_ROOT/network-mount.json\"\n",
+            )
+            .unwrap();
+            fs::write(root.join("network-mount.json"), serde_json::json!({"filesystems":[{"target":root,"source":"nas:/backups","fstype":"nfs4","fsroot":"/"}]}).to_string()).unwrap();
+            let mut h = Harness::new(root, egui::vec2(1440., 1100.));
+            fs::write(
+                root.join("bin/mountpoint"),
+                "#!/bin/sh\n[ \"$1\" = '-q' ] && exit 32\nexit 1\n",
+            )
+            .unwrap();
+            fs::create_dir(root.join("local-repository")).unwrap();
+            h.click("Add storage");
+            h.click("NAS or network storage…");
+            h.wait_for("NAS or network storage");
+            let wizard = h.app.local_backup.as_mut().unwrap();
+            wizard.existing = true;
+            wizard.name = "NAS fixture".into();
+            wizard.path = root.join("local-repository").display().to_string();
+            wizard.password = "fixture-only-secret".into();
+            h.click("Check this share");
+            h.wait_for("Network share identified");
+            h.click("Continue to backup protection");
+            h.click("Verify existing backup");
+            h.wait_for("Encrypted NAS backup ready");
+            h.app.quit = true;
+            h.wait_for("Close Vaultbox?");
+            assert!(h.app.local_backup.as_ref().unwrap().created.is_some());
+            h.click("Keep Vaultbox open");
+            h.wait_for("Encrypted NAS backup ready");
+            h.wait_idle();
+            h.click("Add backup destination");
+            h.wait_for("NAS fixture");
+            h.wait_for("Your backup protection");
+            assert_eq!(h.app.c.name, "NAS fixture");
+            assert_eq!(
+                h.app
+                    .c
+                    .destination_drive
+                    .as_ref()
+                    .unwrap()
+                    .network_source
+                    .as_deref(),
+                Some("nas:/backups")
+            );
+            assert_eq!(
+                h.app.c.repository,
+                root.join("local-repository").display().to_string()
+            );
+            assert!(!root.join("config/vaultbox/cloud.enabled").exists());
+            h.click("Files");
+            h.wait_for("Encrypted NAS backups");
             assert!(
                 h.jobs().is_empty(),
                 "Raw repository browsing must not enqueue rclone file operations"

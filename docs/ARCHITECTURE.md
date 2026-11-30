@@ -22,7 +22,7 @@ Vaultbox does not implement its own encryption or backup format.
 | Encryption | `provision.rs`, `security.rs` | New crypt/restic workflows, recovery acknowledgment and configuration checks |
 | Local recovery | `recovery_apply.rs`, `recovery_ui.rs` | Reviewed file selection, revalidation, non-executable history summaries and durable undo receipts |
 | Backups | `plans.rs`, `scheduling.rs`, `retention.rs` | Saved plans, shared readiness/dispatch, stable tags and exact-ID retention decisions |
-| Local destinations | `local_backup.rs`, `source_mounts.rs` | Guided creation/import, filesystem identity checks, pinned repository access and native capacity |
+| Mounted destinations | `local_backup.rs`, `source_mounts.rs` | Guided creation/import, filesystem identity checks, pinned repository access and native capacity |
 | Mounts | `mount_setup.rs`, `mount_monitor.rs`, `service_status.rs` | Generated user units, reviewed cache edits, VFS monitoring and service status |
 | Desktop | `background.rs`, `startup.rs`, `file_picker.rs`, `file_manager.rs` | Tray/control socket, login startup, portals and file-manager launch |
 | Supporting data | `history.rs`, `capacity.rs`, `tool_checks.rs` | Action history, exact byte counters and executable checks |
@@ -90,7 +90,7 @@ The queued job is the dispatch intent: an interruption between the two writes
 leaves a visible interrupted job whose recovery hold prevents automatic replay. Disabled or blocked plans
 never advertise an unconditional next run.
 
-## Local repository execution
+## Mounted repository execution
 
 A protected local profile persists `destination_drive` alongside its repository
 path. Scheduling and queued execution wait for that identity; process execution
@@ -107,6 +107,22 @@ channels; this does not change restic's existing password transport or policy.
 Tool builders still encode repository/configuration selection in command arguments
 and guard metadata, interpreted by the launch helpers. Build a fresh command for
 each launch because preparation may install a descriptor-dependent pre-exec hook.
+
+In the development version, the same boundary supports Linux-mounted NFS/NFS4
+and CIFS/SMB3 shares. `DriveIdentity` retains legacy disk UUIDs and adds an optional
+network source. Network identities require an empty UUID and match source, mount
+target, filesystem type and root. Their monitor reads the kernel mount table without
+statting a potentially stalled NAS. Missing, changed, nested replacement or ambiguous
+stacked mounts fail closed. Identity checks do not authenticate a server: Linux's
+mount configuration owns protocol security and login. The GUI inspection is
+single-flight even across dialog closure. Linux hard-mount syscalls can outlive
+cancellation; filesystem operations stay off the GUI thread.
+
+Mounted NAS destinations use automatic network/laptop conditions. Destination
+identities are monitored during backup as well as before launch; a detected change
+makes the run incomplete. Restic CIFS commands get its documented compatibility
+setting without changing the parent environment. Network share capacity reports
+filesystem counters, which can reflect a quota rather than physical NAS capacity.
 
 New setup uses a new child directory and refuses existing folders; import verifies
 access to an existing repository. Local profiles are backup-only and reject raw

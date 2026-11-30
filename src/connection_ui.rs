@@ -8,6 +8,7 @@ pub struct Outcome {
     pub add: bool,
     pub protection: bool,
     pub local: bool,
+    pub network: bool,
 }
 fn card(ui: &mut egui::Ui, draw: impl FnOnce(&mut egui::Ui)) {
     egui::Frame::group(ui.style())
@@ -336,6 +337,7 @@ pub fn show(ctx: &egui::Context, wizard: &mut Wizard, can_add: bool) -> Outcome 
                     }
                     if !allowed { ui.label("Review and accept the iCloud sign-in method above to continue."); }
                     if !wizard.renewal && ui.button("Local or USB drive…").clicked(){result.local=true;}
+                    if !wizard.renewal && ui.button("NAS or network storage…").clicked(){result.network=true;}
                     if !wizard.renewal && ui.button("Import existing").clicked(){result.import=true;}
                 }
                 if ui.add_enabled(!wizard.saving(),egui::Button::new(if phase==Phase::Saved { if wizard.renewal { "Done" } else { "Close without adding" } }else{"Cancel setup"})).clicked(){result.close=true;}

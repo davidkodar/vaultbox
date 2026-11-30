@@ -11,6 +11,7 @@ struct Record {
     repository: String,
     access: String,
     drive_uuid: Option<String>,
+    network_share: Option<String>,
     instructions: Vec<String>,
 }
 fn escape(s: &str) -> String {
@@ -34,10 +35,11 @@ fn record(profile: &Profile) -> Record {
     };
     Record {
         format: 1, created: crate::history::now(), provider: c.name.clone(), repository,
-        access: if c.destination_drive.is_some() { "Reconnect the original local drive. Do not format it." }
+        access: if c.destination_drive.as_ref().is_some_and(|d| d.is_network()) { "Reconnect the original NAS share in Linux at the same mount location, then use NAS or network storage to connect the EXISTING repository. Keep the NAS login and backup encryption password separately." } else if c.destination_drive.is_some() { "Reconnect the original local drive. Do not format it." }
         else if c.repository.starts_with("sftp:") { "Recreate the SSH connection with your original host, port, account and trusted host key. Keep the SSH private key and its passphrase separately." }
         else { "Reconnect the original storage account in Add storage. Cloud sign-in may require your provider and two-factor authentication." }.into(),
-        drive_uuid: c.destination_drive.as_ref().map(|d| d.uuid.clone()),
+        drive_uuid: c.destination_drive.as_ref().filter(|d| !d.is_network()).map(|d| d.uuid.clone()),
+        network_share: c.destination_drive.as_ref().and_then(|d| d.network_source.clone()),
         instructions: [
             "Install Vaultbox on a compatible Linux system: https://davidkodar.github.io/vaultbox/",
             "Reconnect the original storage, then connect the EXISTING backup repository. Do not initialize, format or prune it.",
@@ -57,6 +59,9 @@ fn documents(profile: &Profile) -> Result<Vec<(String, Vec<u8>)>> {
     );
     if let Some(uuid) = &record.drive_uuid {
         text.push_str(&format!("Expected drive UUID: {uuid}\n"));
+    }
+    if let Some(share) = &record.network_share {
+        text.push_str(&format!("Expected NAS share: {share}\n"));
     }
     for (i, step) in record.instructions.iter().enumerate() {
         text.push_str(&format!("\n{}. {}\n", i + 1, step));

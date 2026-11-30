@@ -131,7 +131,7 @@ pub fn waits_for_network(job: &Job) -> bool {
                 ..
             }
         )
-        && crate::network_status::remote_repository(&job.config.repository)
+        && crate::network_status::config_uses_network(&job.config)
 }
 pub fn uses_cloud(job: &Job) -> bool {
     !matches!(
@@ -722,11 +722,11 @@ impl Runtime {
     pub fn condition_wait(
         &self,
         policy: &crate::backup_conditions::Policy,
-        repository: &str,
+        config: &vaultbox::Config,
     ) -> Option<&'static str> {
         policy.waiting(
             self.conditions_monitor.state(),
-            crate::network_status::remote_repository(repository),
+            crate::network_status::config_uses_network(config),
         )
     }
     pub fn network_state(&self) -> crate::network_status::State {
@@ -780,9 +780,7 @@ impl Runtime {
         }
         if job.automatic
             && let Task::Backup { conditions, .. } = &job.task
-            && self
-                .condition_wait(conditions, &job.config.repository)
-                .is_some()
+            && self.condition_wait(conditions, &job.config).is_some()
         {
             return;
         }
@@ -846,7 +844,7 @@ impl Runtime {
                 && conditions.observed()
                 && let Some(reason) = conditions.waiting(
                     crate::backup_conditions::inspect(),
-                    crate::network_status::remote_repository(&job.config.repository),
+                    crate::network_status::config_uses_network(&job.config),
                 )
             {
                 let _ = tx.send(Message::ConditionsUnavailable(reason.into()));
@@ -2321,6 +2319,7 @@ mod tests {
             folder: d.path().into(),
             target: d.path().into(),
             uuid: "fixture-drive".into(),
+            network_source: None,
             fstype: "ext4".into(),
             fsroot: "/".into(),
         };

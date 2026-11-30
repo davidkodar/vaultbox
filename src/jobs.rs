@@ -47,7 +47,7 @@ pub enum Task {
     },
     Backup {
         #[serde(default)]
-        computer: Option<crate::computer_recovery::Recipe>,
+        computer: Option<Box<crate::computer_recovery::Recipe>>,
         /// Explicit extra exclusions reviewed for this one-off backup.
         #[serde(default)]
         extra_excludes: Vec<String>,

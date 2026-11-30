@@ -1,4 +1,4 @@
-//! Opt-in, UUID-based source-drive protection. All probes run off the GUI thread.
+//! Mounted-storage protection using disk UUIDs or network share identities. All probes run off the GUI thread.
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use std::{
@@ -16,6 +16,7 @@ pub use vaultbox::DriveIdentity as Guard;
 #[derive(Deserialize)]
 struct Mount {
     target: PathBuf,
+    #[serde(default)]
     uuid: Option<String>,
     #[serde(default)]
     source: Option<String>,
@@ -33,7 +34,24 @@ fn parse(folder: &Path, text: &str) -> Result<Guard> {
         "Cannot identify a single mounted filesystem for {}",
         folder.display()
     );
-    let mut m = report.filesystems.remove(0);
+    identity_from_mount(folder, report.filesystems.remove(0))
+}
+fn identity_from_mount(folder: &Path, mut m: Mount) -> Result<Guard> {
+    if Guard::network_filesystem(&m.fstype) {
+        let guard = Guard {
+            folder: folder.into(),
+            target: m.target,
+            uuid: String::new(),
+            network_source: m.source,
+            fstype: m.fstype,
+            fsroot: m.fsroot,
+        };
+        ensure!(
+            guard.valid(),
+            "Cannot identify this network share. Select a mounted NFS or SMB share without credentials in its address"
+        );
+        return Ok(guard);
+    }
     if vaultbox::sandbox::flatpak() && m.uuid.as_ref().is_none_or(String::is_empty) {
         m.uuid = Some(udev_uuid(
             Path::new("/run/udev/data"),
@@ -50,6 +68,7 @@ fn parse(folder: &Path, text: &str) -> Result<Guard> {
         folder: folder.into(),
         target: m.target,
         uuid,
+        network_source: None,
         fstype: m.fstype,
         fsroot: m.fsroot,
     })
@@ -81,6 +100,69 @@ fn inspect(folder: &Path, cancel: &AtomicBool) -> Result<Guard> {
         cancel,
     )?;
     parse(folder, &text)
+}
+
+// Listing kernel mounts does not stat the NAS. A stale NFS mount must not
+// strand the identity monitor in an uninterruptible network filesystem call.
+fn mount_table(cancel: &AtomicBool) -> Result<Report> {
+    let text = crate::process::capture(
+        Command::new("findmnt").args([
+            "--kernel",
+            "--list",
+            "--json",
+            "--output",
+            "TARGET,SOURCE,FSTYPE,FSROOT",
+        ]),
+        Duration::from_secs(10),
+        cancel,
+    )?;
+    let report: Report = serde_json::from_str(&text).context("Invalid mount table response")?;
+    ensure!(report.filesystems.len() <= 4096, "Too many mount entries");
+    Ok(report)
+}
+fn network_from_table(folder: &Path, report: Report) -> Result<Guard> {
+    ensure!(
+        folder.is_absolute()
+            && !folder
+                .components()
+                .any(|c| c == std::path::Component::ParentDir),
+        "Choose an absolute path without parent traversal"
+    );
+    let mut candidates: Vec<_> = report
+        .filesystems
+        .into_iter()
+        .filter(|m| folder.starts_with(&m.target))
+        .collect();
+    candidates.sort_by_key(|m| std::cmp::Reverse(m.target.components().count()));
+    let mount = candidates.first().context("Network share is not mounted")?;
+    ensure!(
+        candidates
+            .iter()
+            .filter(|m| m.target == mount.target)
+            .count()
+            == 1,
+        "Ambiguous mounts at the expected share location"
+    );
+    ensure!(
+        Guard::network_filesystem(&mount.fstype),
+        "Waiting for NAS: the expected NFS or SMB share is not mounted here. No local-folder fallback is allowed"
+    );
+    identity_from_mount(folder, candidates.remove(0))
+}
+pub fn inspect_network(folder: &Path, cancel: &AtomicBool) -> Result<Guard> {
+    ensure!(
+        folder.is_absolute(),
+        "Choose an absolute network mount path"
+    );
+    network_from_table(folder, mount_table(cancel)?)
+}
+pub fn network_shares(cancel: &AtomicBool) -> Result<Vec<Guard>> {
+    mount_table(cancel)?
+        .filesystems
+        .into_iter()
+        .filter(|m| Guard::network_filesystem(&m.fstype))
+        .map(|m| identity_from_mount(&m.target.clone(), m))
+        .collect()
 }
 
 // Flatpak does not expose host block devices. Match the kernel mount source
@@ -147,11 +229,10 @@ pub fn coverage(guards: &[Guard], folders: &[PathBuf]) -> Result<()> {
     ensure!(
         !guards.is_empty()
             && guards.len() == folders.len()
-            && guards.iter().zip(folders).all(|(g, p)| &g.folder == p
-                && g.target.is_absolute()
-                && !g.uuid.is_empty()
-                && !g.fstype.is_empty()
-                && g.fsroot.starts_with('/')),
+            && guards
+                .iter()
+                .zip(folders)
+                .all(|(g, p)| &g.folder == p && g.valid()),
         "Source folders changed or drive protection is incomplete. Reconnect all intended drives and remember them again, or explicitly remove protection"
     );
     Ok(())
@@ -159,20 +240,24 @@ pub fn coverage(guards: &[Guard], folders: &[PathBuf]) -> Result<()> {
 fn matches(expected: &Guard, actual: &Guard) -> Result<()> {
     ensure!(
         expected == actual,
-        "Source drive unavailable or changed for {}. Reconnect the expected filesystem at {} (UUID {}). The backup has not started",
+        "Storage unavailable or changed for {}. Reconnect the expected filesystem at {} (identity {}). The backup has not started",
         expected.folder.display(),
         expected.target.display(),
-        expected.uuid
+        expected.label()
     );
     Ok(())
 }
 pub fn verify(guards: &[Guard], cancel: &AtomicBool) -> Result<()> {
     for guard in guards {
+        ensure!(guard.valid(), "Invalid storage identity");
         matches(
             guard,
-            &inspect(&guard.folder, cancel).with_context(|| {
-                format!("Cannot verify source drive for {}", guard.folder.display())
-            })?,
+            &if guard.is_network() {
+                inspect_network(&guard.folder, cancel)
+            } else {
+                inspect(&guard.folder, cancel)
+            }
+            .with_context(|| format!("Cannot verify storage for {}", guard.folder.display()))?,
         )?;
     }
     Ok(())
@@ -262,6 +347,51 @@ impl Monitor {
 mod tests {
     use super::*;
     #[test]
+    fn network_mount_table_refuses_fallback_overmounts_and_changed_shares() {
+        let folder = Path::new("/mnt/nas/backups");
+        let root = serde_json::json!({"target":"/","fstype":"ext4","fsroot":"/","source":"/dev/sda","uuid":"disk"});
+        let nas = serde_json::json!({"target":"/mnt/nas","fstype":"nfs4","fsroot":"/","source":"nas:/backup"});
+        let table =
+            |mounts| serde_json::from_value(serde_json::json!({"filesystems":mounts})).unwrap();
+        let expected = network_from_table(folder, table(vec![root.clone(), nas.clone()])).unwrap();
+        assert!(expected.is_network());
+        assert!(expected.uuid.is_empty());
+        assert!(network_from_table(folder, table(vec![root.clone()])).is_err());
+        let mut other = nas.clone();
+        other["source"] = "other:/backup".into();
+        assert!(
+            matches(
+                &expected,
+                &network_from_table(folder, table(vec![other])).unwrap()
+            )
+            .is_err()
+        );
+        let mut child = root.clone();
+        child["target"] = "/mnt/nas/backups".into();
+        assert!(network_from_table(folder, table(vec![nas.clone(), child])).is_err());
+        assert!(network_from_table(folder, table(vec![nas.clone(), nas.clone()])).is_err());
+        assert!(
+            network_from_table(Path::new("/mnt/nas/../../etc"), table(vec![nas.clone()])).is_err()
+        );
+        let mut smb = nas.clone();
+        smb["fstype"] = "cifs".into();
+        smb["source"] = "//nas/backup".into();
+        assert!(
+            network_from_table(folder, table(vec![smb]))
+                .unwrap()
+                .valid()
+        );
+        let mut changed = nas;
+        changed["fsroot"] = "/different".into();
+        assert!(
+            matches(
+                &expected,
+                &network_from_table(folder, table(vec![changed])).unwrap()
+            )
+            .is_err()
+        );
+    }
+    #[test]
     fn sandbox_udev_identity_requires_unique_matching_device_and_filesystem() {
         let dir = tempfile::tempdir().unwrap();
         let record = "N:dm-0\nS:mapper/backup\nE:ID_FS_TYPE=btrfs\nE:ID_FS_UUID=expected-uuid\n";
@@ -337,7 +467,7 @@ mod tests {
     }
 }
 
-/// A source change is a failed/incomplete run, not a user cancellation. A
+/// A storage change is a failed/incomplete run, not a user cancellation. A
 /// snapshot may already exist and must remain available for inspection.
 #[derive(Debug)]
 pub struct ChangedDuringBackup(String);
@@ -345,7 +475,7 @@ impl std::fmt::Display for ChangedDuringBackup {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "Source drive changed or could not be verified during backup. The backup was stopped and must not be treated as complete. Inspect any saved snapshot before retrying. {}",
+            "Source or destination storage changed or could not be verified during backup. The backup was stopped and must not be treated as complete. Inspect any saved snapshot before retrying. {}",
             self.0
         )
     }
@@ -388,7 +518,7 @@ pub fn during_backup<T>(
         drop(stop_monitor);
         if monitor.join().is_err() {
             return Err(
-                ChangedDuringBackup("Source monitoring stopped unexpectedly".into()).into(),
+                ChangedDuringBackup("Storage monitoring stopped unexpectedly".into()).into(),
             );
         }
         if let Some(reason) = failure.lock().unwrap().take() {

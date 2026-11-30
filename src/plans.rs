@@ -91,7 +91,7 @@ impl Plan {
     }
     pub fn task(&self) -> crate::jobs::Task {
         crate::jobs::Task::Backup {
-            computer: self.computer.clone(),
+            computer: self.computer.clone().map(Box::new),
             folders: self.folders.clone(),
             tag: Some(self.tag()),
             source_mounts: self.source_mounts.clone(),
@@ -291,7 +291,7 @@ mod tests {
         });
         assert!(
             matches!(p.task(), crate::jobs::Task::Backup { computer: Some(recipe), tag: Some(tag), .. }
-            if Some(&recipe) == p.computer.as_ref() && tag == p.tag())
+            if Some(recipe.as_ref()) == p.computer.as_ref() && tag == p.tag())
         );
         p.advance(100);
         assert_eq!(p.next_due, 86500);

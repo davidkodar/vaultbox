@@ -971,8 +971,9 @@ still produce a normal failure; interrupted writes are not automatically replaye
 Unknown or stale detection does not impose an offline hold: the worker tries a
 fresh local check and otherwise lets the storage tool report connection failures.
 
-Local-path repositories and manual backups (including a plan's **Run now**) are
-not held by this network check. Cancel an already queued automatic run first if
+Local disk repositories and manual backups (including a plan's **Run now**) are
+not held by this network check. Protected NAS destinations in the development
+version use the network check even though their repositories have local paths. Cancel an already queued automatic run first if
 you want to run the same plan manually; duplicate plan jobs remain blocked.
 Source-drive protection and credential requirements
 still apply. For a loopback server or a network setup that the detector cannot
@@ -1185,6 +1186,48 @@ Wait for jobs to finish and use your desktop's safe-removal controls before unpl
 Physical hot-unplug behavior still needs testing on real USB hardware; the automated
 checks use real local restic repositories and simulated filesystem identities.
 
+## NAS and network backup shares
+
+Available in the development version; not yet in v0.3.3 download packages.
+
+1. Connect your NAS in Linux as a mounted **NFS/NFS4** or **SMB (CIFS/SMB3)** filesystem. Confirm you can access it and have write permission. Vaultbox does not change system mounts, network settings or NAS accounts.
+2. Choose **Add storage → NAS or network storage…**. Select a discovered share or enter its mounted folder, choose **Create encrypted backup** or **Connect existing backup**, then **Check this share**.
+3. Continue to backup protection. New repositories need a new folder name and a strong backup encryption password saved somewhere separate. Existing restic repositories need their original encryption password. Your NAS account password stays with the Linux connection; cloud credential protection is not required.
+4. Add the destination and use **Backups** for plans, saved snapshots and restores. Run a small backup and verify a restore before relying on the NAS. Setup uses the password once; configure remembering the backup password through the normal backup-password options.
+
+Vaultbox remembers the server/share address, filesystem type, mount location and
+filesystem root. A missing or changed share makes scheduled jobs wait. Repository
+access is checked again before launch and bound to an open directory; it cannot
+fall back to the local mount folder. Capacity comes from the mounted share and may
+represent a filesystem or user quota rather than all disks in the NAS. An unavailable
+capacity is not zero. A remount under a different server alias or path requires
+reconnecting the existing repository through setup.
+
+This flow is for encrypted backup destinations, not a general NAS file manager.
+Browse saved versions through **Backups**; Linux's file manager can browse ordinary
+files on the share. Restic encryption protects the repository, not unrelated files
+or the NAS connection itself. Existing SFTP setup remains an alternative for a NAS
+that offers SSH/SFTP.
+
+Mounting a share does not guarantee the server remains reachable. Linux can hold
+filesystem operations while a hard-mounted NFS server is offline. Checks and jobs
+run off the GUI thread, but cancellation can wait for the kernel to return. Reconnect
+the share, inspect the job outcome and retry; an interrupted run is not a verified
+backup. Stacked mounts at one location are rejected when Vaultbox cannot identify
+a single filesystem. GVfs-only `smb://` bookmarks are not supported by this flow:
+use a kernel mount. Desktop-session mounts may disappear after logout.
+
+Flatpak must see the mount and have permission to access its location; shares outside
+the sandbox's allowed paths need an explicit filesystem permission. Vaultbox does
+not silently broaden those permissions. Linux SMB mounts receive restic's documented
+`GODEBUG=asyncpreemptoff=1` compatibility setting on restic processes only, preserving
+other Go runtime options. See [restic's local-repository guidance](https://restic.readthedocs.io/en/stable/030_preparing_a_new_repo.html#local).
+
+Automated coverage uses real restic repositories with simulated NFS/SMB mount
+metadata. Real NAS hardware, server permissions, network interruptions and Flatpak
+mount visibility still require acceptance testing; no universal NAS compatibility
+is claimed.
+
 ## Compare what changed between backups
 
 Open **Backups → Saved backups**, load the repository snapshots, then expand
@@ -1224,7 +1267,7 @@ compare again after restarting to reload detailed paths.
 In **Backups → Plans → Edit plan → Laptop and bandwidth preferences**, optionally
 require AC power or an unmetered connection before automatic backups start.
 Unknown readings wait; metered detection requires NetworkManager's `nmcli`.
-Local repositories ignore the metered preference. A running backup continues if
+Local disk repositories ignore the metered preference; protected NAS destinations use it. A running backup continues if
 power or metering changes; preferences are checked before starting, not a reason
 to interrupt a backup already writing data.
 

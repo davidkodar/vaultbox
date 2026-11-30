@@ -58,7 +58,7 @@ impl Workbench {
                 ui.small("Connect ALL intended source drives before remembering them. Vaultbox cannot tell whether an empty mount folder is intentional during setup. Only UUID-backed local filesystems are supported.");
                 if let Some(guards) = &plan.source_mounts {
                     egui::ScrollArea::vertical().id_salt("source-drives").max_height(90.).show(ui, |ui| {
-                        for guard in guards { ui.label(format!("{} · Mounted at {} · UUID {}", guard.folder.display(), guard.target.display(), guard.uuid)); }
+                        for guard in guards { ui.label(format!("{} · Mounted at {} · {}", guard.folder.display(), guard.target.display(), guard.label())); }
                     });
                 } else { ui.label("Not configured — folders are checked for access only."); }
                 if ui.add_enabled(self.source_capture.is_none(), egui::Button::new("Remember connected source drives")).clicked() {

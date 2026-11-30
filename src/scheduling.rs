@@ -22,6 +22,7 @@ pub enum Readiness {
     Pending,
     SourceDrives,
     DestinationDrive,
+    DestinationNetwork,
     CheckingSources,
     SourceAttention,
     Offline,
@@ -36,6 +37,7 @@ impl Readiness {
                 | Self::Offline
                 | Self::SourceDrives
                 | Self::DestinationDrive
+                | Self::DestinationNetwork
                 | Self::MissingProvider
                 | Self::ChangedProvider
                 | Self::StorageError
@@ -54,6 +56,7 @@ impl Readiness {
                 "Needs attention: review the selected folders and exclusions in this backup plan. Missing folders are still selected; no backup has started."
             }
             Self::Offline => crate::network_status::WAITING,
+            Self::DestinationNetwork => crate::local_backup::WAITING_NETWORK,
             Self::DestinationDrive => crate::local_backup::WAITING,
             Self::SourceDrives => {
                 "Waiting for the expected source drives. Reconnect them at their original locations; no backup has started."
@@ -107,6 +110,8 @@ impl Readiness {
                     "waiting for laptop preferences"
                 } else if self == Self::Offline {
                     "waiting for network"
+                } else if self == Self::DestinationNetwork {
+                    "waiting for NAS"
                 } else if self == Self::DestinationDrive {
                     "waiting for backup drive"
                 } else if self == Self::SourceDrives {
@@ -153,7 +158,11 @@ pub fn readiness(
     if let Some(drive) = &plan.config.destination_drive
         && jobs.source_problem(std::slice::from_ref(drive)).is_some()
     {
-        return Readiness::DestinationDrive;
+        return if drive.is_network() {
+            Readiness::DestinationNetwork
+        } else {
+            Readiness::DestinationDrive
+        };
     }
     if !(credentials.remembered(&plan.config.repository)
         && credentials.available(&plan.config.repository))
@@ -182,12 +191,12 @@ pub fn readiness(
         return Readiness::Paused;
     }
     if plan.wait_for_network
-        && crate::network_status::remote_repository(&plan.config.repository)
+        && crate::network_status::config_uses_network(&plan.config)
         && jobs.network_state() == crate::network_status::State::Offline
     {
         return Readiness::Offline;
     }
-    if let Some(reason) = jobs.condition_wait(&plan.conditions, &plan.config.repository) {
+    if let Some(reason) = jobs.condition_wait(&plan.conditions, &plan.config) {
         return Readiness::Laptop(reason);
     }
     if jobs.jobs().iter().any(|j| {
@@ -642,6 +651,7 @@ mod tests {
             folder: d.path().into(),
             target: d.path().into(),
             uuid: "expected-drive".into(),
+            network_source: None,
             fstype: "ext4".into(),
             fsroot: "/".into(),
         };
