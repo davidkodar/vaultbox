@@ -270,7 +270,7 @@ then install with pacman:
 
 ```sh
 sha256sum --check --ignore-missing SHA256SUMS
-sudo pacman -U ./vaultbox-0.3.4-1-x86_64.pkg.tar.zst
+sudo pacman -U ./vaultbox-0.3.5-1-x86_64.pkg.tar.zst
 ```
 
 The initial package is built and checked on x86_64 Arch/Omarchy. It targets current

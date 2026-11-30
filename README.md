@@ -14,16 +14,16 @@ preference, and uses your chosen file manager, including Strata.
 <!-- published-release:start -->
 **Arch Linux, Omarchy and CachyOS · x86_64**
 
-Copy this line into your terminal to install the **0.3.4 preview**:
+Copy this line into your terminal to install the **0.3.5 preview**:
 
 ```sh
-(vaultbox_tmp=$(mktemp -d) && trap 'rm -rf "$vaultbox_tmp"' EXIT && cd "$vaultbox_tmp" && curl -fLO https://github.com/davidkodar/vaultbox/releases/download/v0.3.4/vaultbox-0.3.4-1-x86_64.pkg.tar.zst && echo 'a7277f6c27f9b11cad47c91d462528c774bbf8738baef68b3b580302ca554dae  vaultbox-0.3.4-1-x86_64.pkg.tar.zst' | sha256sum -c - && sudo pacman -U ./vaultbox-0.3.4-1-x86_64.pkg.tar.zst)
+(vaultbox_tmp=$(mktemp -d) && trap 'rm -rf "$vaultbox_tmp"' EXIT && cd "$vaultbox_tmp" && curl -fLO https://github.com/davidkodar/vaultbox/releases/download/v0.3.5/vaultbox-0.3.5-1-x86_64.pkg.tar.zst && echo '6e3efd4b0f4d41d42c15286148268439a5bf63e6f7e80c58d879a142519a22aa  vaultbox-0.3.5-1-x86_64.pkg.tar.zst' | sha256sum -c - && sudo pacman -U ./vaultbox-0.3.5-1-x86_64.pkg.tar.zst)
 ```
 
 The download is checksum-verified before installation. Pacman shows the package
 and required dependencies for confirmation. Then open **Vaultbox** from your app launcher.
 
-[Download the preview](https://github.com/davidkodar/vaultbox/releases/tag/v0.3.4) ·
+[Download the preview](https://github.com/davidkodar/vaultbox/releases/tag/v0.3.5) ·
 [Other Linux distributions / build from source](docs/INSTALLATION.md#build-and-install-for-your-user) ·
 [Moving from a user-level installation](docs/INSTALLATION.md#arch-linux-omarchy-and-cachyos)
 <!-- published-release:end -->
@@ -64,10 +64,9 @@ unavailable. Linux handles your NAS login; Vaultbox asks for the backup encrypti
 password. Available in version 0.3.4 and newer.
 See the [NAS guide](docs/USER_GUIDE.md#nas-and-network-backup-shares).
 
-## Changes in the 0.3.5 source
+## What changed in 0.3.5
 
-The published downloads above remain version **0.3.4**. Version 0.3.5 is being prepared; these source changes are not included in those
-existing packages:
+Version **0.3.5** is available in the native packages and signed Flatpak preview:
 
 - Selected source symlinks are rejected before backup, with an explicit target-folder
   review in the plan editor. See [source checks](docs/USER_GUIDE.md#backup-source-preflight).
