@@ -170,7 +170,7 @@ configuration or credentials:
 
 ```sh
 cargo build --release --locked
-python3 bin/package-release.py --version 0.3.3 --arch x86_64
+python3 bin/package-release.py --version 0.3.4 --arch x86_64
 ```
 
 Use the exact version reported by `target/release/vaultbox --version`, built from
@@ -228,10 +228,10 @@ Runtime tools are still required, including rclone 1.76.0+ and restic. Check
 storage. See the Arch instructions below if your distribution still ships an older
 rclone. The store selects the Vaultbox asset explicitly.
 
-The 0.3.3 release has checksums and GitHub Actions build-provenance attestations
+The 0.3.4 release has checksums and GitHub Actions build-provenance attestations
 for both its Arch package and portable archive. Verify downloaded artifacts with
 `gh attestation verify <artifact> --repo davidkodar/vaultbox`.
-ARM builds are not currently provided. GitHub marks 0.3.3 as a regular release
+ARM builds are not currently provided. GitHub marks 0.3.4 as a regular release
 so OmaStore can discover it; Vaultbox's documented early-product limitations
 still apply.
 
@@ -270,7 +270,7 @@ then install with pacman:
 
 ```sh
 sha256sum --check --ignore-missing SHA256SUMS
-sudo pacman -U ./vaultbox-0.3.3-1-x86_64.pkg.tar.zst
+sudo pacman -U ./vaultbox-0.3.4-1-x86_64.pkg.tar.zst
 ```
 
 The initial package is built and checked on x86_64 Arch/Omarchy. It targets current
