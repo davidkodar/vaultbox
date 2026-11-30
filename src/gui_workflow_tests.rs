@@ -1080,9 +1080,18 @@ fn source_drive_loss_during_backup_is_failed_not_success_or_user_cancelled() {
     isolated(
         "gui::workflow_tests::source_drive_loss_during_backup_is_failed_not_success_or_user_cancelled",
         |root| {
+            // Exercise the slow shutdown path deterministically: a backup
+            // process may ignore SIGINT until the process runner kills it.
+            fs::write(
+                root.join("bin/restic"),
+                RESTIC.replacen("#!/bin/sh\n", "#!/bin/sh\ntrap '' INT\n", 1),
+            )
+            .unwrap();
             let mut h = adopt_live_backup(root);
             fs::write(root.join("wrong-drive"), "disconnected fixture").unwrap();
-            let deadline = Instant::now() + Duration::from_secs(8);
+            // Allow the one-second drive probe plus process::run's eight-second
+            // SIGINT grace period and scheduling overhead before forced cleanup.
+            let deadline = Instant::now() + Duration::from_secs(20);
             while h.jobs()[0].state == crate::jobs::State::Running {
                 assert!(Instant::now() < deadline);
                 h.app.poll(&h.ctx);
