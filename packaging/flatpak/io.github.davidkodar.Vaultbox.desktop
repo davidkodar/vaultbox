@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Vaultbox (Flatpak preview)
+Comment=Manage encrypted storage and versioned backups
+Exec=vaultbox open
+Icon=io.github.davidkodar.Vaultbox
+Terminal=false
+Categories=Utility;System;

@@ -1,0 +1,63 @@
+#!/usr/bin/env python3
+"""Sign a preview repository using an existing dedicated key; prepare Pages assets."""
+import argparse
+import base64
+import hashlib
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tarfile
+
+
+def package(source, destination, key, keyring):
+    source = source.resolve(strict=True)
+    destination = destination.resolve()
+    keyring = keyring.resolve(strict=True)
+    if not re.fullmatch(r'[A-Fa-f0-9]{40}|[A-Fa-f0-9]{64}', key):
+        raise ValueError('Use the full fingerprint of a dedicated signing key')
+    if destination.exists() or source in destination.parents:
+        raise ValueError('Use a new output directory outside the input repository')
+    public = subprocess.check_output(['gpg', '--homedir', str(keyring), '--batch', '--export', key])
+    if not public:
+        raise ValueError('Signing public key not found')
+    destination.mkdir(parents=True)
+    repo = destination / 'flatpak'
+    shutil.copytree(source, repo)
+    sign = [f'--gpg-sign={key}', f'--gpg-homedir={keyring}']
+    subprocess.run(['flatpak', 'build-sign', *sign, str(repo),
+                    'io.github.davidkodar.Vaultbox', 'preview'], check=True)
+    subprocess.run(['flatpak', 'build-update-repo', *sign, '--prune', '--prune-depth=0',
+                    '--title=Vaultbox preview', '--default-branch=preview', str(repo)], check=True)
+    (repo / 'vaultbox.flatpakrepo').write_text(
+        '[Flatpak Repo]\nTitle=Vaultbox preview\n'
+        'Url=https://davidkodar.github.io/vaultbox/flatpak/\n'
+        'Homepage=https://davidkodar.github.io/vaultbox/\n'
+        'DefaultBranch=preview\nGPGKey=' + base64.b64encode(public).decode('ascii') + '\n')
+    # Reject links/special files and enforce a conservative Pages budget.
+    total = 0
+    for path in repo.rglob('*'):
+        if path.is_symlink() or not (path.is_dir() or path.is_file()):
+            raise ValueError('Repository contains a link or special file')
+        if path.is_file():
+            total += path.stat().st_size
+    if total > 850_000_000:
+        raise ValueError('Repository exceeds Pages budget')
+    archive = destination / 'flatpak-repository.tar.gz'
+    with tarfile.open(archive, 'w:gz') as output:
+        output.add(repo, arcname='flatpak')
+    with archive.open('rb') as source_file:
+        digest = hashlib.file_digest(source_file, 'sha256').hexdigest()
+    (destination / 'flatpak-repository.tar.gz.sha256').write_text(f'{digest}  {archive.name}\n')
+    print(f'Prepared {archive}; SHA-256: {digest}')
+    print('Not uploaded or published. Verify a signed fresh install and update before enabling the remote.')
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('repository', type=Path)
+    parser.add_argument('destination', type=Path)
+    parser.add_argument('--key', required=True)
+    parser.add_argument('--keyring', type=Path, required=True)
+    args = parser.parse_args()
+    package(args.repository, args.destination, args.key, args.keyring)

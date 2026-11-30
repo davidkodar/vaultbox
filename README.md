@@ -319,6 +319,10 @@ not automatically stop those mounts.
 
 ## Documentation
 
+An independently hosted Flatpak is being prepared. See the
+[Flatpak preview guide](docs/FLATPAK.md) for build instructions and remaining
+compatibility checks. Public Flatpak installation is not enabled yet.
+
 | Guide | Contents |
 | --- | --- |
 | [Installation](docs/INSTALLATION.md) | Requirements, build, update, launch and uninstall |

@@ -1,0 +1,38 @@
+name: Flatpak preview
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  preview:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Install Flatpak builder
+        run: sudo apt-get update && sudo apt-get install -y flatpak flatpak-builder
+      - name: Install build runtime and SDK
+        run: |
+          flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+          flatpak install --user --noninteractive flathub org.freedesktop.Platform//26.08 org.freedesktop.Sdk//26.08 org.freedesktop.Sdk.Extension.rust-stable//26.08
+      - name: Prepare locked source dependencies
+        run: python3 bin/prepare-flatpak.py "$RUNNER_TEMP/flatpak-source"
+      - name: Build preview
+        run: |
+          flatpak-builder --user --arch=x86_64 --jobs=2 --state-dir="$RUNNER_TEMP/flatpak-state" --repo="$RUNNER_TEMP/flatpak-repo" "$RUNNER_TEMP/flatpak-build" "$RUNNER_TEMP/flatpak-source/io.github.davidkodar.Vaultbox.json"
+      - name: Test sandbox tools and synthetic backup recovery
+        run: bash bin/test-flatpak "$RUNNER_TEMP/flatpak-build"
+      - name: Create development bundle
+        run: |
+          flatpak build-bundle "$RUNNER_TEMP/flatpak-repo" "$RUNNER_TEMP/vaultbox-preview.flatpak" io.github.davidkodar.Vaultbox preview --runtime-repo=https://dl.flathub.org/repo/flathub.flatpakrepo
+          cd "$RUNNER_TEMP"
+          sha256sum vaultbox-preview.flatpak > vaultbox-preview.flatpak.sha256
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: vaultbox-flatpak-preview-x86_64
+          path: |
+            ${{ runner.temp }}/vaultbox-preview.flatpak
+            ${{ runner.temp }}/vaultbox-preview.flatpak.sha256
+          if-no-files-found: error

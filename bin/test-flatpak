@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+# Synthetic-data smoke test against the Platform runtime, not the build SDK.
+set -euo pipefail
+if (( $# != 1 )); then
+  echo 'Usage: bin/test-flatpak /path/to/flatpak-build' >&2
+  exit 2
+fi
+fixture="$(mktemp -d "${TMPDIR:-/tmp}/vaultbox-flatpak-test.XXXXXX")"
+trap 'rm -rf "$fixture"' EXIT
+flatpak build --runtime --unshare=network --nofilesystem=host \
+  --nosocket=session-bus --nosocket=system-bus --nosocket=ssh-auth \
+  --nosocket=wayland --nosocket=x11 \
+  --bind-mount="/run/vaultbox-test=$fixture" "$1" sh -eu -c '
+    export HOME=/run/vaultbox-test
+    export XDG_CONFIG_HOME="$HOME/config"
+    export XDG_DATA_HOME="$HOME/data"
+    export XDG_CACHE_HOME="$HOME/cache"
+    export RESTIC_REPOSITORY="$HOME/repository"
+    export RESTIC_PASSWORD_FILE="$HOME/password"
+    mkdir -p "$HOME/source" "$XDG_CONFIG_HOME"
+    printf "synthetic Flatpak test data\n" > "$HOME/source/example.txt"
+    printf "disposable-test-password\n" > "$RESTIC_PASSWORD_FILE"
+    chmod 600 "$RESTIC_PASSWORD_FILE"
+    /app/bin/vaultbox --version
+    /app/bin/rclone version
+    /app/bin/restic version
+    # secret-tool has no --version; malformed CLI usage exits 2 without
+    # contacting the real wallet. A loader/missing-library failure must fail.
+    helper_status=0
+    /app/bin/secret-tool --help > "$HOME/keyring-helper.txt" 2>&1 || helper_status=$?
+    test "$helper_status" -eq 2
+    grep -q "usage: secret-tool" "$HOME/keyring-helper.txt"
+    /usr/bin/ssh -V
+    /app/bin/rclone --config "$HOME/empty-rclone.conf" copy "$HOME/source" "$HOME/copied"
+    cmp "$HOME/source/example.txt" "$HOME/copied/example.txt"
+    /app/bin/restic init
+    /app/bin/restic backup "$HOME/source"
+    /app/bin/restic snapshots --json > "$HOME/snapshots.json"
+    /app/bin/restic check
+    /app/bin/restic restore latest --verify --target "$HOME/restored"
+    cmp "$HOME/source/example.txt" "$HOME/restored/run/vaultbox-test/source/example.txt"
+  '
