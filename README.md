@@ -64,6 +64,13 @@ unavailable. Linux handles your NAS login; Vaultbox asks for the backup encrypti
 password. Available in version 0.3.4 and newer.
 See the [NAS guide](docs/USER_GUIDE.md#nas-and-network-backup-shares).
 
+## Unreleased source improvement
+
+Optional automatic update checks are available under Settings → Notifications:
+check on startup and every 24 hours while running, then show an update indicator.
+Off by default; downloads and installation remain explicit. This addition is
+not included in the published 0.3.5 packages.
+
 ## What changed in 0.3.5
 
 Version **0.3.5** is available in the native packages and signed Flatpak preview:

@@ -65,7 +65,9 @@ impl Gui {
                     {
                         groups.push("Appearance");
                     }
-                    if draft.notifications != saved.notifications {
+                    if draft.notifications != saved.notifications
+                        || draft.automatic_update_checks != saved.automatic_update_checks
+                    {
                         groups.push("Notifications");
                     }
                     if !groups.is_empty() {
@@ -291,6 +293,17 @@ impl Gui {
                     "Desktop notifications when storage jobs finish",
                 );
                 ui.small("Notifications show the provider and operation, without paths or error details. Requires notify-send and a desktop notification service.");
+                ui.separator();
+                ui.add_enabled_ui(!vaultbox::sandbox::flatpak(), |ui| {
+                    ui.checkbox(
+                        &mut self.settings.automatic_update_checks,
+                        "Check for Vaultbox updates automatically",
+                    );
+                });
+                ui.small("Optional: checks GitHub when Vaultbox starts, then once every 24 hours while running. Shows an update indicator without interrupting jobs. No storage settings or credentials are sent; GitHub receives the connection's IP address. Downloads and installation remain manual. Save settings to apply.");
+                if vaultbox::sandbox::flatpak() {
+                    ui.small("Flatpak updates are managed by your software manager.");
+                }
             });
         }
         if self.navigation.settings() == 0 {

@@ -133,7 +133,17 @@ Settings groups preferences into General, Appearance, Background and
 Notifications, plus **About** for the app version, credits, license and GitHub
 links. **About Vaultbox** in the sidebar footer opens the same page. The project
 repository is public; source and documentation can be viewed without signing in. Releases and
-release notes are linked for manual updates. Appearance includes UI scale presets from **0.5× to 4×**
+release notes are linked for manual updates. In builds with automatic update checks,
+**Settings → Notifications → Check for Vaultbox updates automatically** is off
+by default. Save settings to opt in. It checks GitHub when the app starts and
+every 24 hours while it stays running, including in the background. Restarting
+the app starts a new check interval. Failures wait until the next interval;
+manual checks remain available in About. A newer release for this architecture
+shows an indicator with **Review update**. Errors appear in About, without
+interrupting storage jobs. Checks send no storage settings or credentials;
+GitHub receives the connection's IP address. Nothing is downloaded or installed
+automatically. Flatpak uses the software manager's existing update mechanism.
+ Appearance includes UI scale presets from **0.5× to 4×**
 (0.5×, 0.8×, 1×, 1.25×, 1.6×, 2×, 3×, 4×), plus a percentage slider.
 **Ctrl+0** restores the 1× preview if controls become hard to reach. Scaling is
 additional to the desktop's display scaling. Background opacity can be adjusted

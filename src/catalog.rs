@@ -22,6 +22,7 @@ pub struct Settings {
     pub guide_dismissed: bool,
     pub binary_units: bool,
     pub notifications: bool,
+    pub automatic_update_checks: bool,
     /// Legacy preference retained for configuration compatibility; closing always asks.
     pub close_to_background: bool,
     pub file_manager: String,
@@ -37,6 +38,7 @@ impl Default for Settings {
             guide_dismissed: false,
             binary_units: false,
             notifications: false,
+            automatic_update_checks: false,
             close_to_background: true,
             file_manager: "system".into(),
             refresh_seconds: 60,

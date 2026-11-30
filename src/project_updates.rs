@@ -14,7 +14,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 const ROOT: &str = "https://github.com/davidkodar/vaultbox";
 #[derive(Clone, Deserialize)]
@@ -183,6 +183,8 @@ pub struct Panel {
     directory: String,
     picker: crate::file_picker::Picker,
     downloaded: Option<PathBuf>,
+    last_check: Option<Instant>,
+    automatic_pending: bool,
 }
 impl Default for Panel {
     fn default() -> Self {
@@ -195,10 +197,44 @@ impl Default for Panel {
             directory: String::new(),
             picker: Default::default(),
             downloaded: None,
+            last_check: None,
+            automatic_pending: false,
         }
     }
 }
 impl Panel {
+    pub fn available_version(&self) -> Option<&str> {
+        self.release
+            .as_ref()
+            .filter(|release| {
+                release.architecture == std::env::consts::ARCH
+                    && version(&release.version).ok() > version(env!("CARGO_PKG_VERSION")).ok()
+            })
+            .map(|release| release.version.as_str())
+    }
+    fn automatic_due(&self, enabled: bool, now: Instant) -> bool {
+        enabled
+            && !self.busy()
+            && self.last_check.is_none_or(|last| {
+                now.saturating_duration_since(last) >= Duration::from_secs(24 * 60 * 60)
+            })
+    }
+    pub fn automatic_tick(&mut self, enabled: bool) {
+        let enabled = enabled && !vaultbox::sandbox::flatpak();
+        if !enabled && self.automatic_pending {
+            self.cancel();
+            // Discard the result of a check whose consent was withdrawn. The
+            // receiver stays owned until the bounded worker finishes.
+        }
+        if self.automatic_due(enabled, Instant::now()) {
+            self.start_check(true);
+        }
+    }
+    fn start_check(&mut self, automatic: bool) {
+        self.last_check = Some(Instant::now()); // Failed checks are throttled too.
+        self.automatic_pending = automatic;
+        self.start(|cancel| check(cancel).map(|(r, i)| Outcome::Checked(r, i)));
+    }
     pub fn busy(&self) -> bool {
         self.pending.is_some()
     }
@@ -217,6 +253,11 @@ impl Panel {
             match rx.try_recv() {
                 Ok(result) => {
                     self.pending = None;
+                    let discard = self.automatic_pending && self.cancel.load(Ordering::Relaxed);
+                    self.automatic_pending = false;
+                    if discard {
+                        return;
+                    }
                     match result {
                         Ok(Outcome::Checked(release, method)) => {
                             self.release = Some(release);
@@ -229,6 +270,7 @@ impl Panel {
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.pending = None;
+                    self.automatic_pending = false;
                     self.error = Some("Update worker stopped. Retry when ready.".into());
                 }
                 Err(mpsc::TryRecvError::Empty) => {}
@@ -252,8 +294,8 @@ impl Panel {
             return None;
         }
         let mut open = None;
-        ui.label("Check the project's published preview when you choose. No automatic checks, installation or restart.");
-        if ui.add_enabled(!self.busy(),egui::Button::new("Check published updates")).on_hover_text("Contacts the Vaultbox project on GitHub; no storage configuration or credentials are sent").clicked(){self.start(|cancel|check(cancel).map(|(r,i)|Outcome::Checked(r,i)));}
+        ui.label("Check published releases here. Optional automatic checks are in Settings → Notifications. Installation and restart always remain your choice.");
+        if ui.add_enabled(!self.busy(),egui::Button::new("Check published updates")).on_hover_text("Contacts the Vaultbox project on GitHub; no storage configuration or credentials are sent").clicked(){self.start_check(false);}
         if self.busy() {
             ui.horizontal(|ui| {
                 ui.spinner();
@@ -334,6 +376,70 @@ impl Panel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn newer_release() -> Release {
+        Release {
+            version: "999.0.0".into(),
+            tag: "v999.0.0".into(),
+            architecture: std::env::consts::ARCH.into(),
+            package_revision: 1,
+            sha256: "a".repeat(64),
+        }
+    }
+    #[test]
+    fn automatic_checks_require_consent_and_throttle_attempts_without_overlap() {
+        let mut panel = Panel::default();
+        let now = Instant::now();
+        assert!(!panel.automatic_due(false, now));
+        assert!(panel.automatic_due(true, now));
+        panel.last_check = Some(now);
+        assert!(!panel.automatic_due(true, now + Duration::from_secs(86399)));
+        assert!(panel.automatic_due(true, now + Duration::from_secs(86400)));
+        let (tx, rx) = mpsc::channel();
+        panel.pending = Some(rx);
+        assert!(!panel.automatic_due(true, now + Duration::from_secs(86400)));
+        tx.send(Err("Offline".into())).unwrap();
+        panel.poll();
+        assert!(!panel.automatic_due(true, now));
+        assert_eq!(panel.error.as_deref(), Some("Offline"));
+    }
+    #[test]
+    fn disabling_checks_discards_inflight_result_but_does_not_cancel_manual_work() {
+        let mut panel = Panel::default();
+        let (tx, rx) = mpsc::channel();
+        panel.pending = Some(rx);
+        panel.automatic_pending = true;
+        panel.automatic_tick(false);
+        assert!(panel.cancel.load(Ordering::Relaxed));
+        tx.send(Ok(Outcome::Checked(newer_release(), Installation::Arch)))
+            .unwrap();
+        panel.poll();
+        assert!(panel.release.is_none());
+        assert!(panel.error.is_none());
+        let (tx, rx) = mpsc::channel();
+        panel.pending = Some(rx);
+        panel.cancel = Arc::new(AtomicBool::new(false));
+        panel.automatic_tick(false);
+        assert!(!panel.cancel.load(Ordering::Relaxed));
+        tx.send(Ok(Outcome::Checked(newer_release(), Installation::Arch)))
+            .unwrap();
+        panel.poll();
+        assert_eq!(panel.available_version(), Some("999.0.0"));
+    }
+    #[test]
+    fn badge_requires_newer_release_for_this_architecture() {
+        let mut panel = Panel {
+            release: Some(newer_release()),
+            ..Default::default()
+        };
+        assert!(panel.available_version().is_some());
+        panel.release.as_mut().unwrap().version = env!("CARGO_PKG_VERSION").into();
+        assert!(panel.available_version().is_none());
+        panel.release = Some(newer_release());
+        panel.release.as_mut().unwrap().architecture = "different".into();
+        assert!(panel.available_version().is_none());
+        let settings: vaultbox::catalog::Settings = serde_json::from_str("{}").unwrap();
+        assert!(!settings.automatic_update_checks);
+    }
     #[test]
     fn release_identity_hash_and_installation_are_checked() {
         let mut r = Release {

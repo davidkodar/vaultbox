@@ -3517,6 +3517,9 @@ impl Gui {
             self.execution.stop();
         }
         self.update_status.poll();
+        self.project_updates.automatic_tick(
+            self.catalog.settings.automatic_update_checks && !self.execution.stopping(),
+        );
         self.project_updates.poll();
         if self.execution.stopping() {
             self.project_updates.cancel();
@@ -4120,6 +4123,15 @@ impl Gui {
                     .show(ui, |ui| {
                         ui.set_width(content_width);
                         ui.add_space(10.);
+                        if let Some(version) = self.project_updates.available_version().map(str::to_owned) {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.strong(format!("Vaultbox {version} available"));
+                                if ui.add_enabled(!modal, egui::Button::new("Review update")).clicked() {
+                                    self.navigate(Route::Preferences(Preferences::About));
+                                }
+                            });
+                            ui.add_space(8.);
+                        }
                         if self.update_status.state == crate::update_status::State::Changed {
                             egui::Frame::group(ui.style()).inner_margin(12.).show(ui, |ui| {
                                 ui.strong("Update installed — restart when ready");
