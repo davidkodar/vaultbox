@@ -1380,10 +1380,14 @@ impl Gui {
                         }));
                     }
                 });
-                if let Some(fraction) = values.and_then(|c| c.fraction()) {
-                    ui.add_space(8.);
-                    ui.add(egui::ProgressBar::new(fraction).desired_height(8.));
-                    ui.label(format!("{:.2}% used", fraction * 100.));
+                if let Some(capacity) = values {
+                    ui.add_space(10.);
+                    crate::capacity_ui::show(
+                        ui,
+                        capacity,
+                        self.catalog.settings.binary_units,
+                        stale,
+                    );
                 }
                 if let Some(capacity) = self.status.capacity.as_ref() {
                     use vaultbox::capacity::SpacePressure;
@@ -1451,7 +1455,9 @@ impl Gui {
                 })
                 .small()
                 .color(ui.visuals().weak_text_color()),
-            ); });
+            );
+                ui.small("Provider totals do not identify which bytes belong to Vaultbox backups. Snapshot restore sizes are not quota measurements, so backups and other files are not guessed from them.");
+            });
         });
         let other_errors: Vec<_> = self
             .status

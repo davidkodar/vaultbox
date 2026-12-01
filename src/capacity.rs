@@ -16,7 +16,38 @@ pub enum SpacePressure {
     Full,
 }
 
+/// A quota breakdown, not a classification of files or backup repositories.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Breakdown {
+    pub total: u64,
+    pub used: Option<u64>,
+    pub available: Option<u64>,
+    pub unclassified: u64,
+}
+
 impl CapacityBytes {
+    pub fn breakdown(&self) -> std::result::Result<Breakdown, &'static str> {
+        let total = self
+            .total
+            .filter(|value| *value > 0)
+            .ok_or("A capacity bar needs a reported total greater than zero.")?;
+        if self.used.is_none() && self.free.is_none() {
+            return Err("The provider has not reported used or available space.");
+        }
+        let known = u128::from(self.used.unwrap_or(0)) + u128::from(self.free.unwrap_or(0));
+        if known > u128::from(total) {
+            return Err(
+                "Reported used and available values exceed the total. The bar is hidden rather than showing inconsistent proportions.",
+            );
+        }
+        Ok(Breakdown {
+            total,
+            used: self.used,
+            available: self.free,
+            unclassified: total - known as u64,
+        })
+    }
+
     /// Use reported free space, not total minus used: providers can reserve capacity.
     pub fn pressure(&self) -> SpacePressure {
         let Some(free) = self.free else {
@@ -121,6 +152,80 @@ pub fn format_bytes(bytes: Option<u64>, binary: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn breakdown_preserves_missing_values_and_exposes_reserved_remainder() {
+        let capacity = CapacityBytes {
+            total: Some(100),
+            used: Some(30),
+            free: Some(60),
+        };
+        assert_eq!(
+            capacity.breakdown().unwrap(),
+            Breakdown {
+                total: 100,
+                used: Some(30),
+                available: Some(60),
+                unclassified: 10
+            }
+        );
+        let partial = CapacityBytes {
+            used: None,
+            ..capacity.clone()
+        }
+        .breakdown()
+        .unwrap();
+        assert_eq!(partial.used, None);
+        assert_eq!(partial.available, Some(60));
+        assert_eq!(partial.unclassified, 40);
+        let partial = CapacityBytes {
+            free: None,
+            ..capacity
+        }
+        .breakdown()
+        .unwrap();
+        assert_eq!(partial.available, None);
+        assert_eq!(partial.unclassified, 70);
+    }
+    #[test]
+    fn breakdown_refuses_inconsistent_or_unscalable_counters_without_overflow() {
+        for capacity in [
+            CapacityBytes {
+                total: None,
+                used: Some(1),
+                free: Some(1),
+            },
+            CapacityBytes {
+                total: Some(0),
+                used: Some(0),
+                free: Some(0),
+            },
+            CapacityBytes {
+                total: Some(100),
+                used: None,
+                free: None,
+            },
+            CapacityBytes {
+                total: Some(100),
+                used: Some(50),
+                free: Some(60),
+            },
+            CapacityBytes {
+                total: Some(u64::MAX),
+                used: Some(u64::MAX),
+                free: Some(u64::MAX),
+            },
+        ] {
+            assert!(capacity.breakdown().is_err());
+        }
+        let full = CapacityBytes {
+            total: Some(u64::MAX),
+            used: Some(u64::MAX),
+            free: Some(0),
+        }
+        .breakdown()
+        .unwrap();
+        assert_eq!(full.unclassified, 0);
+    }
     #[test]
     fn pressure_uses_reported_free_space_without_rounding_or_overflow() {
         let pressure = |total, free| {

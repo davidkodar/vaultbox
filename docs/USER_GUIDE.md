@@ -1412,3 +1412,16 @@ while storage jobs run, and it does not open over an existing review or password
 dialog. Unsaved preferences still require a decision when leaving Settings.
 **Back up now…** opens the normal source review; **Check my backup…** opens the
 restore-test guide. Neither shortcut bypasses confirmation or credential checks.
+
+### Storage capacity breakdown (source builds)
+
+Overview shows a labeled bar for reported **Used** and **Available** space.
+A striped **Not classified** segment represents the remainder of the reported
+total; it may include reserved space or missing counters and is never assumed
+available. Missing values remain labeled **Not reported**. A missing/zero total
+or inconsistent counters prevents a proportional bar from being shown.
+
+Low-space colors use reported available space. Cached values remain explicitly
+marked as last known, without a current-health color. The bar respects decimal
+or binary display settings; hover for exact byte counts. It does not infer a
+split between Vaultbox backups and other files from snapshot restore sizes.

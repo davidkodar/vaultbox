@@ -346,7 +346,8 @@ Available in the native packages and signed Flatpak preview.
 > Files can download private temporary copies for opening supported documents,
 > images and text through the desktop portal, with explicit cleanup controls.
 > A Ctrl+K command palette searches pages, storage accounts, settings and reviewed
-> backup actions.
+> backup actions. The capacity bar distinguishes reported usage, available space,
+> and unclassified space without guessing backup sizes.
 
 ## Documentation
 

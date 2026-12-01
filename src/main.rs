@@ -7,6 +7,7 @@ mod backup_conditions;
 mod backup_health;
 mod backup_review;
 mod build_info;
+mod capacity_ui;
 mod cloud_store;
 mod cloud_store_ui;
 mod computer_recovery;
