@@ -341,6 +341,8 @@ Available in the native packages and signed Flatpak preview.
 > Multi-file and folder uploads are also available in source builds: select multiple
 > items or drop them into Files, review the destination, then follow individual
 > progress and cancellation in Activity. Existing destination names are protected.
+> Plans also offer a guided second backup destination, with exclusion review,
+> separate credentials and snapshot tags, and scheduling initially paused.
 
 ## Documentation
 

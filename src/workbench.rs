@@ -1,6 +1,7 @@
 //! Reviewed storage workflows and their rendering surfaces.
 mod destination;
 mod plan_editor;
+mod second_destination;
 #[cfg(test)]
 use crate::{job_runtime::Message, jobs::Journal};
 
@@ -436,6 +437,8 @@ pub struct Workbench {
     plan_reload: Option<Receiver<Result<crate::plans::Plans, String>>>,
     plan_name: String,
     plan_editor: plan_editor::State,
+    second_destination: Option<second_destination::Draft>,
+    storage_profiles: Vec<Profile>,
     file_inspection: crate::inspection::Files,
     exclude_inspection: crate::inspection::Text,
     source_link_inspection: plan_editor::LinkInspection,
@@ -468,6 +471,8 @@ impl Workbench {
             plan_reload: None,
             plan_name: String::new(),
             plan_editor: plan_editor::State::default(),
+            second_destination: None,
+            storage_profiles: Vec::new(),
             file_inspection: crate::inspection::files(),
             exclude_inspection: crate::inspection::text(),
             source_link_inspection: plan_editor::link_inspection(),
@@ -1380,6 +1385,8 @@ impl Workbench {
         schedules_paused: bool,
         execution_paused: bool,
     ) {
+        self.storage_profiles.clear();
+        self.storage_profiles.extend_from_slice(profiles);
         self.tick(ctx, execution_paused);
         self.schedule(profiles, schedules_paused);
     }
@@ -2417,7 +2424,10 @@ impl Workbench {
     }
 
     pub fn has_drafts(&self) -> bool {
-        self.password_job.is_some()
+        self.second_destination.is_some()
+            || self.upload_review.is_some()
+            || self.upload_picker.busy()
+            || self.password_job.is_some()
             || self.plan_editor.draft.is_some()
             || self.plan_editor.removal.is_some()
             || self.review.is_some()
@@ -2645,6 +2655,11 @@ wait_for_network: true, conditions: Default::default(),
                     if ui.add_enabled(same && !self.runtime.blocked() && !pending,egui::Button::new(if self.runtime.condition_wait(&plan.conditions, &plan.config).is_some() { "Run anyway" } else { "Run now" })).on_hover_text("One manual run ignores power and metered preferences; bandwidth limits and drive/restore safeguards still apply").clicked(){self.enqueue(p,plan.task());}
                     if ui.add_enabled(same && !self.runtime.blocked(),egui::Button::new("Edit plan…")).clicked(){match plan_folder_text(&plan.folders) { Ok(text) => { self.plan_editor.begin(plan.clone(), false, text); }, Err(error) => self.error=Some(error.to_string()) }}
                     ui.menu_button("More", |ui| {
+                        if ui.add_enabled(same && !self.runtime.blocked() && self.second_destination.is_none(), egui::Button::new("Add a second backup destination…")).clicked() {
+                            self.exclude_inspection.invalidate();
+                            self.second_destination = Some(second_destination::Draft::new(plan.clone()));
+                            ui.close_menu();
+                        }
                         if ui.add_enabled(same && !self.runtime.blocked(),egui::Button::new("Preview retention")).clicked(){self.enqueue(p,Task::RetentionPreview {tag:plan.tag(),policy:plan.retention.clone()});ui.close_menu();}
                         if ui.add_enabled(!self.runtime.blocked(),egui::Button::new("Remove plan…")).clicked(){self.plan_editor.remove(plan.clone());ui.close_menu();}
                     });
@@ -4122,6 +4137,7 @@ wait_for_network: true, conditions: Default::default(),
                 None => self.recovery_apply = Some((profile, wizard)),
             }
         }
+        self.second_destination_dialog(ctx);
         self.plan_dialogs(ctx);
         if let Some(error) = self.error.clone() {
             crate::dialog::window(ctx, "Storage job needs attention")

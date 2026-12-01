@@ -1356,3 +1356,23 @@ After reviewing, select the acknowledgement to enable copying or export. Export
 creates a new private folder containing `SUPPORT.txt`; nothing is uploaded. Share
 it only where you choose, and describe the problem separately without pasting
 passwords, tokens or personal paths.
+
+### Add a second backup destination (source builds)
+
+In **Backups → Plans → More → Add a second backup destination…**, choose
+another configured backup storage. The guide reviews the repository, its unlock
+method, source folders, exclusion rules, interval and retention settings.
+The new plan receives its own snapshot tag and is saved with automatic backups
+**off**. Run a small backup, test a restore, then enable it from the destination's
+Plans view. The original plan and existing snapshots remain unchanged.
+
+Sources, source-drive guards, computer-setup recipe, network/bandwidth preferences
+and retention settings are retained. The destination keeps its own credentials
+and exclusion file. Matching exclusion rules preserve the same selection;
+different rules require explicit review and approval. No shared exclusion files
+are overwritten. Ordinary plans continue to use their storage's current rules
+on each run. Retention deletion remains manual.
+
+This creates future backups from local sources, not a copy of existing snapshots.
+Different accounts or repository names do not prove physical independence: choose
+a separate device or location when building an independent backup copy.
