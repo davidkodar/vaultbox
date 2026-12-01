@@ -2,6 +2,7 @@
 mod destination;
 mod plan_editor;
 mod second_destination;
+mod temporary_copy;
 #[cfg(test)]
 use crate::{job_runtime::Message, jobs::Journal};
 
@@ -439,6 +440,7 @@ pub struct Workbench {
     plan_editor: plan_editor::State,
     second_destination: Option<second_destination::Draft>,
     storage_profiles: Vec<Profile>,
+    temporary_copies: temporary_copy::State,
     file_inspection: crate::inspection::Files,
     exclude_inspection: crate::inspection::Text,
     source_link_inspection: plan_editor::LinkInspection,
@@ -473,6 +475,7 @@ impl Workbench {
             plan_editor: plan_editor::State::default(),
             second_destination: None,
             storage_profiles: Vec::new(),
+            temporary_copies: Default::default(),
             file_inspection: crate::inspection::files(),
             exclude_inspection: crate::inspection::text(),
             source_link_inspection: plan_editor::link_inspection(),
@@ -1497,6 +1500,7 @@ impl Workbench {
                 _ => {}
             }
         }
+        self.poll_temporary_copy(ctx);
         self.poll_destination(ctx);
         if let Some(result) = self.file_picker.poll() {
             match result {
@@ -2347,6 +2351,7 @@ impl Workbench {
         let path = selected
             .as_ref()
             .and_then(|item| operations::child(&self.browser.directory, &item.path).ok());
+        let mut temporary_copy = false;
         let mut rename = false;
         let mut trash = false;
         let (open, download, clear) = ui
@@ -2360,6 +2365,17 @@ impl Workbench {
                 let download = ui
                     .add_enabled(path.is_some(), egui::Button::new("Download…"))
                     .clicked();
+                temporary_copy = ui
+                    .add_enabled(
+                        path.is_some()
+                            && selected.as_ref().is_some_and(|item| !item.is_dir)
+                            && self.temporary_copies.pending.is_none(),
+                        egui::Button::new("Open temporary copy…"),
+                    )
+                    .clicked();
+                if ui.button("Temporary copies…").clicked() {
+                    self.temporary_copies.visible = true;
+                }
                 ui.add_enabled_ui(path.is_some(), |ui| {
                     ui.menu_button("More actions", |ui| {
                         if ui.button("Move / rename…").clicked() {
@@ -2382,6 +2398,10 @@ impl Workbench {
             self.browser.selected = None;
         }
         if let (Some(item), Some(path)) = (selected, path) {
+            if temporary_copy {
+                self.temporary_copies.request = Some((p.clone(), path.clone()));
+                self.temporary_copies.visible = true;
+            }
             if open {
                 self.enqueue(
                     p,
@@ -2424,7 +2444,9 @@ impl Workbench {
     }
 
     pub fn has_drafts(&self) -> bool {
-        self.second_destination.is_some()
+        self.temporary_copies.request.is_some()
+            || self.temporary_copies.pending.is_some()
+            || self.second_destination.is_some()
             || self.upload_review.is_some()
             || self.upload_picker.busy()
             || self.password_job.is_some()
@@ -4137,6 +4159,7 @@ wait_for_network: true, conditions: Default::default(),
                 None => self.recovery_apply = Some((profile, wizard)),
             }
         }
+        self.temporary_copy_dialog(ctx);
         self.second_destination_dialog(ctx);
         self.plan_dialogs(ctx);
         if let Some(error) = self.error.clone() {

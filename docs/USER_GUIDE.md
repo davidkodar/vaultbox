@@ -1376,3 +1376,26 @@ on each run. Retention deletion remains manual.
 This creates future backups from local sources, not a copy of existing snapshots.
 Different accounts or repository names do not prove physical independence: choose
 a separate device or location when building an independent backup copy.
+
+### Open a temporary cloud-file copy (source builds)
+
+Select a file in **Files → Open temporary copy…**, review it, and choose
+**Download temporary copy**. This uses the regular download queue, progress and
+cancellation controls in Activity. After success, **Open copy** asks your desktop
+portal to open it in the associated application. No mount is required.
+
+Opening is limited to PDF, PNG/JPEG/GIF/WebP and plain text (TXT/MD/CSV/LOG), with
+extension, MIME and content checks. Scripts, applications, desktop launchers,
+SVG and other formats are not launched through this flow; use Download to
+inspect them manually. Viewers still process untrusted content: these checks
+are not a malware scan or a sandbox for the viewer.
+
+Copies are decrypted local files in a private, per-user temporary directory.
+**Edits are never uploaded automatically.** Save important changes elsewhere.
+**Temporary copies…** lists copies from retained download history and offers
+explicit deletion after a download finishes. Close the viewer first; deletion
+also removes local edits. Active or interrupted jobs awaiting recovery cannot
+be cleaned up there. Copies remain after Vaultbox exits, but the operating
+system may clear temporary files. Expired history can leave unlisted copies;
+the dialog shows their private parent directory for manual cleanup when idle.
+The Flatpak uses its own temporary directory and the desktop portal.

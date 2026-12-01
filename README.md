@@ -343,6 +343,8 @@ Available in the native packages and signed Flatpak preview.
 > progress and cancellation in Activity. Existing destination names are protected.
 > Plans also offer a guided second backup destination, with exclusion review,
 > separate credentials and snapshot tags, and scheduling initially paused.
+> Files can download private temporary copies for opening supported documents,
+> images and text through the desktop portal, with explicit cleanup controls.
 
 ## Documentation
 
