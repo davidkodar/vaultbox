@@ -44,6 +44,16 @@ impl Gui {
                 self.save_catalog(catalog);
                 self.navigation.go(Page::Overview);
             }
+            PreferenceExit::BackupNow(profile) | PreferenceExit::CheckBackup(profile)
+                if profile.id != self.catalog.active || profile.config != self.c =>
+            {
+                self.error = Some("Storage changed while reviewing preferences. Choose the command again for the intended storage.".into());
+            }
+            PreferenceExit::BackupNow(profile) => self.review_backup(&profile),
+            PreferenceExit::CheckBackup(profile) => {
+                self.navigation.backups(Backup::Snapshots);
+                self.workbench.start_rehearsal(&profile);
+            }
             PreferenceExit::AddStorage => self.new_provider(),
             PreferenceExit::Quit => self.quit = true,
         }

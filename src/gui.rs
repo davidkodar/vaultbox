@@ -1,4 +1,5 @@
 mod inspections;
+mod palette;
 mod preferences;
 mod settings;
 use crate::navigation::{Backup, Focus, Navigation, Page, Route, Settings as Preferences};
@@ -576,6 +577,7 @@ pub(crate) struct Gui {
     status_refresh: Option<Receiver<(String, Config, Status)>>,
     status_cancel: Arc<AtomicBool>,
     navigation: Navigation,
+    palette: palette::Palette,
     guide_goal: crate::getting_started::Goal,
     backup_review: Option<(Profile, Vec<PathBuf>)>,
     computer_recovery: Option<crate::computer_recovery::Wizard>,
@@ -636,6 +638,8 @@ enum PreferenceExit {
     Page(Page),
     Provider(String),
     AddStorage,
+    BackupNow(Box<Profile>),
+    CheckBackup(Box<Profile>),
     Quit,
 }
 
@@ -922,6 +926,7 @@ impl Gui {
             status_refresh: None,
             status_cancel: Arc::new(AtomicBool::new(false)),
             navigation: Navigation::default(),
+            palette: Default::default(),
             guide_goal: Default::default(),
             backup_review: None,
             computer_recovery: None,
@@ -3879,6 +3884,14 @@ impl Gui {
             || self.remove.is_some()
             || self.wizard.is_some()
             || self.local_backup.is_some();
+        if modal {
+            self.palette.open = false;
+        }
+        if ctx.input_mut(|input| input.consume_key(egui::Modifiers::CTRL, egui::Key::K)) && !modal {
+            self.palette.toggle();
+        }
+        let palette_blocked = modal;
+        let modal = modal || self.palette.open;
         egui::SidePanel::left("navigation")
             .exact_width(if ctx.screen_rect().width() < 900. {
                 200.
@@ -3913,6 +3926,16 @@ impl Gui {
                                 ui.label(RichText::new("Your storage, together").small().weak());
                             }
                             ui.add_space(if compact_navigation { 8. } else { 26. });
+                            if ui
+                                .add_enabled(
+                                    !palette_blocked,
+                                    egui::Button::new("Search commands…  Ctrl+K"),
+                                )
+                                .clicked()
+                            {
+                                self.palette.toggle();
+                            }
+                            ui.add_space(8.);
                             ui.label(RichText::new("STORAGE").small().weak());
                             ui.add_enabled_ui(
                                 !self.legacy_permit.is_some() && !modal && !self.workbench.active(),
@@ -4258,6 +4281,7 @@ impl Gui {
         self.modals(ctx);
         self.wizard_ui(ctx);
         self.preference_exit_dialog(ctx);
+        self.command_palette(ctx);
         ctx.request_repaint_after(Duration::from_millis(if self.legacy_permit.is_some() {
             80
         } else {

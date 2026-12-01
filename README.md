@@ -345,6 +345,8 @@ Available in the native packages and signed Flatpak preview.
 > separate credentials and snapshot tags, and scheduling initially paused.
 > Files can download private temporary copies for opening supported documents,
 > images and text through the desktop portal, with explicit cleanup controls.
+> A Ctrl+K command palette searches pages, storage accounts, settings and reviewed
+> backup actions.
 
 ## Documentation
 

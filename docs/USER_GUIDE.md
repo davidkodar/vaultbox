@@ -1399,3 +1399,16 @@ be cleaned up there. Copies remain after Vaultbox exits, but the operating
 system may clear temporary files. Expired history can leave unlisted copies;
 the dialog shows their private parent directory for manual cleanup when idle.
 The Flatpak uses its own temporary directory and the desktop portal.
+
+### Command palette (source builds)
+
+Press **Ctrl+K**, or click **Search commands…** in the sidebar, to search pages,
+storage accounts, settings and common backup actions. Type part of a name or
+terms such as `restore`, `scale`, `credentials` or `progress`. Use **Up/Down**
+to select, **Enter** to choose, and **Escape** to close. Mouse selection works too.
+
+The palette respects existing restrictions: account switching is unavailable
+while storage jobs run, and it does not open over an existing review or password
+dialog. Unsaved preferences still require a decision when leaving Settings.
+**Back up now…** opens the normal source review; **Check my backup…** opens the
+restore-test guide. Neither shortcut bypasses confirmation or credential checks.
