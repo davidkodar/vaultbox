@@ -1,13 +1,11 @@
 # Vaultbox
 
-[**Visit the Vaultbox website**](https://davidkodar.github.io/vaultbox/) · [First backup walkthrough](https://davidkodar.github.io/vaultbox/#walkthrough) · [Downloads](https://github.com/davidkodar/vaultbox/releases) · [Open in OmaStore](omastore://davidkodar/vaultbox) · [User guide](docs/USER_GUIDE.md)
+Manage cloud files and keep encrypted, versioned backups on Linux—from your
+existing cloud storage to a local disk, USB drive or mounted NAS share.
+Vaultbox is a native Rust desktop app powered by **rclone**, **rclone crypt**
+and **restic**, with Wayland/X11 support and your choice of file manager.
 
-A native Rust desktop app for managing cloud storage, encrypted live drives, and
-versioned cloud, local and USB backups on Linux. Vaultbox uses **rclone** for provider connections and
-file operations, **rclone crypt** for encrypted live files, and **restic** for backups.
-
-It runs on Wayland and X11, follows Omarchy colors or the desktop's light/dark
-preference, and uses your chosen file manager, including Strata.
+[Website](https://davidkodar.github.io/vaultbox/) · [Open in OmaStore](omastore://davidkodar/vaultbox) · [User guide](docs/USER_GUIDE.md)
 
 ## One-line install
 
@@ -23,9 +21,7 @@ Copy this line into your terminal to install the **0.3.6 preview**:
 The download is checksum-verified before installation. Pacman shows the package
 and required dependencies for confirmation. Then open **Vaultbox** from your app launcher.
 
-[Download the preview](https://github.com/davidkodar/vaultbox/releases/tag/v0.3.6) ·
-[Other Linux distributions / build from source](docs/INSTALLATION.md#build-and-install-for-your-user) ·
-[Moving from a user-level installation](docs/INSTALLATION.md#arch-linux-omarchy-and-cachyos)
+[Installation options and upgrades](docs/INSTALLATION.md)
 <!-- published-release:end -->
 
 **Flatpak preview · Linux x86_64:** [Install from our signed repository](docs/FLATPAK.md#install-and-update).
@@ -34,21 +30,6 @@ Host drive mounts and computer-settings recovery use the native package.
 
 **Native installation requires:** rclone 1.76.0 or newer. If your
 distribution has not packaged it yet, see the [Arch installation guide](docs/INSTALLATION.md#arch-linux-omarchy-and-cachyos).
-
-## Highlights
-
-- **Cloud, local and USB storage:** manage connected accounts and keep encrypted
-  backups on an already-mounted drive. [Local-drive guide](docs/USER_GUIDE.md#local-and-usb-backup-drives).
-- **NAS backups:** use Linux-mounted NFS or SMB shares, with destination checks
-  and a waiting state when the share is unavailable. [NAS guide](docs/USER_GUIDE.md#nas-and-network-backup-shares).
-- **Computer recovery:** save settings and app inventories, test a restore, and
-  export a recovery checklist without copying credentials. Keep it outside the computer you protect.
-- **Laptop-friendly plans:** optional AC-power and unmetered-network checks,
-  explicit Run anyway, and per-plan upload/download limits.
-- **Reviewed updates:** explicit release checks and checksum-verified Arch downloads,
-  with guidance for other installation methods.
-- **Private support reports:** review software versions and aggregate status counts
-  before sharing; personal paths, accounts, raw logs and secrets are excluded.
 
 ## Screenshots
 
@@ -89,6 +70,37 @@ Click any screenshot to view it at full size.
   </tr>
 </table>
 
+<a id="first-use"></a>
+
+## Get started in three steps
+
+1. **Connect your storage.** Choose **Add storage** and follow the guide for your cloud account, mounted drive or NAS share.
+2. **Make a small backup.** Select a folder, review exclusions and configure an encrypted repository. Keep its password somewhere safe; scheduling starts off.
+3. **Test the way back.** Open **Backups → Check my backup**, restore a file and check its contents before relying on your backups.
+
+Already have backups? Connect the existing repository instead of creating a new
+one. The **Getting started** sidebar guide also covers recovery after reinstalling Linux.
+
+[First-backup walkthrough](https://davidkodar.github.io/vaultbox/#walkthrough) · [Detailed setup guide](docs/USER_GUIDE.md)
+
+<a id="features"></a>
+
+## Highlights
+
+- **Your choice of storage:** cloud accounts, local/USB drives and Linux-mounted NFS/SMB shares.
+- **Everyday file browsing:** multi-file and folder uploads, drag-and-drop, downloads and temporary copies.
+- **Encrypted backups:** complete recovery points with incremental, deduplicated storage through restic.
+- **Flexible plans:** optional schedules, a guided second destination, reviewed retention and trusted backup scripts.
+- **Find and restore:** browse snapshots, search filenames, compare versions and restore into a new folder.
+- **Computer recovery:** save settings and app inventories, stage a restore and review changes with local undo copies.
+- **Credential protection:** encrypted cloud configuration and optional desktop-wallet access for saved secrets.
+- **Clear job status:** live progress, cancellation, action history and guidance when something needs attention.
+- **A native Linux desktop:** Omarchy/system colors, UI scaling, tray support and your preferred file manager.
+- **Quick navigation:** Ctrl+K command search, guided onboarding and optional release notifications.
+
+See the [User guide](docs/USER_GUIDE.md) for all features and the
+[provider matrix](docs/PROVIDER_SUPPORT.md) for supported and tested capabilities.
+
 ## Common workflows
 
 | I want to… | Where to start |
@@ -103,271 +115,17 @@ Click any screenshot to view it at full size.
 | Test a small restore | **Backups → Check my backup** |
 | Undo applied settings or remove preserved copies | **Backups → More → Manage recovery copies** |
 
-## First use
+<a id="data-safety"></a>
 
-The Getting started guide opens on a normal launch until you dismiss it. Choose
-cloud files, backups, an existing setup, computer protection, or recovery after
-reinstalling; each path links to the relevant tools.
-You can skip it and reopen it from the sidebar whenever you need it. The guide
-does not mark a connection or backup as verified just because you opened a page.
+## Before you rely on a backup
 
-For a local or USB destination, follow the [local-drive guide](docs/USER_GUIDE.md#local-and-usb-backup-drives)
-and then select backup folders. No cloud account is needed. For a cloud connection:
+- **Backups are not live sync.** A scheduled run captures files at that time; a successful backup is not proof that every file can be restored.
+- **Scheduling needs an available worker and destination.** Keep Vaultbox running, including in the background, or deliberately configure the supported native [background service](docs/HEADLESS_WORKER.md). No backups run while the computer is off.
+- **Keep recovery secrets separately.** Losing your encryption password can make backups inaccessible. Connecting a cloud account alone does not encrypt its existing files.
+- **Recovery is not a whole-system rollback.** Review settings before applying them; active databases may need an application export or a closed app for a consistent copy.
 
-1. Use **Add storage** and choose your provider. Before the first sign-in,
-   **Set up protection** guides you through protecting locally saved connection
-   credentials without losing your selected provider.
-2. Save the new recovery passphrase in a separate password manager. Remembering
-   the unlock key in your desktop keyring is recommended, so an available wallet
-   can unlock future sessions. Continue to provider sign-in afterward. Existing
-   profiles can be managed separately; default settings do not create accounts
-   or initialize remote storage.
-3. Check **Connection & security** and resolve missing tools or credentials.
-4. Use **Files** for the connected remote. Create a separate encrypted workflow
-   with **Set up encryption**, or configure an existing crypt/restic workflow.
-5. Select backup folders and create a plan. Scheduling starts disabled. Unattended
-   backups need access to the restic password and, for rclone-backed repositories,
-   unlocked cloud credentials. Save encryption/recovery secrets separately.
-6. Choose **Backups → Check my backup** to verify a small restored
-   file, then open it and record your content check before relying on the backup.
-
-Closing the window asks whether to quit or keep running in the background.
-Background jobs require the computer to remain on and your user session active.
-Fully quit and reopen Vaultbox after installing an update. Existing independent
-mount services are separate: locking cloud credentials or quitting Vaultbox does
-not automatically stop those mounts.
-
-## Features
-
-Browse cloud files, keep encrypted backups on cloud or mounted storage, and
-recover selected computer settings. Expand a category for the full feature list.
-
-<a id="storage-connections-and-files"></a>
 <details>
-<summary><strong>Storage connections and files</strong></summary>
-
-- Provider sidebar with separate overview, files, backups, and connection/security views.
-- Guided connections for Google Drive, OneDrive, Dropbox, iCloud Drive, Hetzner
-  Storage Box, SFTP, Nextcloud/WebDAV, S3-compatible storage, and Backblaze B2.
-- Browser authorization for Google, Microsoft, and Dropbox; Google Drive offers
-  read-only or file-management access. iCloud uses local rclone authentication
-  with an Apple Account password and verification, with consent before setup.
-- Google Drive currently uses rclone's shared OAuth client; users do not need to
-  register a Google developer project or supply their own client ID.
-- Actionable connection errors, guided OAuth reconnection with read-access checks,
-  preserved backup plans, and fresh status checks after renewal.
-- Connection checks, supported OAuth reconnection, existing-setup import, and
-  links to manage provider access. Removing a profile does not revoke cloud access.
-- Folder browsing, filtering and sorting, uploads/downloads, new folders,
-  move/rename, and recoverable Vaultbox trash on the remote.
-- Storage usage with decimal or binary units and explicit unavailable/unknown
-  states where a provider cannot report capacity; folder and large-file analysis.
-- Existing SSH-key connections with host-key verification and tool/connection diagnostics.
-
-</details>
-
-<a id="backups-and-encrypted-drives"></a>
-<details>
-<summary><strong>Backups and encrypted drives</strong></summary>
-
-- Progress-aware first-backup guide with reviewed folders and exclusions, a direct
-  recovery-check step, and a copyable checklist for recovery after losing a computer.
-
-- Guided local/USB destinations: create an encrypted repository or verify an existing
-  one, remember its filesystem identity, and wait when the expected drive is missing.
-  No formatting or automatic mounting; cloud credential protection is not required.
-- Restic backups of selected folders with live progress, current-file information
-  when reported by restic, completion summaries, and editable exclusion patterns.
-- Full recovery points with incremental, deduplicated storage: each successful
-  restic snapshot can be selected for restore without assembling a backup chain.
-- Named backup plans with opt-in interval scheduling while Vaultbox is running,
-  network-aware waiting, and optional source-drive identity checks.
-- Create a reviewed plan from an ordinary existing snapshot, including CLI-created
-  backups. Source folders and scheduling are reviewed rather than silently importing
-  external cron jobs or systemd timers.
-- **What changed between backups:** compare two snapshots for added, removed, content,
-  metadata and type changes. Filter paths and select either version for reviewed
-  restore; comparison runs read-only in the background without mounting.
-- Filename search across backup snapshots, with literal text matching, version/date
-  selection and reviewed restores. Search results remain in memory; no persistent
-  filename index is created.
-- Backup health showing the last successful run, source folders, schedule blockers
-  and plans due or overdue for success, based on retained jobs for the current setup.
-- Repository snapshot history, including backups created outside Vaultbox with
-  restic, and an in-app snapshot/file browser that does not require a FUSE mount.
-- Restores into a new destination with verification, repository integrity checks,
-  repository statistics, reviewed retention, and confirmed rewrite/prune maintenance.
-- Guided creation of new rclone crypt drives and restic repositories. Connecting
-  an ordinary cloud account does not automatically encrypt its files.
-- Live-drive service controls, managed mount setup and cache settings, upload/cache
-  monitoring, and optional read-only backup mounts. Backup mounts are unmounted
-  before exclusive maintenance; other external repository users still need coordination.
-
-### Local and USB backups
-
-Choose **Add storage → Local or USB drive…** to create an encrypted restic backup
-on an already-mounted drive or connect an existing repository. Vaultbox remembers
-the filesystem identity and waits when the expected drive is unavailable. Local
-backups use the same backup plans, snapshot browser and restore tools as remote
-backups. See the [local-drive guide](docs/USER_GUIDE.md#local-and-usb-backup-drives).
-
-### NAS backups (new in 0.3.4)
-
-Version 0.3.4 adds **Add storage → NAS or network storage…** for NFS and SMB
-shares already mounted by Linux. Create encrypted backups or connect an existing
-restic repository, with share-identity checks and a waiting state when the NAS is
-unavailable. Linux handles your NAS login; Vaultbox asks for the backup encryption
-password. Available in version 0.3.4 and newer.
-See the [NAS guide](docs/USER_GUIDE.md#nas-and-network-backup-shares).
-
-</details>
-
-<a id="computer-setup-and-recovery"></a>
-<details>
-<summary><strong>Computer setup and recovery</strong></summary>
-
-- **Protect this computer:** guided selection of desktop/app settings, application
-  data, Firefox profiles and personal files, with optional SSH/GPG keys and Downloads.
-  Detects configured XDG locations and localized personal-folder names, and explains
-  skipped or unavailable locations.
-- A private recovery kit records the OS, desktop, package inventory, selected paths,
-  exclusions and recovery instructions. Computer-setup backups check remembered
-  source filesystems by default, with an explicit opt-out for unsupported locations.
-- **Recurring computer backups:** create a reviewed plan from the recovery guide.
-  Each run prepares a fresh package inventory and recovery kit with the saved
-  selection and exclusions; changed exclusions require review.
-- **Recover after reinstall:** reconnect an existing repository and find tagged
-  computer-setup backups without needing the old Vaultbox history. Select the
-  original computer and saved date; ordinary and CLI backups remain in All backups.
-- Verified restore into a new staging folder, followed by per-component comparison
-  and explicit application of selected files. Existing files are kept by default;
-  private undo copies are saved before changes, and undo refuses to discard later edits.
-- Firefox recovery into a separate profile with a reviewed offline launch. Compatible
-  system packages can be reviewed individually and reinstalled through the system
-  package manager in a terminal; opening the installer does not prove installation.
-- **Check my backup:** check repository access, credentials and local space,
-  then restore and verify one regular file up to 100 MiB in a private test folder.
-  Your content confirmation is separate. Snapshot-specific results show what passed
-  and what was not tested; the latest and latest successful rehearsals are retained.
-- **Recovery copies:** discover local undo receipts independently of Activity history,
-  inspect status and estimated disk usage, review undo, and explicitly confirm
-  irreversible copy cleanup. Interrupted cleanup can be reviewed and continued.
-
-</details>
-
-<a id="credentials-and-recovery"></a>
-<details>
-<summary><strong>Credentials and recovery</strong></summary>
-
-- **Settings → Credentials** creates a separate encrypted cloud configuration,
-  including cloud passwords, tokens and crypt secrets. New guided connections
-  to cloud services require this setup; local/USB backup setup does not.
-- Authenticated XSalsa20-Poly1305 encryption with Argon2id recovery-passphrase
-  derivation; session unlock or optional desktop Secret Service keyring retention.
-- Encrypted connection staging and updates; locked credentials hold cloud jobs
-  until unlock, without falling back to the old unencrypted configuration.
-- Reviewed migration of existing rclone connections, with checks before optional
-  removal of the original configuration. Existing CLI tools and mount services
-  are not silently rewritten, and earlier credential copies may remain in backups.
-- Separate restic password handling: one-operation/session access, optional
-  desktop-keyring retention, or an existing private password file.
-- Durable job state and interrupted-job review after a crash or power loss.
-  Interrupted operations are not automatically replayed or resumed mid-transfer.
-
-</details>
-
-<a id="desktop-experience-and-activity"></a>
-<details>
-<summary><strong>Desktop experience and activity</strong></summary>
-
-- Native Wayland/X11 GUI with Omarchy colors or system light/dark preference,
-  adjustable UI scale from 0.5× to 4×, and window opacity where supported by the
-  display/compositor.
-- Your default or selected file manager, including Strata; no Nautilus requirement.
-- Keyboard search shortcuts, visible keyboard focus, folder-navigation history,
-  and centered, scrollable dialogs that fit smaller windows.
-- Activity views for running jobs, items needing attention and action history,
-  with provider/source/state filters and a distinction between manual and automatic work.
-- Background workers for storage operations, job cancellation and error details.
-- Plain-language guidance for common connection, authorization, path, permission,
-  space and repository-lock errors, with expandable original technical details.
-- Paused automatic jobs and jobs missing credentials wait without repeated password
-  requests. Missed schedules catch up once instead of queuing every missed interval.
-- Close dialog offering background operation or explicit quit, with active-job
-  handling, a tray menu, optional notifications and opt-in login startup.
-  The Vaultbox icon works with StatusNotifier trays, including Omarchy’s top bar
-  and traditional desktop panels, with bundled icon fallbacks and shortcuts to
-  Activity, Backups, Settings and schedule pause controls.
-- A skippable Getting started guide for cloud files, encrypted backups, existing
-  setups, computer protection and recovery after reinstalling, available again from
-  the sidebar.
-- Settings, provider management, and an About page with credits and repository links.
-- Atomic local installation with a previous-executable rollback and a restart-needed
-  notice when the installed executable changes; active jobs are not stopped.
-- CLI/TUI access, including status reporting and backups through the shared job runtime.
-- Optional [headless worker preview](docs/HEADLESS_WORKER.md) for saved local/SFTP
-  backup plans using explicit private password files. Graphical-session workers can
-  open the full desktop without restarting active jobs; display-less workers have
-  live monitoring, pause/resume and safe stop/cancel controls. No service or logout persistence is
-  enabled automatically; the normal desktop workflow remains the default.
-
-</details>
-
-## Status and limitations
-
-**Status:** an early desktop application, not a production-proven backup product.
-Local workflows have integration and native GUI coverage. Google Drive and OneDrive
-have user-confirmed basic operation; full real-account acceptance, Apple sign-in,
-physical USB hot-unplug and GNOME/KDE integration still need validation. Provider capabilities depend
-on the installed rclone version. SSH-key generation and scheduling after logout or
-while the computer is off are not implemented. Tray visibility depends on desktop
-StatusNotifier support. Credential encryption protects stored files; it cannot
-protect an unlocked computer from malware running as the same user or administrator.
-Connection safeguards include HTTPS WebDAV checks, private password-file validation,
-rclone security-version diagnostics and scheduled dependency advisory checks.
-See [Security](SECURITY.md) for the precise limits and the
-[provider support matrix](docs/PROVIDER_SUPPORT.md) for tested workflows and remaining gaps.
-
-## What changed in 0.3.6
-
-Version **0.3.6** adds reviewed multi-file and folder uploads, native Wayland
-file drops with a highlighted drop area, private temporary file copies, and a
-Ctrl+K command palette. Backup plans can guide you through a second destination,
-opt into reviewed automatic retention, and run explicitly trusted backup scripts.
-
-Optional update checks and a clearer storage-capacity bar improve everyday use.
-The native app also offers an opt-in background worker with per-plan readiness
-checks. Automatic retention now runs correctly in that worker, and the Arch
-package includes the X11 keyboard library needed on minimal desktops.
-
-Desktop logout/login and reboot were tested in a disposable Arch/XFCE VM with
-GNOME Keyring, including duplicate-run prevention and verified restores. This
-does not guarantee identical wallet behavior on every desktop. Read the
-[worker guide](docs/HEADLESS_WORKER.md) before enabling unattended backups.
-Flatpak retains its documented host-integration limits.
-
-[Read the release notes](https://github.com/davidkodar/vaultbox/releases/tag/v0.3.6).
-
-## Documentation
-
-The [Flatpak preview guide](docs/FLATPAK.md) covers installation from our signed
-repository, updates, sandbox permissions and the differences from native packages.
-
-| Guide | Contents |
-| --- | --- |
-| [Installation](docs/INSTALLATION.md) | Requirements, build, update, launch and uninstall |
-| [User guide](docs/USER_GUIDE.md) | Providers, SSH, encryption, backups, restores, jobs, settings and background operation |
-| [Provider support](docs/PROVIDER_SUPPORT.md) | Verified protocols, real-account gaps and repeatable acceptance checks |
-| [Troubleshooting](docs/TROUBLESHOOTING.md) | Connection, mount, quota, portal and recovery errors |
-| [Headless worker](docs/HEADLESS_WORKER.md) | Optional unattended execution, credentials and lifecycle limits |
-| [Architecture](docs/ARCHITECTURE.md) | Modules, storage formats, workers and safety boundaries |
-| [Contributing](CONTRIBUTING.md) | Development commands and test requirements |
-| [Privacy](docs/PRIVACY.md) | Data flows, local records, credentials and disconnecting accounts |
-| [Computer recovery](docs/COMPUTER_RECOVERY.md) | Setup backups, reinstall guidance, reviewed application, undo and limitations |
-| [Recovery](docs/RECOVERY.md) | What to preserve and how to test recovery on a replacement computer |
-| [Security](SECURITY.md) | Credentials, reporting vulnerabilities and known limitations |
-
-## Data safety
+<summary><strong>More about data safety and interrupted operations</strong></summary>
 
 This is file and settings recovery, not an OS image, automatic configuration/database
 migration, or whole-system rollback. Recurring setup plans refresh inventories but
@@ -392,53 +150,77 @@ Local/USB destinations created through the guide check their destination identit
 for both manual and scheduled repository jobs. This is separate from source-drive
 protection and does not authenticate a disk against deliberate identity cloning.
 
-Credentials and personal configurations belong outside this repository. Do not
-commit rclone configuration, SSH keys, restic passwords, job/history files, backup
-data, logs or working screenshots. The approved demo images in `docs/images/` use
-fictional data and are the exception. `.gitignore` excludes common private and generated files;
-review every staged diff as well.
-
 Mutating operations are reviewed. Existing restore/download destinations are
 rejected, interrupted jobs are not replayed automatically, and destructive backup
 maintenance requires explicit confirmation. External writers can still race with
 operations; Vaultbox cannot provide distributed transactions across providers.
 
-## Build and install
+</details>
 
-Clone the public source repository:
+## Status and limitations
 
-```sh
-git clone https://github.com/davidkodar/vaultbox.git
-cd vaultbox
-cargo build --release --locked
-bin/install
-```
+**Early preview—not yet a production-proven backup product.** Local workflows
+have integration, package and native GUI coverage. Google Drive and OneDrive have
+user-confirmed basic operation; broader real-account testing, Apple sign-in,
+physical USB hot-unplug and GNOME/KDE integration remain validation gaps.
 
-You need Rust 1.89 or newer, Linux OpenGL/EGL and desktop
-build libraries, plus the runtime tools for your chosen workflows. See the
-[installation guide](docs/INSTALLATION.md) for prerequisites, updating and removal.
-`bin/install` installs into `~/.local`; it does not require root. Open **Vaultbox**
-from your application launcher afterward.
+Provider capabilities depend on rclone; tray visibility depends on the desktop.
+After-logout operation needs the right credentials, mounts and session setup;
+it is not enabled automatically. Stored-secret encryption cannot protect an
+unlocked computer from malware running as your user or administrator.
 
-For a checkout whose dependencies are already cached:
+[Security and known limits](SECURITY.md) · [Provider validation](docs/PROVIDER_SUPPORT.md)
 
-```sh
-cargo build --release --locked --offline
-```
+<a id="what-changed-in-036"></a>
 
-For Arch Linux, Omarchy and CachyOS, see the
-[Arch package instructions](docs/INSTALLATION.md#arch-linux-omarchy-and-cachyos).
+<details>
+<summary><strong>What changed in 0.3.6</strong></summary>
 
-## Development checks
+Version **0.3.6** adds reviewed multi-file and folder uploads, native Wayland
+file drops with a highlighted drop area, private temporary file copies, and a
+Ctrl+K command palette. Backup plans can guide you through a second destination,
+opt into reviewed automatic retention, and run explicitly trusted backup scripts.
 
-```sh
-cargo fmt --check
-cargo clippy --locked --all-targets -- -D warnings
-cargo test --locked
-```
+Optional update checks and a clearer storage-capacity bar improve everyday use.
+The native app also offers an opt-in background worker with per-plan readiness
+checks. Automatic retention now runs correctly in that worker, and the Arch
+package includes the X11 keyboard library needed on minimal desktops.
 
-The full integration suite has additional tool, socket and user-systemd requirements;
-read [Contributing](CONTRIBUTING.md) before running ignored tests.
+Desktop logout/login and reboot were tested in a disposable Arch/XFCE VM with
+GNOME Keyring, including duplicate-run prevention and verified restores. This
+does not guarantee identical wallet behavior on every desktop. Read the
+[worker guide](docs/HEADLESS_WORKER.md) before enabling unattended backups.
+Flatpak retains its documented host-integration limits.
+
+[Read the release notes](https://github.com/davidkodar/vaultbox/releases/tag/v0.3.6).
+
+</details>
+
+## Documentation
+
+The [Flatpak preview guide](docs/FLATPAK.md) covers installation from our signed
+repository, updates, sandbox permissions and the differences from native packages.
+
+| Guide | Contents |
+| --- | --- |
+| [Installation](docs/INSTALLATION.md) | Requirements, build, update, launch and uninstall |
+| [User guide](docs/USER_GUIDE.md) | Providers, SSH, encryption, backups, restores, jobs, settings and background operation |
+| [Provider support](docs/PROVIDER_SUPPORT.md) | Verified protocols, real-account gaps and repeatable acceptance checks |
+| [Troubleshooting](docs/TROUBLESHOOTING.md) | Connection, mount, quota, portal and recovery errors |
+| [Headless worker](docs/HEADLESS_WORKER.md) | Optional unattended execution, credentials and lifecycle limits |
+| [Architecture](docs/ARCHITECTURE.md) | Modules, storage formats, workers and safety boundaries |
+| [Contributing](CONTRIBUTING.md) | Development commands and test requirements |
+| [Privacy](docs/PRIVACY.md) | Data flows, local records, credentials and disconnecting accounts |
+| [Computer recovery](docs/COMPUTER_RECOVERY.md) | Setup backups, reinstall guidance, reviewed application, undo and limitations |
+| [Recovery](docs/RECOVERY.md) | What to preserve and how to test recovery on a replacement computer |
+| [Security](SECURITY.md) | Credentials, reporting vulnerabilities and known limitations |
+
+## Build and contribute
+
+For source builds and prerequisites, follow the
+[installation guide](docs/INSTALLATION.md#build-and-install-for-your-user).
+For development checks, test environments and contribution guidelines, see
+[Contributing](CONTRIBUTING.md).
 
 ## License
 

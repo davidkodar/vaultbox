@@ -73,16 +73,21 @@ The SFTP and connector-catalog checks require rclone with `host_keys` and all
 advertised backends; WebDAV also runs in CI. See the
 [provider support matrix](docs/PROVIDER_SUPPORT.md) for scope and real-account acceptance.
 
+## Repository hygiene
+
+Credentials and personal configurations belong outside this repository. Do not
+commit rclone configuration, SSH keys, restic passwords, job/history files, backup
+data, logs, working screenshots, plans, research or session notes. Keep working
+material outside the repository. The approved demo images in `docs/images/` use
+fictional data and are the exception. `.gitignore` excludes common private and generated files;
+review `git diff --cached` before committing as well.
+
 ## Review expectations
 
 Explain the user-visible problem, resulting behavior and meaningful validation.
 Preserve existing storage, credentials and custom service files. Test failure and
 interruption paths for operations that can modify data. Native visual checks should
 cover relevant appearance modes and constrained layouts, in addition to unit tests.
-
-Do not commit personal profiles, tokens, keys, passwords, runtime state, logs,
-screenshots, plans, research or session notes. Keep working material outside the
-repository and review `git diff --cached` before committing.
 
 Commits use the contributor's git identity and a sign-off:
 

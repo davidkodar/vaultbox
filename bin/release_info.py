@@ -87,9 +87,7 @@ Copy this line into your terminal to install the **{self.version} preview**:
 The download is checksum-verified before installation. Pacman shows the package
 and required dependencies for confirmation. Then open **Vaultbox** from your app launcher.
 
-[Download the preview]({self.release_url}) ·
-[Other Linux distributions / build from source](docs/INSTALLATION.md#build-and-install-for-your-user) ·
-[Moving from a user-level installation](docs/INSTALLATION.md#arch-linux-omarchy-and-cachyos)
+[Installation options and upgrades](docs/INSTALLATION.md)
 <!-- published-release:end -->'''
 
     def update_readme(self, text):
