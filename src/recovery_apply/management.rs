@@ -22,7 +22,18 @@ fn root(home: &Path) -> PathBuf {
     home.join(".local/state/vaultbox/recovery-undo")
 }
 
-pub(super) fn lock(home: &Path) -> Result<File> {
+pub(super) struct RecoveryLock(File);
+
+impl Drop for RecoveryLock {
+    fn drop(&mut self) {
+        // Closing our descriptor alone can leave a flock held by a concurrently
+        // forked child until it execs. Release the shared open-file-description
+        // lock explicitly once the protected operation has finished.
+        unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
+    }
+}
+
+pub(super) fn lock(home: &Path) -> Result<RecoveryLock> {
     let home_dir = Dir::absolute(home)?;
     let (parent, leaf) =
         home_dir.parent(Path::new(".local/state/vaultbox/recovery-undo/.lock"), true)?;
@@ -45,7 +56,7 @@ pub(super) fn lock(home: &Path) -> Result<File> {
         unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) } == 0,
         "Another apply, undo or cleanup is running. Wait for it to finish"
     );
-    Ok(file)
+    Ok(RecoveryLock(file))
 }
 fn read(home: &Path, transaction: &Path) -> Result<(Dir, Receipt, String, bool)> {
     ensure!(
@@ -238,6 +249,35 @@ fn rmdir(parent: &Dir, leaf: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finished_operation_releases_lock_even_while_forked_child_retains_descriptor() {
+        let home = tempfile::tempdir().unwrap();
+        let held = lock(home.path()).unwrap();
+        // A concurrent Command spawn can inherit descriptors until exec closes
+        // CLOEXEC files. The child uses only async-signal-safe libc calls.
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0);
+        if pid == 0 {
+            unsafe {
+                libc::raise(libc::SIGSTOP);
+                libc::_exit(0);
+            }
+        }
+        let mut status = 0;
+        let waited = unsafe { libc::waitpid(pid, &mut status, libc::WUNTRACED) };
+        drop(held);
+        let reacquired = lock(home.path());
+        unsafe {
+            libc::kill(pid, libc::SIGCONT);
+            libc::waitpid(pid, &mut status, 0);
+        }
+        assert_eq!(waited, pid);
+        assert!(
+            reacquired.is_ok(),
+            "A completed operation left its lock held"
+        );
+    }
     #[test]
     fn quarantined_cleanup_can_resume_and_concurrent_mutations_are_blocked() {
         let t = tempfile::tempdir().unwrap();
