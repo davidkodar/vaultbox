@@ -1,6 +1,6 @@
 # Self-hosted Flatpak preview
 
-The **0.3.5 Flatpak preview** is available for Linux **x86_64** from Vaultbox's
+The **0.3.6 Flatpak preview** is available for Linux **x86_64** from Vaultbox's
 own signed repository. It includes rclone, restic and the wallet helper.
 Version 0.3.4 adds encrypted backups to Linux-mounted NFS/SMB shares visible
 inside the sandbox. Linux manages the NAS login; Vaultbox uses the separate
@@ -33,7 +33,7 @@ Update through your software manager or:
 flatpak update --user io.github.davidkodar.Vaultbox
 ```
 
-A [downloadable Flatpak bundle](https://github.com/davidkodar/vaultbox/releases/tag/flatpak-v0.3.5-preview.1)
+A [downloadable Flatpak bundle](https://github.com/davidkodar/vaultbox/releases/tag/flatpak-v0.3.6-preview.1)
 is also available. The repository method is recommended for updates. Keep GPG
 verification enabled; the signing fingerprint is listed below.
 
