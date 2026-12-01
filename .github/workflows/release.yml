@@ -14,7 +14,7 @@ jobs:
       SOURCE_COMMIT: ${{ github.sha }}
     steps:
       - name: Install packaging and runtime dependencies
-        run: pacman -Syu --noconfirm git rust cargo python pkgconf libglvnd libxkbcommon wayland libx11 libxcursor libxi libxrandr rclone restic util-linux glib2 xdg-utils desktop-file-utils openssh fuse2 fuse3 libsecret
+        run: pacman -Syu --noconfirm git rust cargo python pkgconf libglvnd libxkbcommon libxkbcommon-x11 wayland libx11 libxcursor libxi libxrandr rclone restic util-linux glib2 xdg-utils desktop-file-utils openssh fuse2 fuse3 libsecret
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
