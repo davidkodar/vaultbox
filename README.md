@@ -351,6 +351,10 @@ Available in the native packages and signed Flatpak preview.
 > Plans can opt into automatic retention after successful backups, with a reviewed
 > policy, protected new snapshot, separate Activity job and optional space reclamation.
 > Existing and copied plans leave this off.
+> Settings → Background also offers an opt-in user service with per-plan readiness
+> checks for supported local/SFTP backups. Its monitor can close without stopping
+> the worker; after-logout availability remains unverified. See the
+> [worker guide](docs/HEADLESS_WORKER.md) before enabling it.
 
 ## Documentation
 

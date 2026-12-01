@@ -461,3 +461,13 @@ previews, protects the successful snapshot and rejects shared plan tags. Explici
 full-ID expiration precedes optional prune; interrupted maintenance is never
 replayed. Native restic locking remains the external-client boundary. These checks
 are conservative gates, not a transaction spanning concurrent external clients.
+
+### Opt-in worker supervision
+
+`worker_service.rs` owns service rendering, conservative installation and read-only
+readiness inspection. Settings uses the single-flight inspection cache and legacy
+operation worker so filesystem and systemd calls stay outside rendering. Installation
+never starts another execution owner and never exports secrets or enables lingering.
+`worker run --supervised` refuses desktop promotion and keeps the existing private
+monitor protocol available; the single journal/execution owner and native restic
+locks are unchanged. Service lifecycle and limits are documented in the worker guide.

@@ -97,7 +97,67 @@ be private, user-owned and not a symlink. Socket access is not protection agains
 malware running as your user or root. Status includes private filenames; treat it
 like Activity output when sharing.
 
-No systemd units or after-logout controls are installed by this feature. A future
-readiness check must separately assess session persistence, credentials, SSH/cloud
-authentication, source mounts and network availability. Lingering alone is not proof
-that a plan can run after logout, and no backup runs while the computer is powered off.
+The foreground command does not install a service. Source builds after 0.3.5 also
+provide the opt-in service below. Lingering alone is not proof that a plan can run
+after logout, and no backup runs while the computer is powered off.
+
+## Optional background service (source builds after 0.3.5)
+
+Open **Settings → Background → Advanced background service**. Readiness checks run
+off the GUI thread and inspect saved plans, supported credentials, source folders,
+remembered drive identities, provider configuration, service state and user-session
+persistence. They do not connect to repositories or test SSH authentication.
+Network wait configuration is shown; the normal runtime still enforces network,
+laptop, source-drive and interrupted-job review gates at execution time.
+
+1. Disable desktop **Login startup** so two owners do not compete at sign-in.
+2. Resolve enabled plans' readiness issues. This preview supports local/SFTP plans
+   with an **existing private plaintext password file**; it never creates that file
+   or exports wallet credentials. Disabled plans remain disabled.
+3. Choose **Enable background worker service**. This writes a private managed
+   `vaultbox-worker.service` and enables it for future user sessions. It does **not**
+   start the worker, stop the desktop, or change lingering. Customized units and
+   units for another binary/configuration are preserved and reported for review.
+4. Finish current jobs and fully quit Vaultbox. Then run the copyable command:
+   `systemctl --user start vaultbox-worker.service`.
+5. Reopen Vaultbox to monitor backups. A supervised worker always remains headless,
+   even if the user manager has inherited a graphical display. Closing its monitor
+   leaves backups running. This preview monitor cannot edit storage or plans.
+
+Equivalent native CLI commands (prepend `--config /absolute/path` when needed):
+
+```sh
+vaultbox worker service status
+vaultbox worker service unit     # print the generated unit without installing
+vaultbox worker service install  # enable future startup; does not start now
+```
+
+The service runs one resident worker, using saved plan intervals and the existing
+catch-up-once rules. It does not create per-plan timers or duplicate backup logic.
+It uses the executable running the installer: keep that path available, or review
+and regenerate the unit if moving a source build. Normal in-place package upgrades
+keep the path; stop the old worker and restart the service to use an updated binary.
+Only one service/configuration is supported per user, matching the execution lock.
+The generated unit records HOME and the XDG directory paths, keeping the worker
+on the same plans and journal as the desktop. It does not copy other session
+environment variables or credentials. If those directories are moved or become
+unavailable after logout, review the unit before using the service.
+
+To return to normal desktop use, choose **Finish and stop** in the monitor (or
+`vaultbox worker stop`), then run `systemctl --user disable vaultbox-worker.service`.
+Open Vaultbox again. The disabled unit stays on disk for review. Disabling startup
+does not cancel a running backup. For emergency cancellation use the monitor's
+explicit cancel-and-stop action. A systemd stop/shutdown sends SIGTERM: the worker
+cancels the active job and saves its result; after 120 seconds systemd may kill it.
+Forced termination or power loss still requires interrupted-job review. There is
+no automatic process restart loop, which avoids retrying failed startup or
+interrupted work without review. If the service fails, inspect
+`systemctl --user status vaultbox-worker.service` and start it after resolving the
+problem. An already-open desktop causes a safe ownership-conflict failure.
+
+**After logout remains unverified.** Even `Linger=yes` does not prove that the
+password file, home directory, SSH agent, NAS/USB mounts or network survives logout.
+Vaultbox does not enable lingering, weaken SSH checks, or claim a backup was made
+when a prerequisite is missing. Prefer the normal tray workflow unless you need
+this advanced mode. See systemd's [user persistence documentation](https://www.freedesktop.org/software/systemd/man/latest/loginctl.html)
+and [service lifecycle documentation](https://www.freedesktop.org/software/systemd/man/latest/systemd.service.html).

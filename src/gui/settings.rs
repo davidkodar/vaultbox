@@ -1,6 +1,50 @@
 //! Preference surfaces; persistence and navigation are handled by the parent adapters.
 use super::*;
 impl Gui {
+    fn worker_service_settings(&mut self, ui: &mut egui::Ui) {
+        if vaultbox::sandbox::flatpak() {
+            return;
+        }
+        let Some(setup) = self.startup.clone() else {
+            return;
+        };
+        Self::card(ui, |ui| {
+            ui.heading("Backups when the desktop app is closed");
+            ui.label("Recommended: keep Vaultbox running in the tray. Advanced: let a background worker own schedules even after you quit the desktop app.");
+            ui.collapsing("Advanced background service", |ui| {
+                ui.label("This preview supports local and SFTP backups with an existing private password file. It does not export passwords from your wallet or unlock cloud credentials. Password files are plaintext protected by filesystem permissions.");
+                ui.small("While the service runs, opening Vaultbox shows a monitoring window, not the full editor. Closing the monitor keeps backups running. Finish and stop the worker to edit settings in the full app.");
+                if ui.button("Recheck background readiness").clicked() { self.worker_readiness.invalidate(); }
+                match self.worker_readiness.get(setup.config.clone(), ui.ctx()).cloned() {
+                    None => { ui.spinner(); ui.label("Checking saved plans and service status in the background…"); }
+                    Some(Err(error)) => { ui.colored_label(ui.visuals().error_fg_color, error); }
+                    Some(Ok(report)) => {
+                        ui.strong(report.service_summary());
+                        ui.label(&report.persistence);
+                        for (name, state) in &report.plans {
+                            ui.group(|ui| { ui.strong(name); ui.label(state); });
+                        }
+                        if report.plans.is_empty() { ui.label("No backup plans saved. Installing a service does not create or enable plans."); }
+                        for reason in &report.install_blockers { ui.colored_label(ui.visuals().warn_fg_color, reason); }
+                        ui.collapsing("Service details", |ui| { ui.monospace(&report.service); });
+                        ui.label("Enable installs the service for future user sessions. It does not start it now or enable execution after logout. Disable desktop Login startup below first.");
+                        if ui.add_enabled(report.install_blockers.is_empty() && self.legacy_permit.is_none() && !self.workbench.active(), egui::Button::new("Enable background worker service")).clicked() {
+                            self.start(Action::WorkerService(setup.config.clone()));
+                        }
+                    }
+                }
+                ui.separator();
+                ui.strong("Start after switching safely");
+                ui.label("Finish current jobs, fully quit Vaultbox, then start the service. Existing execution locks prevent two Vaultbox owners; starting it while the app is open will fail safely.");
+                ui.horizontal_wrapped(|ui| {
+                    ui.monospace("systemctl --user start vaultbox-worker.service");
+                    if ui.button("Copy start command").clicked() { ui.ctx().copy_text("systemctl --user start vaultbox-worker.service".into()); }
+                });
+                ui.small("To return to normal desktop startup: use Finish and stop in the monitor, run systemctl --user disable vaultbox-worker.service, then open Vaultbox. No backups run while the computer is off. Logout support needs separately verified credentials, mounts, SSH access and network availability; lingering alone is insufficient.");
+            });
+        });
+    }
+
     pub(super) fn settings_actions(&mut self, ui: &mut egui::Ui) {
         let changed = self.settings != self.catalog.settings;
         if !changed {
@@ -221,6 +265,7 @@ impl Gui {
             });
         }
         if self.navigation.settings() == 2 {
+            self.worker_service_settings(ui);
             Self::card(ui, |ui| {
                 ui.heading("Start at login");
                 if vaultbox::sandbox::flatpak() {

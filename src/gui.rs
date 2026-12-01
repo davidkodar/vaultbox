@@ -67,6 +67,7 @@ enum Action {
     InstallMount(Box<crate::mount_setup::Setup>),
     Provision(Box<crate::provision::Spec>),
     Startup(Box<crate::startup::Setup>, bool, Option<String>),
+    WorkerService(PathBuf),
     Mount,
     Unmount,
     Open(PathBuf),
@@ -90,7 +91,7 @@ impl Action {
         ) {
             vaultbox::sandbox::require_native(vaultbox::sandbox::MOUNTS)?;
         }
-        if matches!(self, Self::Startup(..)) {
+        if matches!(self, Self::Startup(..) | Self::WorkerService(_)) {
             vaultbox::sandbox::require_native(vaultbox::sandbox::STARTUP)?;
         }
         Ok(())
@@ -101,6 +102,7 @@ impl Action {
     fn label(&self) -> &str {
         match self {
             Self::AccountTypes => "Inspect provider capabilities",
+            Self::WorkerService(_) => "Enable background worker service",
             Self::LocalBackup(spec) if spec.drive.is_network() => "Set up NAS backup",
             Self::LocalBackup(_) => "Set up local backup drive",
             Self::ReloadExclusions => "Reload saved exclusions",
@@ -140,6 +142,7 @@ enum Event {
     LocalCreated(Profile),
     Log(String),
     StartupChanged,
+    WorkerServiceEnabled,
     MountPrepared(crate::mount_setup::Setup),
     MountInstalled,
     Provisioned(Profile),
@@ -316,6 +319,12 @@ impl Worker {
                 let profile =
                     crate::provision::create(&spec, p, &home, &config, self.cancel.clone())?;
                 let _ = self.tx.send(Event::Provisioned(profile));
+                Ok(())
+            }
+            Action::WorkerService(config) => {
+                let home = PathBuf::from(std::env::var_os("HOME").context("HOME is unset")?);
+                crate::worker_service::install(&home, &config)?;
+                let _ = self.tx.send(Event::WorkerServiceEnabled);
                 Ok(())
             }
             Action::Startup(setup, enabled, revision) => {
@@ -557,6 +566,8 @@ pub(crate) struct Gui {
     startup_enabled: bool,
     startup_revision: Option<String>,
     startup_error: Option<String>,
+    worker_readiness:
+        crate::inspection::Cache<PathBuf, Result<crate::worker_service::Report, String>>,
     host: Option<crate::background::Host>,
     pub(crate) hidden: bool,
     pub(crate) transparency_supported: bool,
@@ -906,6 +917,13 @@ impl Gui {
             startup_enabled: false,
             startup_revision: None,
             startup_error: None,
+            worker_readiness: crate::inspection::Cache::new(
+                Duration::from_secs(30),
+                |config: PathBuf| {
+                    let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+                    crate::worker_service::inspect(&home, &config).map_err(|e| format!("{e:#}"))
+                },
+            ),
             host: None,
             hidden: false,
             transparency_supported: false,
@@ -3677,6 +3695,10 @@ impl Gui {
                 }
                 Event::MountPrepared(setup) => self.mount_setup = Some(setup),
                 Event::MountInstalled => self.mount_setup = None,
+                Event::WorkerServiceEnabled => {
+                    self.worker_readiness.invalidate();
+                    self.notice = "Background worker enabled for future sessions. Finish jobs and quit Vaultbox before starting it; see Settings → Background for the start command.".into();
+                }
                 Event::StartupChanged => self.refresh_startup(),
                 Event::Log(line) => {
                     self.logs.push_back(line);

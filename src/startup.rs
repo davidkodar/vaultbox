@@ -99,6 +99,12 @@ impl Setup {
             "Login startup was changed outside Vaultbox. Refresh its status before trying again"
         );
         if enabled {
+            let config_home = self
+                .path
+                .parent()
+                .and_then(Path::parent)
+                .context("Startup configuration directory is missing")?;
+            crate::worker_service::check_desktop_startup(config_home)?;
             let m = fs::metadata(&self.executable)
                 .context("Install Vaultbox before enabling login startup")?;
             ensure!(

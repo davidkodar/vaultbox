@@ -72,6 +72,7 @@ mod user_directories;
 mod workbench;
 mod worker;
 mod worker_protocol;
+mod worker_service;
 mod worker_ui;
 use anyhow::{Context, Result, bail, ensure};
 use std::{
@@ -406,7 +407,7 @@ fn main() -> Result<()> {
     }
     if args.first().is_some_and(|s| s == "--help" || s == "help") {
         println!(
-            "vaultbox [--config PATH] [open | tui | status [--json] | config-example | installation-info | drive-identity PATH | backup PATH...]\nNo command opens the native GUI. Paths in config must be absolute.\nOptional worker preview: worker run | status [--json] | pause | resume | stop | cancel-and-stop"
+            "vaultbox [--config PATH] [open | tui | status [--json] | config-example | installation-info | drive-identity PATH | backup PATH...]\nNo command opens the native GUI. Paths in config must be absolute.\nOptional worker preview: worker run [--supervised] | status [--json] | pause | resume | stop | cancel-and-stop\nBackground service: worker service install | status | unit"
         );
         return Ok(());
     }
@@ -440,6 +441,13 @@ fn main() -> Result<()> {
         return Ok(());
     }
     config_path = std::path::absolute(&config_path)?;
+    if args.first().is_some_and(|s| s == "worker") && args.get(1).is_some_and(|s| s == "service") {
+        ensure!(
+            args.len() == 3,
+            "Usage: worker service install | status | unit"
+        );
+        return worker_service::command(&home, &config_path, &args[2]);
+    }
     let worker_run =
         args.first().is_some_and(|s| s == "worker") && args.get(1).is_some_and(|s| s == "run");
     if args.first().is_some_and(|s| s == "worker") && !worker_run {
@@ -496,7 +504,10 @@ fn main() -> Result<()> {
         return Ok(());
     }
     if worker_run {
-        ensure!(args.len() == 2, "Usage: vaultbox worker run");
+        ensure!(
+            args.len() == 2 || (args.len() == 3 && args[2] == "--supervised"),
+            "Usage: vaultbox worker run [--supervised]"
+        );
     }
     if let Some(command @ ("quit" | "pause" | "resume" | "hide")) = args.first().map(String::as_str)
     {
@@ -573,7 +584,11 @@ fn main() -> Result<()> {
         ));
     }
     if worker_run {
-        return worker::run(&home, config_path);
+        return worker::run(
+            &home,
+            config_path,
+            args.get(2).is_some_and(|s| s == "--supervised"),
+        );
     }
     if wants_gui || background_mode {
         return gui::launch(

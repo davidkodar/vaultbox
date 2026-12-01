@@ -59,7 +59,7 @@ fn supported(config: &Config) -> Result<()> {
     );
     Ok(())
 }
-fn eligibility(plan: &Plan) -> Result<()> {
+pub(crate) fn eligibility(plan: &Plan) -> Result<()> {
     supported(&plan.config)?;
     password(&plan.config).map(|_| ())
 }
@@ -318,7 +318,7 @@ impl Worker {
 
 /// Foreground by design: a supervisor can own this process, but no desktop
 /// session, tray, keyring or Wayland connection is created here.
-pub fn run(home: &Path, config_path: PathBuf) -> Result<()> {
+pub fn run(home: &Path, config_path: PathBuf, supervised: bool) -> Result<()> {
     ensure!(
         config_path.is_absolute(),
         "Worker configuration path must be absolute"
@@ -391,6 +391,10 @@ pub fn run(home: &Path, config_path: PathBuf) -> Result<()> {
             } else {
                 match request.command {
                     Command::OpenDesktop => {
+                        if supervised {
+                            let _ = server.reply(stream, worker.snapshot(), Some("Service-managed worker: use this monitor. Finish and stop the worker before opening the full desktop. Closing the monitor keeps backups running.".into()));
+                            continue;
+                        }
                         if worker.runtime.execution().stopping() {
                             let _ = server.reply(
                                 stream,

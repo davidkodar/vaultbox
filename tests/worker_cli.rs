@@ -361,3 +361,123 @@ fn sftp_worker_forces_batch_authentication_and_verified_host_keys() {
     fixture.control("cancel-and-stop");
     fixture.stopped(&mut worker);
 }
+
+#[test]
+fn service_install_is_explicit_preserves_custom_units_and_never_starts_jobs() {
+    let fixture = Fixture::new();
+    for (name, script) in [
+        (
+            "systemctl",
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$HOME/systemctl-calls\"\ncase \"$*\" in *LoadState*) printf 'LoadState=not-found\\nActiveState=inactive\\n';; esac\n",
+        ),
+        ("loginctl", "#!/bin/sh\nprintf 'yes\\n'\n"),
+    ] {
+        let path = fixture.root().join("bin").join(name);
+        fs::write(&path, script).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let status = fixture
+        .command(&["worker", "service", "status"])
+        .output()
+        .unwrap();
+    assert!(
+        status.status.success(),
+        "{}",
+        String::from_utf8_lossy(&status.stderr)
+    );
+    assert!(String::from_utf8_lossy(&status.stdout).contains("Logout readiness is NOT verified"));
+    assert!(!String::from_utf8_lossy(&status.stdout).contains("fixture-secret"));
+    let unit = fixture
+        .root()
+        .join("config/systemd/user/vaultbox-worker.service");
+    assert!(!unit.exists());
+    let installed = fixture
+        .command(&["worker", "service", "install"])
+        .output()
+        .unwrap();
+    assert!(
+        installed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&installed.stderr)
+    );
+    let text = fs::read_to_string(&unit).unwrap();
+    assert!(text.contains("worker run --supervised"));
+    assert!(!text.contains("fixture-secret"));
+    let calls = fs::read_to_string(fixture.root().join("systemctl-calls")).unwrap();
+    assert!(calls.contains(&format!("--user enable {}", unit.display())));
+    assert!(text.contains(&format!(
+        "XDG_STATE_HOME={}",
+        fixture.root().join("state").display()
+    )));
+    assert!(!calls.contains(" start ") && !calls.contains("--now"));
+    assert!(!fixture.root().join("runs").exists());
+    fs::write(&unit, "# user customized\n").unwrap();
+    assert!(
+        !fixture
+            .command(&["worker", "service", "install"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert_eq!(fs::read_to_string(&unit).unwrap(), "# user customized\n");
+    fs::remove_file(unit).unwrap();
+    // Missing credentials cannot enable an unattended service for an enabled plan.
+    fs::remove_file(fixture.root().join("password")).unwrap();
+    assert!(
+        !fixture
+            .command(&["worker", "service", "install"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert!(!fixture.root().join("keyring-used").exists());
+}
+
+#[test]
+fn supervised_worker_keeps_execution_ownership_when_desktop_is_requested() {
+    let fixture = Fixture::new();
+    let mut child = ChildGuard(
+        fixture
+            .command(&["worker", "run", "--supervised"])
+            .env("WAYLAND_DISPLAY", "fake-display-must-not-be-opened")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let status = fixture.wait(|s| s["jobs"][0]["state"] == "Running");
+    let mut stream =
+        UnixStream::connect(fixture.root().join("runtime/vaultbox-worker.sock")).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let message = serde_json::to_vec(&json!({"version":2,"config":fixture.config,"instance":status["instance"],"command":"OpenDesktop"})).unwrap();
+    stream
+        .write_all(&(message.len() as u32).to_be_bytes())
+        .unwrap();
+    stream.write_all(&message).unwrap();
+    let mut length = [0; 4];
+    stream.read_exact(&mut length).unwrap();
+    let mut reply = vec![0; u32::from_be_bytes(length) as usize];
+    stream.read_exact(&mut reply).unwrap();
+    let reply: Value = serde_json::from_slice(&reply).unwrap();
+    assert!(
+        reply["error"]
+            .as_str()
+            .unwrap()
+            .contains("Service-managed worker")
+    );
+    assert_eq!(
+        fixture.wait(|s| s["jobs"][0]["state"] == "Running")["instance"],
+        status["instance"]
+    );
+    fixture.control("stop");
+    fs::write(fixture.root().join("finish"), "").unwrap();
+    fixture.stopped(&mut child);
+    assert_eq!(
+        fs::read_to_string(fixture.root().join("runs")).unwrap(),
+        "run\n"
+    );
+}
