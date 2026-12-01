@@ -698,7 +698,10 @@ history. An enabled schedule is not a guarantee of successful repository access.
 
 Uploads offer **Upload files…** and **Upload folders…** through the desktop's
 XDG FileChooser portal, supporting multiple selections. You can also drop local
-files and folders into the Files pane. The picker runs off the UI thread. A
+files and folders into the Files pane, including a multi-selection from your
+file manager. On native Wayland and X11, the Files frame highlights while a
+file drag is over it and says **Drop to review uploads**. The highlight clears
+when you leave or cancel the drag. The picker runs off the UI thread. A
 centered review names the storage and destination and lets you remove items;
 nothing uploads until you confirm. Duplicate top-level names must be removed.
 Only local paths are accepted; filenames must be valid UTF-8 for rclone.

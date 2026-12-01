@@ -16,7 +16,7 @@ def generate(target):
     resolved = {node['id'] for node in metadata['resolve']['nodes']}
     sections = ['Vaultbox third-party notices\n\nCopyright and license terms below belong to their respective owners.\nThis inventory conservatively includes resolved optional/build dependencies.\n']
     for package in sorted(metadata['packages'], key=lambda p: (p['name'], p['version'])):
-        if package['id'] not in resolved or not package['source']:
+        if package['id'] not in resolved or package['name'] == 'vaultbox':
             continue
         root = Path(package['manifest_path']).parent
         files = sorted(path for path in root.rglob('*') if path.is_file() and not path.is_symlink() and (

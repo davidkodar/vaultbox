@@ -3516,6 +3516,11 @@ impl Gui {
             || self.wizard.as_ref().is_some_and(|wizard| wizard.busy())
             || (self.local_backup.is_some() && self.legacy_permit.is_some())
     }
+    pub(crate) fn file_drop_failed(&mut self, error: &str) {
+        self.error = Some(format!(
+            "Could not receive dropped files: {error}. You can use Upload files or Upload folders instead."
+        ));
+    }
     pub(crate) fn window_unavailable(&mut self, error: &str) {
         self.hidden = true;
         self.quit = false;

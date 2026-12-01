@@ -20,7 +20,10 @@ use winit::{
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
     window::{Window, WindowId},
 };
+mod file_drop;
+
 struct View {
+    file_drop: Option<file_drop::FileDrop>,
     egui: egui_glow::EguiGlow,
     surface: Surface<WindowSurface>,
     context: PossiblyCurrentContext,
@@ -99,7 +102,9 @@ impl View {
             Some(window.scale_factor() as f32),
             false,
         );
+        let file_drop = file_drop::FileDrop::new(&window)?;
         Ok(Self {
+            file_drop,
             egui,
             surface,
             context,
@@ -200,7 +205,28 @@ impl ApplicationHandler for Resident {
                 }
             }
         }
-        let interval = Duration::from_millis(if self.app.active_work() { 80 } else { 500 });
+        let mut dragging = false;
+        if let Some(view) = &mut self.view
+            && let Some(receiver) = &mut view.file_drop
+        {
+            let scale = view.window.scale_factor() as f32 / view.egui.egui_ctx.pixels_per_point();
+            match receiver.poll(view.egui.egui_winit.egui_input_mut(), scale) {
+                Ok(true) => view.window.request_redraw(),
+                Ok(false) => {}
+                Err(error) => {
+                    self.app.file_drop_failed(&format!("{error:#}"));
+                    view.window.request_redraw();
+                }
+            }
+            dragging = receiver.active();
+        }
+        let interval = Duration::from_millis(if dragging {
+            16
+        } else if self.app.active_work() {
+            80
+        } else {
+            500
+        });
         if self.last_redraw.elapsed() >= interval {
             if let Some(view) = &self.view {
                 view.window.request_redraw();

@@ -1715,6 +1715,18 @@ impl Workbench {
     }
     pub fn files(&mut self, ui: &mut egui::Ui, p: &Profile) {
         self.provider(p);
+        let can_drop = self.upload_review.is_none()
+            && !self.upload_picker.busy()
+            && self.compose.is_none()
+            && self.review.is_none();
+        let drop_hovered = can_drop
+            && ui.input(|input| {
+                !input.raw.hovered_files.is_empty()
+                    && input
+                        .pointer
+                        .hover_pos()
+                        .is_some_and(|pos| ui.max_rect().contains(pos))
+            });
         if self.upload_review.is_none()
             && !self.upload_picker.busy()
             && self.compose.is_none()
@@ -2037,7 +2049,18 @@ impl Workbench {
                 );
             }
         });
-        ui.small("Drop local files or folders here to review an upload. Track progress and cancel in Activity.");
+        if drop_hovered {
+            ui.label(
+                egui::RichText::new(
+                    "Drop to review uploads · Files and folders are copied only after you confirm",
+                )
+                .small()
+                .strong()
+                .color(ui.visuals().selection.stroke.color),
+            );
+        } else {
+            ui.small("Drop local files or folders here to review an upload. Track progress and cancel in Activity.");
+        }
         let key = (self.browser.filter.clone(), self.browser.order);
         if self.browser.view_key.as_ref() != Some(&key) {
             self.browser.visible = visible_files(&self.browser.items, &key.0, key.1);
@@ -2262,6 +2285,13 @@ impl Workbench {
             self.storage_analysis(ui, p);
             ui.small("Folder moves may complete partially if interrupted. Refresh to see completed changes. Trash still uses your provider's quota.");
         });
+        if drop_hovered {
+            ui.painter().rect_stroke(
+                ui.min_rect().expand(12.),
+                8.,
+                egui::Stroke::new(2_f32, ui.visuals().selection.stroke.color),
+            );
+        }
     }
 
     fn file_filters(&mut self, ui: &mut egui::Ui, provider: &str, compact: bool) {
@@ -6650,6 +6680,45 @@ mod tests {
         assert_eq!(selected, &paths);
         assert!(w.runtime.fixture().jobs.is_empty());
         assert!(w.upload_target.is_none());
+    }
+
+    #[test]
+    fn file_drag_highlights_target_without_starting_upload_and_clears_on_leave() {
+        let d = tempfile::tempdir().unwrap();
+        let mut w = Workbench::new(d.path().join("jobs.json"));
+        let p = Profile {
+            id: "provider".into(),
+            config: vaultbox::Config::defaults(d.path()),
+        };
+        w.provider(&p);
+        w.browser.loaded = true;
+        let ctx = egui::Context::default();
+        for hovering in [false, true, false] {
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1000., 800.),
+                    )),
+                    events: vec![egui::Event::PointerMoved(egui::pos2(300., 200.))],
+                    hovered_files: if hovering {
+                        vec![egui::HoveredFile {
+                            path: None,
+                            mime: "text/uri-list".into(),
+                        }]
+                    } else {
+                        Vec::new()
+                    },
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| w.files(ui, &p));
+                },
+            );
+            assert_eq!(output.shapes.iter().any(|s| matches!(&s.shape, egui::epaint::Shape::Text(t) if t.galley.text().starts_with("Drop to review uploads"))), hovering);
+            assert!(w.upload_review.is_none());
+            assert!(w.runtime.fixture().jobs.is_empty());
+        }
     }
 
     #[test]

@@ -19,7 +19,7 @@ def prepare(destination):
     # Explicit build inputs only, including uncommitted changes under these paths.
     for name in ('Cargo.toml', 'Cargo.lock', 'build.rs', 'LICENSE'):
         shutil.copy2(root / name, source / name)
-    for name in ('src', 'assets', 'packaging', 'docs'):
+    for name in ('src', 'assets', 'packaging', 'docs', 'third_party'):
         shutil.copytree(root / name, source / name)
     config = subprocess.check_output(
         ['cargo', 'vendor', '--locked', 'vendor'], cwd=source, text=True)

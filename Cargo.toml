@@ -29,3 +29,7 @@ sha2 = "0.10"
 base64 = "0.22"
 argon2 = { version = "0.5", features = ["zeroize"] }
 url = "2"
+smithay-clipboard = "0.7.3"
+
+[patch.crates-io]
+smithay-clipboard = { path = "third_party/smithay-clipboard" }
