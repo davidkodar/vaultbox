@@ -119,7 +119,9 @@ fn execute(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut child = crate::storage_process::spawn(cmd, cancel)?;
-    let secret = diagnostic_password(cmd, std::env::var_os("RESTIC_PASSWORD"));
+    let secret = child
+        .diagnostic_secret()
+        .or_else(|| diagnostic_password(cmd, std::env::var_os("RESTIC_PASSWORD")));
     let output = Arc::new(output);
     let finished = Arc::new(AtomicBool::new(false));
     let out = reader(

@@ -159,6 +159,13 @@ impl Panel {
         ui.small("Its recovery passphrase is a new Vaultbox secret, separate from your Google, Apple or backup password. Protecting credentials does not encrypt files already in your cloud account.");
         let ctx = ui.ctx().clone();
         ui.add_enabled_ui(!self.busy() && idle, |ui| {
+            if !guided {
+                let mut automatic = crate::cloud_store::idle_lock_enabled();
+                if ui.checkbox(&mut automatic, "Lock after 15 minutes without cloud credential use (this app session)").changed() {
+                    crate::cloud_store::set_idle_lock(automatic);
+                }
+                ui.small("Off by default for background backups. When enabled, future cloud jobs wait for unlock after inactivity; running jobs and independent mounts keep their own credentials. This choice resets when Vaultbox exits.");
+            }
             if !enabled || !unlocked {
                 ui.add_space(12.);
                 egui::Frame::group(ui.style()).rounding(10.).inner_margin(14.).show(ui, |ui| {

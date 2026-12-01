@@ -36,8 +36,12 @@ keyring. Session locking clears memory and prevents automatic keyring reuse unti
 explicit unlock; it does not unmount existing backup mounts. Protect the local
 user account and disk; VFS caches may hold decrypted file contents.
 
-Prompted passwords are passed to child-process environments rather than argv,
-redacted from captured diagnostics, and excluded from persisted jobs/history.
+Backup passwords resolved by Vaultbox are passed through sealed anonymous memory
+files via restic password-command, not in the launched child environment or argv.
+They remain redacted from captured diagnostics and excluded from persisted jobs/history.
+A zero core limit alone does not prevent systemd from recording environment metadata.
+See [credential and transport compatibility](docs/SECURITY_MIGRATION.md) for existing
+whitespace passwords, legacy credential-bearing repository URLs and inherited secrets.
 This does not defend against a compromised same-user process, root, or every possible
 secret embedded in arbitrary provider/tool output. Review copied reports before sharing.
 
@@ -69,7 +73,9 @@ cipher primitives. A recovery passphrase is transformed with Argon2id v1.3
 ASCII key is fed to rclone's native SHA-256 key formatting. The public salt and
 version live in `store.json`; both files are needed for recovery.
 
-The derived unlock key lives in zeroizing process memory until Lock or exit.
+The derived unlock key lives in zeroizing process memory until Lock or exit. An
+optional session-only 15-minute idle lock is available in Credentials; it defaults
+to off and does not revoke channels already held by running operations.
 Optional retention stores it in the desktop Secret Service wallet under a separate
 cloud-store identifier. Wallet protection depends on the desktop wallet's own
 configuration. Vaultbox never silently substitutes a plaintext key file if the
@@ -176,3 +182,8 @@ invalidate a newer session. Lock still does not terminate already-authorized job
 Dependency advisories are checked on pushes, pull requests and weekly, including
 unsoundness notices. See [dependency security policy](docs/SECURITY_MAINTENANCE.md)
 for narrowly scoped, expiring maintenance notices; vulnerabilities are not ignored.
+
+Repository identifiers must be credential-free. Configurable endpoint checks reject
+plaintext remote S3/WebDAV URLs and unencrypted FTP. Cloud credential documents use
+bounded, descriptor-based reads. Native in-app downloads additionally require signed
+release-workflow provenance; see the compatibility guide above for scope and limits.

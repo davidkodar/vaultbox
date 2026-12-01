@@ -185,6 +185,77 @@ fn transport_options(
     }
     Ok(())
 }
+fn endpoint_url(value: &str) -> Result<()> {
+    let url = url::Url::parse(value)
+        .map_err(|_| anyhow::anyhow!("Use an explicit HTTPS endpoint address"))?;
+    let local = matches!(url.host(), Some(url::Host::Ipv4(ip)) if ip.is_loopback())
+        || matches!(url.host(), Some(url::Host::Ipv6(ip)) if ip.is_loopback());
+    ensure!(
+        url.host().is_some()
+            && (url.scheme() == "https" || (url.scheme() == "http" && local))
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none()
+            && !value.chars().any(char::is_control),
+        "Storage endpoints require HTTPS and cannot contain URL credentials or query tokens. Plain HTTP is allowed only on numeric loopback addresses."
+    );
+    Ok(())
+}
+
+fn backend_transport(
+    command: &Command,
+    document: &crate::rclone_document::Document<'_>,
+    name: &str,
+    kind: &str,
+) -> Result<()> {
+    let keys: &[&str] = match kind {
+        "s3" => &["endpoint", "download_url", "sts_endpoint"],
+        "b2" => &["endpoint", "download_url"],
+        "azureblob" => &["endpoint"],
+        "swift" => &["auth", "storage_url"],
+        "seafile" | "webdav" => &["url"],
+        "ftp" => &["tls", "explicit_tls", "no_check_certificate"],
+        _ => &[],
+    };
+    for key in keys {
+        let flag = format!("--{kind}-{}", key.replace('_', "-"));
+        ensure!(!command.get_args().take_while(|a| *a != "--").any(|a| a == flag.as_str() || a.to_string_lossy().starts_with(&format!("{flag}="))),
+            "Store transport settings in the named connection so they can be inspected; command-line endpoint/TLS overrides are not supported");
+        if kind != "ftp" {
+            let value = option(command, document, name, key, kind);
+            if !value.is_empty() {
+                endpoint_url(&value)?;
+            }
+        }
+    }
+    if kind == "ftp" {
+        let enabled = |key| {
+            matches!(
+                option(command, document, name, key, kind)
+                    .to_ascii_lowercase()
+                    .as_str(),
+                "true" | "1" | "yes" | "on"
+            )
+        };
+        ensure!(
+            enabled("tls") ^ enabled("explicit_tls"),
+            "FTP requires either implicit or explicit TLS. Plain FTP is not supported; configure FTPS or SFTP instead."
+        );
+        ensure!(
+            disabled(&option(
+                command,
+                document,
+                name,
+                "no_check_certificate",
+                kind
+            )),
+            "FTPS requires server certificate verification"
+        );
+    }
+    Ok(())
+}
+
 pub fn check_document(text: &str, remotes: &[String], command: &Command) -> Result<bool> {
     let document = crate::rclone_document::Document::parse(text)?;
     let mut needs_baseline = false;
@@ -227,6 +298,7 @@ pub fn check_document(text: &str, remotes: &[String], command: &Command) -> Resu
         )
         .unwrap_or_else(|| document.get(name, "type").to_owned());
         transport_options(command, &document, name, &kind)?;
+        backend_transport(command, &document, name, &kind)?;
         if kind == "sftp" {
             sftp_identity(command, &document, name)?;
             needs_baseline = true;
@@ -266,6 +338,17 @@ pub fn prepare(command: &Command, cancel: &std::sync::atomic::AtomicBool) -> Res
         .map(|a| a.to_string_lossy().into_owned())
         .collect();
     if program == "rclone"
+        && !args.first().is_some_and(|a| a == "version")
+        && (args.first().is_some_and(|a| a == "rcd")
+            || args
+                .iter()
+                .take_while(|a| a.as_str() != "--")
+                .any(|a| a == "--rc" || a == "--rc=true")
+            || env(command, "RCLONE_RC").is_some_and(|v| !disabled(&v)))
+    {
+        crate::tool_checks::require_rclone_security(Path::new(command.get_program()), cancel)?;
+    }
+    if program == "rclone"
         && args
             .first()
             .is_some_and(|a| matches!(a.as_str(), "version" | "rc" | "config" | "obscure"))
@@ -273,6 +356,19 @@ pub fn prepare(command: &Command, cancel: &std::sync::atomic::AtomicBool) -> Res
         return Ok(());
     }
     if program == "restic" && !args.iter().any(|a| a.starts_with("rclone:")) {
+        let repo = args
+            .windows(2)
+            .find(|a| a[0] == "-r" || a[0] == "--repo")
+            .map(|a| a[1].as_str())
+            .or_else(|| args.iter().find_map(|arg| arg.strip_prefix("--repo=")));
+        if let Some(repo) = repo {
+            let address = repo
+                .strip_prefix("rest:")
+                .or_else(|| repo.strip_prefix("s3:"));
+            if let Some(address) = address.filter(|a| a.contains("://")) {
+                endpoint_url(address)?;
+            }
+        }
         return Ok(());
     }
     let remotes: Vec<_> = args.iter().filter(|a| a.contains(':')).cloned().collect();
@@ -319,6 +415,49 @@ pub fn prepare(command: &Command, cancel: &std::sync::atomic::AtomicBool) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn configurable_endpoints_and_ftps_must_be_secure_including_overrides() {
+        let command = Command::new("rclone");
+        for document in [
+            "[box]\ntype=s3\nendpoint=http://example.invalid\n",
+            "[box]\ntype=ftp\n",
+            "[box]\ntype=ftp\ntls=true\nno_check_certificate=true\n",
+            "[box]\ntype=s3\ndownload_url=http://example.invalid\n",
+        ] {
+            assert!(check_document(document, &["box:".into()], &command).is_err());
+        }
+        let s3 = "[box]\ntype=s3\nendpoint=https://example.invalid\n[wrapped]\ntype=crypt\nremote=box:files\n";
+        assert!(check_document(s3, &["wrapped:".into()], &command).is_ok());
+        let mut override_command = Command::new("rclone");
+        override_command.env("RCLONE_CONFIG_BOX_ENDPOINT", "http://example.invalid");
+        assert!(check_document(s3, &["wrapped:".into()], &override_command).is_err());
+        assert!(
+            check_document(
+                "[box]\ntype=ftp\nexplicit_tls=true\n",
+                &["box:".into()],
+                &command
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn rc_startup_checks_version_even_without_a_remote() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let tool = root.path().join("rclone");
+        std::fs::write(&tool, "#!/bin/sh\necho 'rclone v1.75.2'\n").unwrap();
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut command = Command::new(&tool);
+        command.args(["rcd", "--rc-addr", "unix:///tmp/fixture.sock"]);
+        assert!(
+            prepare(&command, &std::sync::atomic::AtomicBool::new(false))
+                .unwrap_err()
+                .to_string()
+                .contains("1.76.0")
+        );
+    }
+
     #[test]
     fn sftp_verification_rejects_disabled_or_uninspectable_trust() {
         let safe = "[box]\ntype=sftp\nhost_keys=ssh-ed25519 fixture\n[wrapped]\ntype=crypt\nremote=box:vault\n";

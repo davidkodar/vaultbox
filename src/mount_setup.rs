@@ -283,7 +283,7 @@ impl Setup {
     fn check_transport(&self, cancel: &AtomicBool) -> Result<()> {
         let mut command = Command::new(&self.executable);
         command
-            .args(["mount", &self.config.vault_remote, "--config"])
+            .args(["mount", &self.config.vault_remote, "--rc", "--config"])
             .arg(&self.rclone_config);
         crate::transport_security::prepare(&command, cancel)
     }

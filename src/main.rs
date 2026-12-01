@@ -13,6 +13,7 @@ mod cloud_store;
 mod cloud_store_ui;
 mod computer_recovery;
 mod connection_ui;
+mod credential_file;
 mod credentials;
 mod design;
 mod dialog;

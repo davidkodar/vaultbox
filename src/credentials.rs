@@ -55,7 +55,17 @@ impl Credentials {
         let mut state = State::default();
         match std::fs::read_to_string(&path) {
             Ok(text) => match serde_json::from_str(&text) {
-                Ok(repos) => state.remembered = repos,
+                Ok(repos) => {
+                    let repos: BTreeSet<String> = repos;
+                    if repos
+                        .iter()
+                        .all(|repo| vaultbox::repository_location::validate(repo).is_ok())
+                    {
+                        state.remembered = repos;
+                    } else {
+                        state.error = Some("Saved credential references contain an unsafe repository address. Existing files were preserved; see docs/SECURITY_MIGRATION.md.".into());
+                    }
+                }
                 Err(_) => state.error = Some(
                     "Saved credential preferences are unreadable; no credentials were replaced."
                         .into(),
@@ -239,6 +249,27 @@ impl Credentials {
         Ok(())
     }
     fn persist(&self, repos: &BTreeSet<String>) -> Result<()> {
+        // Do not replace legacy references with an empty set after a rejected load.
+        match crate::credential_file::read(&self.path, 8 * 1024 * 1024, false) {
+            Ok(text) => {
+                let previous: BTreeSet<String> = serde_json::from_str(&text).map_err(|_| {
+                    anyhow::anyhow!(
+                        "Saved credential references need review; existing file was preserved"
+                    )
+                })?;
+                for repo in previous {
+                    vaultbox::repository_location::validate(&repo)?;
+                }
+            }
+            Err(error)
+                if error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) => {}
+            Err(error) => return Err(error),
+        }
+        for repo in repos {
+            vaultbox::repository_location::validate(repo)?;
+        }
         let parent = self
             .path
             .parent()
@@ -263,6 +294,7 @@ fn keyring(
     secret: Option<&str>,
     cancel: &AtomicBool,
 ) -> Result<Zeroizing<String>> {
+    vaultbox::repository_location::validate(repo)?;
     keyring_command(
         std::ffi::OsStr::new("secret-tool"),
         verb,
@@ -453,6 +485,18 @@ fn keyring_command(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn unsafe_legacy_wallet_references_cannot_be_overwritten_or_exposed() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("credentials.json");
+        let original = r#"["rest:https://user:PRIVATE_MARKER@example.invalid/repo"]"#;
+        std::fs::write(&path, original).unwrap();
+        let credentials = super::Credentials::new(path.clone());
+        assert!(!credentials.error().unwrap().contains("PRIVATE_MARKER"));
+        assert!(credentials.persist(&Default::default()).is_err());
+        assert_eq!(std::fs::read_to_string(path).unwrap(), original);
+    }
+
     #[test]
     fn failed_wallet_lookup_holds_unattended_access_until_explicit_validation() {
         let d = tempfile::tempdir().unwrap();

@@ -16,5 +16,5 @@
   <url type="help">https://github.com/davidkodar/vaultbox/blob/main/docs/FLATPAK.md</url>
   <provides><binary>vaultbox</binary></provides>
   <content_rating type="oars-1.1"/>
-  <releases><release version="0.3.6" date="2026-12-01" type="development"/></releases>
+  <releases><release version="0.3.7" date="2026-12-01" type="development"/></releases>
 </component>

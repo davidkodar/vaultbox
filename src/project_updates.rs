@@ -124,6 +124,23 @@ fn verify(path: &Path, release: &Release) -> Result<()> {
     );
     Ok(())
 }
+fn provenance_command(path: &Path, release: &Release) -> Result<Command> {
+    release.validate()?;
+    let mut command = Command::new("gh");
+    command.args(["attestation", "verify"]).arg(path).args([
+        "--repo",
+        "davidkodar/vaultbox",
+        "--signer-workflow",
+        "davidkodar/vaultbox/.github/workflows/release.yml",
+        "--source-ref",
+        &format!("refs/tags/{}", release.tag),
+        "--deny-self-hosted-runners",
+        "--predicate-type",
+        "https://slsa.dev/provenance/v1",
+    ]);
+    Ok(command)
+}
+
 fn download(parent: &Path, release: &Release, cancel: &AtomicBool) -> Result<PathBuf> {
     release.validate()?;
     ensure!(
@@ -160,6 +177,8 @@ fn download(parent: &Path, release: &Release, cancel: &AtomicBool) -> Result<Pat
         )?;
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
         verify(&path, release)?;
+        crate::process::capture(&mut provenance_command(&path, release)?, Duration::from_secs(90), cancel)
+            .context("Release provenance could not be verified. Install/update GitHub CLI (github-cli on Arch), ensure its GitHub access works, and retry. The download has not been approved for installation")?;
         fs::File::open(&path)?.sync_all()?;
         fs::File::open(&directory)?.sync_all()?;
         Ok(())
@@ -294,6 +313,7 @@ impl Panel {
             return None;
         }
         let mut open = None;
+        ui.small("Verified native downloads require GitHub CLI (gh): both the checksum and signed release-workflow provenance must pass. Installation stays manual.");
         ui.label("Check published releases here. Optional automatic checks are in Settings → Notifications. Installation and restart always remain your choice.");
         if ui.add_enabled(!self.busy(),egui::Button::new("Check published updates")).on_hover_text("Contacts the Vaultbox project on GitHub; no storage configuration or credentials are sent").clicked(){self.start_check(false);}
         if self.busy() {
@@ -385,6 +405,26 @@ mod tests {
             sha256: "a".repeat(64),
         }
     }
+    #[test]
+    fn provenance_is_bound_to_repository_workflow_and_exact_tag() {
+        let release: Release = serde_json::from_str(r#"{"version":"0.3.6","tag":"v0.3.6","architecture":"x86_64","package_revision":1,"sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#).unwrap();
+        let command = provenance_command(Path::new("/tmp/fixture.pkg.tar.zst"), &release).unwrap();
+        let args: Vec<_> = command
+            .get_args()
+            .map(|a| a.to_string_lossy().to_string())
+            .collect();
+        assert!(
+            args.windows(2)
+                .any(|p| p == ["--source-ref", "refs/tags/v0.3.6"])
+        );
+        assert!(args.windows(2).any(|p| p
+            == [
+                "--signer-workflow",
+                "davidkodar/vaultbox/.github/workflows/release.yml"
+            ]));
+        assert!(args.contains(&"--deny-self-hosted-runners".into()));
+    }
+
     #[test]
     fn automatic_checks_require_consent_and_throttle_attempts_without_overlap() {
         let mut panel = Panel::default();

@@ -1,6 +1,6 @@
 # Maintainer: David Bolin <fds.bolin@gmail.com>
 pkgname=vaultbox
-pkgver=0.3.6
+pkgver=0.3.7
 pkgrel=1
 pkgdesc='Native cloud storage manager and encrypted local/remote backups for Linux'
 arch=('x86_64')
@@ -11,7 +11,8 @@ depends=('gcc-libs' 'glibc' 'libglvnd' 'libxkbcommon' 'libxkbcommon-x11' 'waylan
          'glib2' 'xdg-utils')
 makedepends=('rust' 'cargo' 'git' 'pkgconf' 'python')
 checkdepends=('desktop-file-utils')
-optdepends=('openssh: SSH/SFTP connections and quota checks'
+optdepends=('github-cli: signed provenance verification for in-app native downloads'
+            'openssh: SSH/SFTP connections and quota checks'
             'fuse2: optional restic snapshot mounts'
             'fuse3: optional rclone live-drive mounts'
             'libsecret: remember secrets in a Secret Service desktop wallet'

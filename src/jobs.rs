@@ -443,6 +443,7 @@ impl Journal {
             Err(e) => return Err(e.into()),
         };
         for job in &mut journal.jobs {
+            vaultbox::repository_location::validate(&job.config.repository)?;
             if job.state.unfinished() {
                 job.state = State::Interrupted;
                 job.recovery_reviewed = false;
@@ -460,6 +461,9 @@ impl Journal {
         Ok(journal)
     }
     pub fn save(&mut self, path: &Path) -> Result<()> {
+        for job in &self.jobs {
+            vaultbox::repository_location::validate(&job.config.repository)?;
+        }
         let mut protected: Vec<bool> = self
             .jobs
             .iter()

@@ -110,15 +110,17 @@ pub(crate) fn read_in(
     .transpose()
 }
 pub fn read_raw(path: &Path) -> Result<Option<zeroize::Zeroizing<String>>> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) => ensure!(
-            meta.is_file() && !meta.file_type().is_symlink(),
-            "Rclone configuration must be a regular file, not a symlink"
-        ),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error.into()),
+    match crate::credential_file::read(path, 8 * 1024 * 1024, false) {
+        Ok(text) => Ok(Some(text)),
+        Err(error)
+            if error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error),
     }
-    Ok(Some(zeroize::Zeroizing::new(fs::read_to_string(path)?)))
 }
 pub fn replace(path: &Path, expected: Option<&str>, text: &str) -> Result<()> {
     Document::parse(text)?;

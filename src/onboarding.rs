@@ -430,6 +430,17 @@ impl Wizard {
                                         )?;
                                     }
                                 }
+                                if provider.backend == "s3"
+                                    && current_question.as_ref().is_some_and(|q| {
+                                        matches!(
+                                            q.name.as_str(),
+                                            "endpoint" | "download_url" | "sts_endpoint"
+                                        )
+                                    })
+                                    && !answer.is_empty()
+                                {
+                                    crate::transport_security::webdav_url(&answer)?;
+                                }
                                 ensure!(
                                     current_question
                                         .as_ref()
@@ -449,11 +460,16 @@ impl Wizard {
                                 );
                                 let staged = crate::rclone_document::read(&session.config)?
                                     .context("Missing staged connection")?;
-                                crate::transport_security::check_document(
+                                if crate::transport_security::check_document(
                                     &staged,
                                     &[format!("{remote}:")],
                                     &Command::new("rclone"),
-                                )?;
+                                )? {
+                                    crate::tool_checks::require_rclone_security(
+                                        Path::new("rclone"),
+                                        &cancel,
+                                    )?;
+                                }
                                 session.call("operations/list",json!({"fs":format!("{remote}:"),"remote":"","opt":{"dirsOnly":true,"noModTime":true,"noMimeType":true,"recurse":false}}))?;
                                 verified = true;
                                 events.send(Message::Verified).ok();

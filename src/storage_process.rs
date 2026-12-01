@@ -14,6 +14,7 @@ pub struct Child {
     process: OsChild,
     _destination: Option<File>,
     _cloud_key: Option<crate::cloud_store::KeyPipe>,
+    password: Option<PasswordChannel>,
 }
 
 /// Launch once with the command's selected repository/configuration. Preparation
@@ -24,7 +25,23 @@ pub fn spawn(command: &mut Command, cancel: &AtomicBool) -> Result<Child> {
         !cancel.load(Ordering::Relaxed),
         "Operation cancelled before starting"
     );
-    prepare_password(command)?;
+    if std::path::Path::new(command.get_program())
+        .file_name()
+        .is_some_and(|p| p == "restic")
+    {
+        let args: Vec<_> = command.get_args().collect();
+        for pair in args.windows(2) {
+            if pair[0] == "-r" || pair[0] == "--repo" {
+                vaultbox::repository_location::validate(&pair[1].to_string_lossy())?;
+            }
+        }
+        for arg in &args {
+            if let Some(repo) = arg.to_str().and_then(|a| a.strip_prefix("--repo=")) {
+                vaultbox::repository_location::validate(repo)?;
+            }
+        }
+    }
+    let password = prepare_password(command)?;
     let destination = crate::local_backup::prepare(command, cancel)?;
     let cloud_key = crate::cloud_store::prepare(command, cancel)?;
     crate::transport_security::prepare(command, cancel)?;
@@ -43,47 +60,79 @@ pub fn spawn(command: &mut Command, cancel: &AtomicBool) -> Result<Child> {
         process,
         _destination: destination,
         _cloud_key: cloud_key,
+        password,
     })
 }
 
-fn prepare_password(command: &mut Command) -> Result<()> {
+struct PasswordChannel {
+    _pipe: crate::cloud_store::KeyPipe,
+    secret: zeroize::Zeroizing<String>,
+}
+
+fn prepare_password(command: &mut Command) -> Result<Option<PasswordChannel>> {
     if std::path::Path::new(command.get_program())
         .file_name()
         .is_none_or(|p| p != "restic")
     {
-        return Ok(());
+        return Ok(None);
     }
-    let guard = command
-        .get_envs()
-        .find(|(k, _)| *k == "VAULTBOX_PASSWORD_FILE")
-        .and_then(|(_, v)| v)
-        .map(std::path::PathBuf::from);
-    let explicit_password = command
+    let value = |key: &str| match command.get_envs().find(|(k, _)| *k == key) {
+        Some((_, value)) => value.map(std::ffi::OsStr::to_owned),
+        None => std::env::var_os(key),
+    };
+    let explicit = command
         .get_envs()
         .any(|(k, v)| k == "RESTIC_PASSWORD" && v.is_some());
-    if explicit_password {
-        command.env_remove("VAULTBOX_PASSWORD_FILE");
-        return Ok(());
-    }
-    let inherited = match command
-        .get_envs()
-        .find(|(k, _)| *k == "RESTIC_PASSWORD_FILE")
-    {
-        Some((_, v)) => v.map(std::path::PathBuf::from),
-        None => std::env::var_os("RESTIC_PASSWORD_FILE").map(std::path::PathBuf::from),
+    let guard = value("VAULTBOX_PASSWORD_FILE").map(std::path::PathBuf::from);
+    let file = value("RESTIC_PASSWORD_FILE").map(std::path::PathBuf::from);
+    let supplied = value("RESTIC_PASSWORD");
+    let secret = if explicit {
+        supplied
+            .map(|s| {
+                s.into_string()
+                    .map(zeroize::Zeroizing::new)
+                    .map_err(|_| anyhow::anyhow!("Backup password must be valid UTF-8"))
+            })
+            .transpose()?
+    } else if let Some(path) = guard.or(file) {
+        Some(vaultbox::password_file::read(&path)?)
+    } else {
+        supplied
+            .map(|s| {
+                s.into_string()
+                    .map(zeroize::Zeroizing::new)
+                    .map_err(|_| anyhow::anyhow!("Backup password must be valid UTF-8"))
+            })
+            .transpose()?
     };
-    if let Some(path) = guard.or(inherited) {
-        let secret = vaultbox::password_file::read(&path)?;
-        command
-            .env_remove("VAULTBOX_PASSWORD_FILE")
-            .env_remove("RESTIC_PASSWORD_FILE")
-            .env_remove("RESTIC_PASSWORD_COMMAND")
-            .env("RESTIC_PASSWORD", secret.as_str());
-    }
-    Ok(())
+    // RLIMIT_CORE=0 prevents memory dumps, but systemd can still journal the
+    // crashing process's environment. Only a descriptor location may cross exec.
+    command
+        .env_remove("VAULTBOX_PASSWORD_FILE")
+        .env_remove("RESTIC_PASSWORD");
+    let Some(secret) = secret else {
+        return Ok(None);
+    };
+    ensure!(
+        !secret.is_empty() && secret.trim() == secret.as_str(),
+        "This backup password starts or ends with whitespace. Restic's private password-command protocol trims that whitespace, so Vaultbox refuses to change your password silently. Use restic directly to add a new repository key with a password without surrounding whitespace, then unlock Vaultbox with that password. Existing backups and keys were not changed."
+    );
+    let pipe = crate::cloud_store::KeyPipe::new(&secret)?;
+    command
+        .env_remove("RESTIC_PASSWORD_FILE")
+        .env("RESTIC_PASSWORD_COMMAND", pipe.command());
+    Ok(Some(PasswordChannel {
+        _pipe: pipe,
+        secret,
+    }))
 }
 
 impl Child {
+    pub fn diagnostic_secret(&self) -> Option<zeroize::Zeroizing<String>> {
+        self.password
+            .as_ref()
+            .map(|p| zeroize::Zeroizing::new(p.secret.to_string()))
+    }
     pub fn id(&self) -> u32 {
         self.process.id()
     }
@@ -120,16 +169,105 @@ mod tests {
     use std::{fs, io::Read, os::unix::fs::PermissionsExt, path::PathBuf, process::Stdio};
 
     #[test]
+    #[ignore = "Deliberately crashes a synthetic child to inspect systemd journal metadata"]
+    fn crash_metadata_fixture() {
+        const MARKER: &str = "VAULTBOX_CRASH_FIXTURE";
+        if let Some(pid_file) = std::env::var_os(MARKER) {
+            assert!(std::env::var_os("RESTIC_PASSWORD").is_none());
+            fs::write(pid_file, std::process::id().to_string()).unwrap();
+            unsafe {
+                let limit = libc::rlimit {
+                    rlim_cur: 0,
+                    rlim_max: 0,
+                };
+                assert_eq!(libc::setrlimit(libc::RLIMIT_CORE, &limit), 0);
+                libc::abort();
+            }
+        }
+        let root = tempfile::tempdir().unwrap();
+        let helper = root.path().join("restic");
+        std::os::unix::fs::symlink(std::env::current_exe().unwrap(), &helper).unwrap();
+        let pid = root.path().join("pid");
+        let mut command = Command::new(helper);
+        command
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env(MARKER, &pid)
+            .env("RESTIC_PASSWORD", "SYNTHETIC_FIXED_CHANNEL_AUDIT_ONLY")
+            .args([
+                "--ignored",
+                "--exact",
+                "storage_process::tests::crash_metadata_fixture",
+            ]);
+        assert!(
+            crate::process::run(
+                &mut command,
+                std::time::Duration::from_secs(10),
+                &AtomicBool::new(false),
+                |_| {}
+            )
+            .is_err()
+        );
+        let pid = fs::read_to_string(pid).unwrap().parse::<u32>().unwrap();
+        println!("Synthetic child PID: {pid}");
+    }
+
+    #[test]
+    fn password_channel_is_private_repeatable_and_kept_until_child_exit() {
+        let d = tempfile::tempdir().unwrap();
+        let helper = d.path().join("restic");
+        fs::write(
+            &helper,
+            r#"#!/bin/sh
+[ -z "${RESTIC_PASSWORD+x}" ] || exit 91
+[ -z "${RESTIC_PASSWORD_FILE+x}" ] || exit 92
+first=$($RESTIC_PASSWORD_COMMAND)
+second=$($RESTIC_PASSWORD_COMMAND)
+[ "$first" = "$second" ] || exit 93
+[ "$first" = "fixture-private-value" ] || exit 94
+printf 'channel verified'
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut command = Command::new(&helper);
+        command.env("RESTIC_PASSWORD", "fixture-private-value");
+        let output = crate::process::capture(
+            &mut command,
+            std::time::Duration::from_secs(3),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!(output.trim(), "channel verified");
+        assert!(command.get_envs().all(|(_, v)| {
+            v.is_none_or(|v| !v.to_string_lossy().contains("fixture-private-value"))
+        }));
+        let channel = command
+            .get_envs()
+            .find(|(k, _)| *k == "RESTIC_PASSWORD_COMMAND")
+            .unwrap()
+            .1
+            .unwrap()
+            .to_string_lossy();
+        assert!(!std::path::Path::new(channel.strip_prefix("/usr/bin/cat ").unwrap()).exists());
+    }
+
+    #[test]
+    fn password_channel_never_silently_trims_existing_passwords() {
+        for password in [" leading", "trailing\n", ""] {
+            let mut command = Command::new("restic");
+            command.env("RESTIC_PASSWORD", password);
+            assert!(prepare_password(&mut command).is_err());
+        }
+    }
+
+    #[test]
     fn private_password_is_validated_before_launch_and_redacted_after_reading() {
         let d = tempfile::tempdir().unwrap();
         let file = d.path().join("password");
         fs::write(&file, "private-fixture-secret\n").unwrap();
         let helper = d.path().join("restic");
-        fs::write(
-            &helper,
-            "#!/bin/sh\necho \"$RESTIC_PASSWORD\" >&2\nexit 7\n",
-        )
-        .unwrap();
+        fs::write(&helper, "#!/bin/sh\n$RESTIC_PASSWORD_COMMAND >&2\nexit 7\n").unwrap();
         fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
         let command = || {
             let mut c = Command::new(&helper);

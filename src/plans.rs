@@ -116,6 +116,7 @@ impl Plan {
         format!("vaultbox-plan-{}", self.id)
     }
     pub fn validate(&self) -> Result<()> {
+        vaultbox::repository_location::validate(&self.config.repository)?;
         ensure!(!self.name.trim().is_empty(), "Give this backup plan a name");
         ensure!(
             !self.id.is_empty()

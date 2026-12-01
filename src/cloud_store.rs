@@ -34,6 +34,8 @@ struct State {
     key: Option<Zeroizing<String>>,
     locked: bool,
     generation: u64,
+    idle_lock: bool,
+    used: Option<std::time::Instant>,
 }
 static WALLET_MUTATIONS: Mutex<()> = Mutex::new(());
 static STATE: OnceLock<Mutex<State>> = OnceLock::new();
@@ -49,6 +51,26 @@ pub fn configure(root: PathBuf) {
         s.root = Some(root);
     }
 }
+fn expire(state: &mut State) {
+    if state.idle_lock
+        && state.key.is_some()
+        && state
+            .used
+            .is_some_and(|used| used.elapsed() >= std::time::Duration::from_secs(15 * 60))
+    {
+        state.key = None;
+        state.locked = true;
+        state.generation = state.generation.wrapping_add(1);
+    }
+}
+pub fn idle_lock_enabled() -> bool {
+    state().lock().unwrap().idle_lock
+}
+pub fn set_idle_lock(enabled: bool) {
+    let mut state = state().lock().unwrap();
+    state.idle_lock = enabled;
+    state.used = Some(std::time::Instant::now());
+}
 /// An operation is bound to one store and one unlock generation.
 #[derive(Clone)]
 pub(crate) struct Session {
@@ -56,7 +78,8 @@ pub(crate) struct Session {
     generation: u64,
 }
 pub(crate) fn session() -> Option<Session> {
-    let s = state().lock().unwrap();
+    let mut s = state().lock().unwrap();
+    expire(&mut s);
     s.root.as_ref().map(|root| Session {
         root: root.clone(),
         generation: s.generation,
@@ -89,6 +112,7 @@ impl Session {
             "Cloud credential session changed; unlock result was discarded."
         );
         s.key = Some(key);
+        s.used = Some(std::time::Instant::now());
         s.locked = false;
         Ok(())
     }
@@ -118,10 +142,15 @@ pub fn enabled() -> bool {
         .is_some_and(|p| p.exists() || p.with_extension("enabled").exists())
 }
 pub fn unlocked() -> bool {
-    state().lock().unwrap().key.is_some()
+    let mut s = state().lock().unwrap();
+    expire(&mut s);
+    s.key.is_some()
 }
 pub fn waiting() -> bool {
-    enabled() && state().lock().unwrap().locked
+    let enabled = enabled();
+    let mut s = state().lock().unwrap();
+    expire(&mut s);
+    enabled && s.locked
 }
 pub fn lock() {
     let mut s = state().lock().unwrap();
@@ -200,8 +229,11 @@ impl Session {
                 && root_meta.permissions().mode() & 0o077 == 0,
             "Credential directory must be private and owned by this user"
         );
-        let meta: Metadata =
-            serde_json::from_str(&fs::read_to_string(self.root.join("store.json"))?)?;
+        let meta: Metadata = serde_json::from_str(&crate::credential_file::read(
+            &self.root.join("store.json"),
+            65536,
+            true,
+        )?)?;
         ensure!(meta.version == 1, "Unsupported credential store version");
         Ok(meta)
     }
@@ -221,13 +253,16 @@ impl Session {
     }
     pub(crate) fn key(&self, cancel: &AtomicBool) -> Result<Zeroizing<String>> {
         {
-            let s = state().lock().unwrap();
+            let mut s = state().lock().unwrap();
+            expire(&mut s);
             ensure!(
                 self.matches(&s),
                 "Cloud credential session changed; retry unlock."
             );
             if let Some(key) = &s.key {
-                return Ok(Zeroizing::new(key.to_string()));
+                let key = Zeroizing::new(key.to_string());
+                s.used = Some(std::time::Instant::now());
+                return Ok(key);
             }
             ensure!(!s.locked, "{WAITING}. Open Settings → Credentials.");
         }
@@ -237,7 +272,10 @@ impl Session {
                 "{WAITING}. Enter the recovery passphrase in Settings → Credentials."
             );
             let key = self.keyring("lookup", None, cancel)?;
-            decrypt(&fs::read_to_string(self.path())?, &key)?;
+            decrypt(
+                &crate::credential_file::read(&self.path(), 8 * 1024 * 1024, true)?,
+                &key,
+            )?;
             Ok(key)
         })();
         match result {
@@ -396,7 +434,10 @@ impl Session {
         } else {
             derive(password, &STANDARD.decode(&meta.salt)?)?
         };
-        decrypt(&fs::read_to_string(session.path())?, &key)?;
+        decrypt(
+            &crate::credential_file::read(&session.path(), 8 * 1024 * 1024, true)?,
+            &key,
+        )?;
         session.validate()?;
         if remember {
             session.remember(&key, cancel)?;
@@ -603,6 +644,23 @@ pub fn service_password_command(config: &Path) -> Result<Option<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn optional_idle_expiry_revokes_reuse_without_touching_running_channels() {
+        let mut state = State {
+            key: Some(Zeroizing::new("fixture".into())),
+            used: Some(std::time::Instant::now() - std::time::Duration::from_secs(901)),
+            ..Default::default()
+        };
+        expire(&mut state);
+        assert!(state.key.is_some());
+        state.idle_lock = true;
+        expire(&mut state);
+        assert!(state.key.is_none() && state.locked);
+        assert_eq!(state.generation, 1);
+        expire(&mut state);
+        assert_eq!(state.generation, 1);
+    }
+
     #[test]
     fn store_identity_and_unlock_generation_reject_delayed_wallet_results() {
         const MARKER: &str = "VAULTBOX_CLOUD_SESSION_FIXTURE";

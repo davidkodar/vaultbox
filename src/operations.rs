@@ -550,6 +550,7 @@ pub fn execute(
     notify: impl Fn(Update) + Send + Sync + 'static,
 ) -> Result<Output> {
     validate_installation(task, vaultbox::sandbox::flatpak())?;
+    vaultbox::repository_location::validate(&runtime.config.repository)?;
     ensure!(
         !cancel.load(Ordering::Relaxed),
         "Job cancelled before starting"

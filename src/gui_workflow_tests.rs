@@ -4,12 +4,14 @@ use super::*;
 use std::{os::unix::fs::PermissionsExt, path::Path, process::Command};
 
 const RESTIC: &str = r#"#!/bin/sh
+[ -z "${RESTIC_PASSWORD+x}" ] || exit 91
+fixture_password=$($RESTIC_PASSWORD_COMMAND)
 case " $* " in
   *" diff "*)
-    [ "$RESTIC_PASSWORD" = 'fixture-only-secret' ] || exit 12
+    [ "$fixture_password" = 'fixture-only-secret' ] || exit 12
     /bin/cat "$VAULTBOX_UI_ROOT/diff.json"; exit 0;;
   *" restore "*)
-    [ "$RESTIC_PASSWORD" = 'fixture-only-secret' ] || exit 12
+    [ "$fixture_password" = 'fixture-only-secret' ] || exit 12
     while [ "$#" -gt 0 ]; do
       if [ "$1" = '--target' ]; then shift; destination=$1; break; fi
       shift
@@ -18,7 +20,7 @@ case " $* " in
     /bin/cp -a "$VAULTBOX_UI_ROOT/staging-fixture/." "$destination/"; exit $?;;
   *" version "*) echo 'restic 0.18.1 compiled with go1.24.0 on linux/amd64'; exit 0;;
   *" backup "*)
-    [ "$RESTIC_PASSWORD" = 'fixture-only-secret' ] || { echo 'wrong password or no key found' >&2; exit 12; }
+    [ "$fixture_password" = 'fixture-only-secret' ] || { echo 'wrong password or no key found' >&2; exit 12; }
     printf '%s\n' "$@" > "$VAULTBOX_UI_ROOT/backup-args"
     echo '{"message_type":"status","bytes_done":50,"total_bytes":100,"files_done":1,"total_files":2,"seconds_remaining":1,"current_files":["Documents/note.txt"]}'
     attempts=0
@@ -31,10 +33,10 @@ case " $* " in
     echo '{"message_type":"summary","snapshot_id":"fixture-snapshot","total_files_processed":2,"files_new":2,"files_changed":0,"files_unmodified":0,"total_bytes_processed":100,"data_added":100}'
     exit 0;;
   *" ls "*)
-    [ "$RESTIC_PASSWORD" = 'fixture-only-secret' ] || exit 12
+    [ "$fixture_password" = 'fixture-only-secret' ] || exit 12
     /bin/cat "$VAULTBOX_UI_ROOT/nodes.json"; exit 0;;
   *" snapshots "*)
-    [ "$RESTIC_PASSWORD" = 'fixture-only-secret' ] || { echo 'wrong password or no key found' >&2; exit 12; }
+    [ "$fixture_password" = 'fixture-only-secret' ] || { echo 'wrong password or no key found' >&2; exit 12; }
     /bin/cat "$VAULTBOX_UI_ROOT/snapshots.json"; exit 0;;
 esac
 # Fail closed: never delegate an unexpected operation to a real storage tool.

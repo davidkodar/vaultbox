@@ -64,3 +64,10 @@ require actionlint. It never performs a push itself and never bypasses failures.
 The integration tests require a Linux desktop user manager and installed test
 tools; resolve missing prerequisites before pushing. GitHub CI remains required
 because its environment and dependency-advisory database can differ locally.
+
+## Credential and release boundaries
+
+See [credential and transport compatibility](SECURITY_MIGRATION.md) for the
+post-0.3.6 password channel, legacy metadata handling, endpoint rules and native
+provenance verification. Maintenance-only RustSec exceptions remain scoped and
+expiring; none permits a known vulnerability or unsoundness advisory.

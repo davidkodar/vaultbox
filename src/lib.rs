@@ -3,6 +3,7 @@ pub mod capacity;
 pub mod catalog;
 pub mod file_manager;
 pub mod password_file;
+pub mod repository_location;
 pub mod sandbox;
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -161,6 +162,7 @@ impl Config {
         Ok(config)
     }
     pub fn validate(&self) -> Result<()> {
+        repository_location::validate(&self.repository)?;
         ensure!(!self.name.trim().is_empty(), "Provider name is required");
         let valid_remote = |remote: &str| {
             remote.contains(':')

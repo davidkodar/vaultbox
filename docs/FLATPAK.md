@@ -185,3 +185,8 @@ This prepares signed files only; it does not enable or upload public downloads.
 References: [Flatpak hosting](https://docs.flatpak.org/en/latest/hosting-a-repository.html),
 [sandbox permissions](https://docs.flatpak.org/en/latest/sandbox-permissions.html),
 [GitHub Pages limits](https://docs.github.com/en/pages/getting-started-with-github-pages/github-pages-limits).
+
+The preview intentionally has broad access to home/media files, networking and the
+desktop Secret Service. Treat Vaultbox and its bundled tools as trusted backup
+software: this sandbox is not a barrier against a compromised backup application.
+These permissions are retained for the documented backup and recovery workflows.

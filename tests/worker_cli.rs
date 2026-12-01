@@ -58,8 +58,8 @@ impl Fixture {
         let restic = r#"#!/bin/sh
 case " $* " in
  *" backup "*)
-  [ "$RESTIC_PASSWORD" = 'fixture-secret' ] || exit 12
-  [ -z "$RESTIC_PASSWORD_COMMAND" ] || exit 92
+  [ -z "${RESTIC_PASSWORD+x}" ] || exit 92
+  [ "$($RESTIC_PASSWORD_COMMAND)" = 'fixture-secret' ] || exit 12
   printf 'run\n' >> "$HOME/runs"
   printf '%s\n' "$@" > "$HOME/arguments"
   echo '{"message_type":"status","bytes_done":50,"total_bytes":100,"files_done":1,"total_files":2,"current_files":["source/file"]}'
@@ -149,13 +149,19 @@ esac
         );
     }
     fn stopped(&self, child: &mut ChildGuard) {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        // The process runner allows eight seconds for graceful cancellation
+        // before killing an uncooperative tool; include persistence overhead.
+        let deadline = Instant::now() + Duration::from_secs(15);
         loop {
             if let Some(status) = child.0.try_wait().unwrap() {
                 assert!(status.success());
                 break;
             }
-            assert!(Instant::now() < deadline);
+            assert!(
+                Instant::now() < deadline,
+                "Worker did not stop after the cancellation grace period: {}",
+                fs::read_to_string(self.root().join("worker.log")).unwrap_or_default()
+            );
             std::thread::sleep(Duration::from_millis(20));
         }
         assert!(!self.root().join("runtime/vaultbox-worker.sock").exists());
@@ -341,6 +347,13 @@ fn interrupted_run_is_not_replayed_and_logout_support_is_not_assumed() {
 #[test]
 fn sftp_worker_forces_batch_authentication_and_verified_host_keys() {
     let fixture = Fixture::new();
+    // Exercise the full escalation path, independent of shell signal timing.
+    let tool = fixture.root().join("bin/restic");
+    let script =
+        fs::read_to_string(&tool)
+            .unwrap()
+            .replacen("#!/bin/sh\n", "#!/bin/sh\ntrap '' INT\n", 1);
+    fs::write(tool, script).unwrap();
     let mut config: Config = toml::from_str(&fs::read_to_string(&fixture.config).unwrap()).unwrap();
     config.repository = "sftp:fixture-host:relative/repository".into();
     fs::write(&fixture.config, toml::to_string(&config).unwrap()).unwrap();
