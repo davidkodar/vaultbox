@@ -209,7 +209,8 @@ reviewed file application do not require these optional launch helpers.
 
 ## OmaStore
 
-Open [Vaultbox in OmaStore](omastore://davidkodar/vaultbox), or search for
+Use the [Open in OmaStore button on our website](https://davidkodar.github.io/vaultbox/#omastore)
+to launch your installed store, or search for
 **Vaultbox** after refreshing the store catalog. To index it directly:
 
 ```sh
@@ -270,7 +271,7 @@ then install with pacman:
 
 ```sh
 sha256sum --check --ignore-missing SHA256SUMS
-sudo pacman -U ./vaultbox-0.3.6-1-x86_64.pkg.tar.zst
+sudo pacman -U ./vaultbox-0.3.7-1-x86_64.pkg.tar.zst
 ```
 
 The initial package is built and checked on x86_64 Arch/Omarchy. It targets current

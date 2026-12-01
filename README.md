@@ -5,17 +5,17 @@ existing cloud storage to a local disk, USB drive or mounted NAS share.
 Vaultbox is a native Rust desktop app powered by **rclone**, **rclone crypt**
 and **restic**, with Wayland/X11 support and your choice of file manager.
 
-[Website](https://davidkodar.github.io/vaultbox/) · [Open in OmaStore](omastore://davidkodar/vaultbox) · [User guide](docs/USER_GUIDE.md)
+[Website](https://davidkodar.github.io/vaultbox/) · [Install with OmaStore](https://davidkodar.github.io/vaultbox/#omastore) · [User guide](docs/USER_GUIDE.md)
 
 ## One-line install
 
 <!-- published-release:start -->
 **Arch Linux, Omarchy and CachyOS · x86_64**
 
-Copy this line into your terminal to install the **0.3.6 preview**:
+Copy this line into your terminal to install the **0.3.7 preview**:
 
 ```sh
-(vaultbox_tmp=$(mktemp -d) && trap 'rm -rf "$vaultbox_tmp"' EXIT && cd "$vaultbox_tmp" && curl -fLO https://github.com/davidkodar/vaultbox/releases/download/v0.3.6/vaultbox-0.3.6-1-x86_64.pkg.tar.zst && echo 'cf1af112cdd4a01b071812f46ac345d14bdbd9e02291c6a29cba9056e4a40bbc  vaultbox-0.3.6-1-x86_64.pkg.tar.zst' | sha256sum -c - && sudo pacman -U ./vaultbox-0.3.6-1-x86_64.pkg.tar.zst)
+(vaultbox_tmp=$(mktemp -d) && trap 'rm -rf "$vaultbox_tmp"' EXIT && cd "$vaultbox_tmp" && curl -fLO https://github.com/davidkodar/vaultbox/releases/download/v0.3.7/vaultbox-0.3.7-1-x86_64.pkg.tar.zst && echo 'baa74ddd161a1c710042782846e1145c36470ff68f040503b7439a00123ce278  vaultbox-0.3.7-1-x86_64.pkg.tar.zst' | sha256sum -c - && sudo pacman -U ./vaultbox-0.3.7-1-x86_64.pkg.tar.zst)
 ```
 
 The download is checksum-verified before installation. Pacman shows the package
@@ -174,25 +174,25 @@ unlocked computer from malware running as your user or administrator.
 <a id="what-changed-in-036"></a>
 
 <details>
-<summary><strong>What changed in 0.3.6</strong></summary>
+<summary><strong>What changed in 0.3.7</strong></summary>
 
-Version **0.3.6** adds reviewed multi-file and folder uploads, native Wayland
-file drops with a highlighted drop area, private temporary file copies, and a
-Ctrl+K command palette. Backup plans can guide you through a second destination,
-opt into reviewed automatic retention, and run explicitly trusted backup scripts.
+Version **0.3.7** strengthens credential handling and connection validation.
+Backup passwords use a private descriptor-backed channel instead of a child
+process environment variable. Repository addresses cannot embed credentials;
+configurable endpoints require secure transport, and remote-control startup
+requires rclone 1.76.0 or newer.
 
-Optional update checks and a clearer storage-capacity bar improve everyday use.
-The native app also offers an opt-in background worker with per-plan readiness
-checks. Automatic retention now runs correctly in that worker, and the Arch
-package includes the X11 keyboard library needed on minimal desktops.
+Credential files receive bounded, ownership-checked reads. Cloud protection has
+an optional idle lock, and in-app native downloads verify GitHub build provenance
+as well as checksums (requires the optional `github-cli` package).
 
-Desktop logout/login and reboot were tested in a disposable Arch/XFCE VM with
-GNOME Keyring, including duplicate-run prevention and verified restores. This
-does not guarantee identical wallet behavior on every desktop. Read the
-[worker guide](docs/HEADLESS_WORKER.md) before enabling unattended backups.
-Flatpak retains its documented host-integration limits.
+Read the [security migration guidance](docs/SECURITY_MIGRATION.md) before updating
+if you use inline repository secrets, insecure custom endpoints, symlink credential
+files, or backup passwords with surrounding whitespace. This update does not
+rewrite existing backups or change repository passwords.
 
-[Read the release notes](https://github.com/davidkodar/vaultbox/releases/tag/v0.3.6).
+[0.3.7 release notes](https://github.com/davidkodar/vaultbox/releases/tag/v0.3.7) ·
+[0.3.6 features](https://github.com/davidkodar/vaultbox/releases/tag/v0.3.6).
 
 </details>
 
