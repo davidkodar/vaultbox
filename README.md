@@ -33,40 +33,43 @@ distribution has not packaged it yet, see the [Arch installation guide](docs/INS
 
 ## Screenshots
 
-Actual Vaultbox interface with fictional demo data and simulated offline provider
+Actual Vaultbox 0.3.7 interface at 80% UI scale with fictional demo data and simulated offline provider
 responses. No real cloud accounts are connected in these screenshots.
 
 **Storage overview** — capacity, mounted drives, backup plans and recent activity.
 
-[![Vaultbox — storage overview](docs/images/01-overview.png)](docs/images/01-overview.png)
+[![Vaultbox — storage overview](docs/images/01-overview-v0.3.7.png)](docs/images/01-overview-v0.3.7.png)
 
 Click any screenshot to view it at full size.
 
 <table>
   <tr>
     <td width="33%" align="center">
-      <a href="docs/images/02-files.png"><img src="docs/images/02-files.png" width="280" alt="Vaultbox — files"></a><br>
+      <a href="docs/images/02-files-v0.3.7.png"><img src="docs/images/02-files-v0.3.7.png" width="280" alt="Vaultbox — files"></a><br>
       <strong>Files</strong>
     </td>
     <td width="33%" align="center">
-      <a href="docs/images/03-backups.png"><img src="docs/images/03-backups.png" width="280" alt="Vaultbox — backups"></a><br>
+      <a href="docs/images/03-backups-v0.3.7.png"><img src="docs/images/03-backups-v0.3.7.png" width="280" alt="Vaultbox — backups"></a><br>
       <strong>Backups</strong>
     </td>
     <td width="33%" align="center">
-      <a href="docs/images/04-activity.png"><img src="docs/images/04-activity.png" width="280" alt="Vaultbox — activity"></a><br>
+      <a href="docs/images/04-activity-v0.3.7.png"><img src="docs/images/04-activity-v0.3.7.png" width="280" alt="Vaultbox — activity"></a><br>
       <strong>Activity</strong>
     </td>
   </tr>
   <tr>
     <td width="33%" align="center">
-      <a href="docs/images/05-connect.png"><img src="docs/images/05-connect.png" width="280" alt="Vaultbox — connect your storage"></a><br>
+      <a href="docs/images/05-connect-v0.3.7.png"><img src="docs/images/05-connect-v0.3.7.png" width="280" alt="Vaultbox — connect your storage"></a><br>
       <strong>Connect your storage</strong>
     </td>
     <td width="33%" align="center">
-      <a href="docs/images/06-credentials.png"><img src="docs/images/06-credentials.png" width="280" alt="Vaultbox — credential protection"></a><br>
+      <a href="docs/images/06-credentials-v0.3.7.png"><img src="docs/images/06-credentials-v0.3.7.png" width="280" alt="Vaultbox — credential protection"></a><br>
       <strong>Credential protection</strong>
     </td>
-    <td></td>
+    <td width="33%" align="center">
+      <a href="docs/images/07-restore-review-v0.3.7.png"><img src="docs/images/07-restore-review-v0.3.7.png" width="280" alt="Vaultbox — restore review"></a><br>
+      <strong>Restore review</strong>
+    </td>
   </tr>
 </table>
 

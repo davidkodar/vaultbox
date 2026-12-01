@@ -1,11 +1,12 @@
 'use strict';
 const slides = [
-  ['01-overview.png', 'Your storage, at a glance.', 'See capacity, mounted drives and recent activity without piecing together separate tools.', 'Storage overview with capacity, live files and recent backup activity'],
-  ['02-files.png', 'Find your files. Keep moving.', 'Browse connected storage, filter folders, and manage files from a single interface.', 'Vaultbox file browser with folders and file-management controls'],
-  ['03-backups.png', 'Earlier versions, within reach.', 'Explore saved backups and choose what you want to recover.', 'Vaultbox backups view with saved recovery points and restore controls'],
-  ['04-activity.png', 'Know what happened.', 'Follow work in progress and review completed actions, with filters for what needs your attention.', 'Vaultbox activity view showing jobs and their outcomes'],
-  ['05-connect.png', 'A guided way in.', 'Choose a storage provider and follow the connection steps for that service.', 'Vaultbox guided storage-provider connection screen'],
-  ['06-credentials.png', 'Your credentials, protected locally.', 'Set up encrypted cloud credential storage and choose how you unlock it.', 'Vaultbox credential protection settings']
+  ['01-overview-v0.3.7.png', 'Your storage, at a glance.', 'See capacity, mounted drives and recent activity without piecing together separate tools.', 'Storage overview with capacity, live files and recent backup activity'],
+  ['02-files-v0.3.7.png', 'Find your files. Keep moving.', 'Browse connected storage, filter folders, and manage files from a single interface.', 'Vaultbox file browser with folders and file-management controls'],
+  ['03-backups-v0.3.7.png', 'Earlier versions, within reach.', 'Explore saved backups and choose what you want to recover.', 'Vaultbox backups view with saved recovery points and restore controls'],
+  ['04-activity-v0.3.7.png', 'Know what happened.', 'Follow work in progress and review completed actions, with filters for what needs your attention.', 'Vaultbox activity view showing jobs and their outcomes'],
+  ['05-connect-v0.3.7.png', 'A guided way in.', 'Choose a storage provider and follow the connection steps for that service.', 'Vaultbox guided storage-provider connection screen'],
+  ['06-credentials-v0.3.7.png', 'Your credentials, protected locally.', 'Set up encrypted cloud credential storage and choose how you unlock it.', 'Vaultbox credential protection settings'],
+  ['07-restore-review-v0.3.7.png', 'Review the way back.', 'Check the selected files and destination before restoring a copy and verifying it.', 'Vaultbox restore review with selected file and destination']
 ];
 let selected = 0;
 const controls = [...document.querySelectorAll('[data-slide]')];
