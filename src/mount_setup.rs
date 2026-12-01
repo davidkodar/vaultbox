@@ -336,6 +336,18 @@ impl Setup {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn installed_rclone() -> PathBuf {
+        // CI installs its checksum-pinned backend ahead of the distro copy.
+        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+            .map(|p| p.join("rclone"))
+            .find(|p| {
+                p.is_absolute()
+                    && fs::metadata(p)
+                        .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+            })
+            .expect("rclone must be available on PATH for mount integration tests")
+    }
+
     fn review_frame(
         setup: &mut Setup,
         ctx: &egui::Context,
@@ -452,7 +464,7 @@ mod tests {
                 .join(&config.vault_service),
             config,
             rclone_config: d.path().join("rclone.conf"),
-            executable: PathBuf::from("/usr/bin/rclone"),
+            executable: installed_rclone(),
             cache_gib: 10,
             original: None,
         };
@@ -587,7 +599,7 @@ mod tests {
             unit: d.path().join(&config.vault_service),
             config,
             rclone_config: d.path().join("rclone.conf"),
-            executable: PathBuf::from("/usr/bin/rclone"),
+            executable: installed_rclone(),
             cache_gib: 10,
             original: None,
         };
@@ -609,7 +621,7 @@ mod tests {
             unit: d.path().join("vaultbox-test.service"),
             config: Config::defaults(d.path()),
             rclone_config: d.path().join("rclone.conf"),
-            executable: PathBuf::from("/usr/bin/rclone"),
+            executable: installed_rclone(),
             cache_gib: 10,
             original: None,
         };
