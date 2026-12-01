@@ -335,8 +335,12 @@ redaction cannot expose fragments across chunk boundaries. Structured command
 captures remain intact up to their separate 32 MiB limit.
 
 File actions reject existing destinations before transfers and pass
-`--ignore-existing` as an additional overwrite guard. Upload currently accepts
-one file at a time. Folder moves can finish partially when cancelled. Vaultbox
+`--ignore-existing` as an additional overwrite guard. Uploads accept multiple files or folders, with a review before queueing. Each selected
+item has its own progress, cancellation and result in Activity. Folders retain their
+top-level name and empty subfolders; symbolic links are skipped. Existing names
+are rejected rather than overwritten or merged. Choose another destination or
+rename the source to resolve a conflict. Failed or cancelled uploads can leave
+partial files; inspect the destination before retrying. Folder moves can finish partially when cancelled. Vaultbox
 trash is a normal `.vaultbox-trash/<operation-id>/` folder inside the selected
 remote and still consumes quota. Successful trash jobs offer a reviewed undo
 that rejects an occupied original path. External clients can still modify the
@@ -652,13 +656,15 @@ show scheduling blockers and the latest backup result available in retained job
 history. An enabled schedule is not a guarantee of successful repository access.
 
 
-Uploads offer **Choose file** through the desktop's XDG FileChooser portal.
-The request runs off the UI thread and uses the installed desktop chooser
-(including Strata when it provides the portal). Selection fills the upload form;
-it does not upload until the existing review/queue steps are completed.
-Cancellation preserves the typed path, and portal errors are shown with manual
-path entry still available. Only local file URLs are accepted. The current path
-editor requires UTF-8 filenames. Backup sources offer **Choose folder** through the same portal. Selection adds an
+Uploads offer **Upload files…** and **Upload folders…** through the desktop's
+XDG FileChooser portal, supporting multiple selections. You can also drop local
+files and folders into the Files pane. The picker runs off the UI thread. A
+centered review names the storage and destination and lets you remove items;
+nothing uploads until you confirm. Duplicate top-level names must be removed.
+Only local paths are accepted; filenames must be valid UTF-8 for rclone.
+Selections retain the destination chosen when the picker was opened.
+
+Backup sources offer **Choose folder** through the same portal. Selection adds an
 existing local directory to the source list without starting a backup; existing
 entries are selected rather than duplicated. A result is discarded with an error
 if the provider changed while the chooser was open. Restore and download forms offer **Choose parent folder**. Downloads propose the

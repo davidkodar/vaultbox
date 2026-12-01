@@ -338,6 +338,9 @@ Available in the native packages and signed Flatpak preview.
 > **Source builds only — not included in 0.3.5:** optional automatic update checks
 > under Settings → Notifications check on startup and every 24 hours while running.
 > Off by default; downloads and installation remain explicit.
+> Multi-file and folder uploads are also available in source builds: select multiple
+> items or drop them into Files, review the destination, then follow individual
+> progress and cancellation in Activity. Existing destination names are protected.
 
 ## Documentation
 

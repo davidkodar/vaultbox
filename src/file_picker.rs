@@ -3,29 +3,54 @@ use std::{path::PathBuf, sync::mpsc};
 
 #[derive(Default)]
 pub struct Picker {
-    receiver: Option<mpsc::Receiver<Result<Option<PathBuf>, String>>>,
+    receiver: Option<mpsc::Receiver<Result<Option<Vec<PathBuf>>, String>>>,
 }
 
 impl Picker {
     #[cfg(test)]
     pub(crate) fn completed_for_test(result: Result<Option<PathBuf>, String>) -> Self {
         let (tx, rx) = mpsc::channel();
-        tx.send(result).unwrap();
+        tx.send(result.map(|path| path.map(|path| vec![path])))
+            .unwrap();
+        Self { receiver: Some(rx) }
+    }
+    #[cfg(test)]
+    pub(crate) fn multiple_for_test(paths: Vec<PathBuf>) -> Self {
+        let (tx, rx) = mpsc::channel();
+        tx.send(Ok(Some(paths))).unwrap();
         Self { receiver: Some(rx) }
     }
     pub fn busy(&self) -> bool {
         self.receiver.is_some()
     }
     pub fn open_file(&mut self, ctx: &eframe::egui::Context) {
-        self.open(ctx, false, "Choose a file to upload");
+        self.open(ctx, false, false, "Choose a file to upload");
     }
     pub fn open_folder(&mut self, ctx: &eframe::egui::Context) {
-        self.open(ctx, true, "Choose a backup folder");
+        self.open(ctx, true, false, "Choose a backup folder");
     }
     pub fn open_destination_folder(&mut self, ctx: &eframe::egui::Context) {
-        self.open(ctx, true, "Choose a destination parent folder");
+        self.open(ctx, true, false, "Choose a destination parent folder");
     }
-    fn open(&mut self, ctx: &eframe::egui::Context, directory: bool, title: &'static str) {
+    pub fn open_upload(&mut self, ctx: &eframe::egui::Context, directory: bool) {
+        self.open(
+            ctx,
+            directory,
+            true,
+            if directory {
+                "Choose folders to upload"
+            } else {
+                "Choose files to upload"
+            },
+        );
+    }
+    fn open(
+        &mut self,
+        ctx: &eframe::egui::Context,
+        directory: bool,
+        multiple: bool,
+        title: &'static str,
+    ) {
         if self.busy() {
             return;
         }
@@ -37,11 +62,17 @@ impl Picker {
                 let response = ashpd::desktop::file_chooser::SelectedFiles::open_file()
                     .title(title)
                     .accept_label(if directory {
-                        "Select folder"
+                        if multiple {
+                            "Select folders"
+                        } else {
+                            "Select folder"
+                        }
+                    } else if multiple {
+                        "Select files"
                     } else {
                         "Select file"
                     })
-                    .multiple(false)
+                    .multiple(multiple)
                     .directory(directory)
                     .modal(true)
                     .send()
@@ -49,15 +80,27 @@ impl Picker {
                     .and_then(|request| request.response());
                 match response {
                     Ok(files) => {
-                        if files.uris().len() != 1 {
-                            return Err("The desktop picker did not return exactly one path".into());
+                        if files.uris().is_empty() || (!multiple && files.uris().len() != 1) {
+                            return Err(
+                                "The desktop picker returned an unexpected number of paths".into(),
+                            );
                         }
-                        let path = files.uris()[0].to_file_path()
-                            .map_err(|_| "The desktop picker returned a non-local file. Choose a local file or enter its mounted path".to_string())?;
-                        if !path.is_absolute() {
-                            return Err("The desktop picker returned a relative path".into());
-                        }
-                        Ok(Some(path))
+                        let paths = files
+                            .uris()
+                            .iter()
+                            .map(|uri| {
+                                let path = uri.to_file_path().map_err(|_| {
+                                    "Choose local files or mounted paths".to_string()
+                                })?;
+                                if !path.is_absolute() {
+                                    return Err(
+                                        "The desktop picker returned a relative path".into()
+                                    );
+                                }
+                                Ok(path)
+                            })
+                            .collect::<Result<Vec<_>, String>>()?;
+                        Ok(Some(paths))
                     }
                     Err(ashpd::Error::Response(ashpd::desktop::ResponseError::Cancelled)) => {
                         Ok(None)
@@ -72,6 +115,10 @@ impl Picker {
         });
     }
     pub fn poll(&mut self) -> Option<Result<Option<PathBuf>, String>> {
+        self.poll_multiple()
+            .map(|result| result.map(|paths| paths.and_then(|paths| paths.into_iter().next())))
+    }
+    pub fn poll_multiple(&mut self) -> Option<Result<Option<Vec<PathBuf>>, String>> {
         let receiver = self.receiver.as_ref()?;
         match receiver.try_recv() {
             Ok(result) => {

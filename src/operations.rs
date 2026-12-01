@@ -390,8 +390,10 @@ pub fn validate_local_task(task: &Task) -> Result<()> {
     match task {
         Task::Upload { source, .. } => {
             ensure!(
-                source.is_absolute() && source.is_file(),
-                "Select an existing local file to upload"
+                source.is_absolute()
+                    && !source.is_symlink()
+                    && (source.is_file() || source.is_dir()),
+                "Select an existing local file or folder (not a symbolic link) to upload"
             );
         }
         Task::Download { destination, .. }
@@ -932,8 +934,10 @@ pub fn execute(
         }
         Task::Upload { source, directory } => {
             ensure!(
-                source.is_absolute() && source.is_file(),
-                "Select an existing local file to upload"
+                source.is_absolute()
+                    && !source.is_symlink()
+                    && (source.is_file() || source.is_dir()),
+                "Select an existing local file or folder (not a symbolic link) to upload"
             );
             let name = source
                 .file_name()
@@ -942,7 +946,13 @@ pub fn execute(
             let path = child(directory, name)?;
             runtime.absent(&path, cancel)?;
             let remote = runtime.remote(&path)?;
-            run(transfer("copyto").arg("--").arg(source).arg(remote))?;
+            let is_dir = source.is_dir();
+            let mut command = transfer(if is_dir { "copy" } else { "copyto" });
+            command.args(["--copy-links=false", "--links=false"]);
+            if is_dir {
+                command.arg("--create-empty-src-dirs");
+            }
+            run(command.arg("--").arg(source).arg(remote))?;
             Ok(Output::Completed(format!(
                 "Uploaded {}. Existing different files were not overwritten.",
                 source.display()
@@ -1384,6 +1394,56 @@ mod tests {
         assert!(fresh_directory(&p).is_err());
         assert_eq!(fs::read_to_string(p.join("important")).unwrap(), "keep");
     }
+    #[test]
+    fn folder_upload_preserves_structure_skips_links_and_rejects_conflicts() {
+        let d = tempfile::tempdir().unwrap();
+        let remote = d.path().join("remote");
+        fs::create_dir(&remote).unwrap();
+        let rc = d.path().join("rclone.conf");
+        fs::write(&rc, "[fixture]\ntype = local\n").unwrap();
+        let mut config = Config::defaults(d.path());
+        config.vault_remote = format!("fixture:{}", remote.display());
+        let runtime = Runtime {
+            config: &config,
+            password: "",
+            rclone_config: Some(&rc),
+        };
+        let source = d.path().join("Photos café");
+        fs::create_dir_all(source.join("empty")).unwrap();
+        fs::create_dir_all(source.join("nested")).unwrap();
+        fs::write(source.join("nested/photo.txt"), "original").unwrap();
+        let secret = d.path().join("outside.txt");
+        fs::write(&secret, "must stay local").unwrap();
+        std::os::unix::fs::symlink(&secret, source.join("link")).unwrap();
+        let task = Task::Upload {
+            source: source.clone(),
+            directory: String::new(),
+        };
+        let run = || execute(&task, &runtime, &AtomicBool::new(false), |_| {});
+        run().unwrap();
+        assert_eq!(
+            fs::read_to_string(remote.join("Photos café/nested/photo.txt")).unwrap(),
+            "original"
+        );
+        assert!(remote.join("Photos café/empty").is_dir());
+        assert!(!remote.join("Photos café/link").exists());
+        fs::write(source.join("nested/photo.txt"), "changed").unwrap();
+        assert!(run().is_err(), "Existing folders must not silently merge");
+        assert_eq!(
+            fs::read_to_string(remote.join("Photos café/nested/photo.txt")).unwrap(),
+            "original"
+        );
+        let link = d.path().join("source-link");
+        std::os::unix::fs::symlink(&source, &link).unwrap();
+        assert!(
+            validate_local_task(&Task::Upload {
+                source: link,
+                directory: String::new()
+            })
+            .is_err()
+        );
+    }
+
     #[test]
     fn local_rclone_file_lifecycle_preserves_conflicts() {
         let d = tempfile::tempdir().unwrap();

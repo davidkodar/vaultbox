@@ -410,6 +410,9 @@ pub struct Workbench {
     browser: Browser,
     input: String,
     file_picker: crate::file_picker::Picker,
+    upload_picker: crate::file_picker::Picker,
+    upload_target: Option<(Profile, String)>,
+    upload_review: Option<(Profile, String, Vec<PathBuf>)>,
     destination_picker: crate::file_picker::Picker,
     destination_target: Option<(Profile, Task)>,
     destination_pending: Option<(Profile, Task, PathBuf, String)>,
@@ -476,6 +479,9 @@ impl Workbench {
             browser: Browser::default(),
             input: String::new(),
             file_picker: Default::default(),
+            upload_picker: Default::default(),
+            upload_target: None,
+            upload_review: None,
             destination_picker: Default::default(),
             destination_target: None,
             destination_pending: None,
@@ -1474,6 +1480,16 @@ impl Workbench {
             }
         }
 
+        if let Some(result) = self.upload_picker.poll_multiple() {
+            let target = self.upload_target.take();
+            match (target, result) {
+                (Some((profile, directory)), Ok(Some(paths))) => {
+                    self.upload_review = Some((profile, directory, paths))
+                }
+                (_, Err(error)) => self.error = Some(error),
+                _ => {}
+            }
+        }
         self.poll_destination(ctx);
         if let Some(result) = self.file_picker.poll() {
             match result {
@@ -1687,6 +1703,27 @@ impl Workbench {
     }
     pub fn files(&mut self, ui: &mut egui::Ui, p: &Profile) {
         self.provider(p);
+        if self.upload_review.is_none()
+            && !self.upload_picker.busy()
+            && self.compose.is_none()
+            && self.review.is_none()
+        {
+            let dropped = ui.input(|input| input.raw.dropped_files.clone());
+            let over_files = ui
+                .input(|input| input.pointer.hover_pos())
+                .is_some_and(|pos| ui.max_rect().contains(pos));
+            if over_files && !dropped.is_empty() {
+                if dropped.iter().any(|file| file.path.is_none()) {
+                    self.error = Some("Some dropped items have no local path. Use Choose files or Choose folders instead.".into());
+                } else {
+                    self.upload_review = Some((
+                        p.clone(),
+                        self.browser.directory.clone(),
+                        dropped.into_iter().filter_map(|file| file.path).collect(),
+                    ));
+                }
+            }
+        }
         if !self.browser.loaded && !self.browser.requested && !self.runtime.blocked() {
             self.browser.requested = true;
             if !self.runtime.jobs().iter().any(|job| {
@@ -1944,22 +1981,27 @@ impl Workbench {
             }
             if ui
                 .add_enabled(
-                    pending.is_none(),
+                    pending.is_none() && !self.upload_picker.busy() && self.upload_review.is_none(),
                     egui::Button::new(
-                        egui::RichText::new("Upload file…")
+                        egui::RichText::new("Upload files…")
                             .color(crate::theme::contrast(ui.visuals().selection.bg_fill)),
                     )
                     .fill(ui.visuals().selection.bg_fill),
                 )
                 .clicked()
             {
-                self.compose(
-                    p,
-                    Task::Upload {
-                        source: PathBuf::new(),
-                        directory: self.browser.directory.clone(),
-                    },
-                );
+                self.upload_target = Some((p.clone(), self.browser.directory.clone()));
+                self.upload_picker.open_upload(ui.ctx(), false);
+            }
+            if ui
+                .add_enabled(
+                    pending.is_none() && !self.upload_picker.busy() && self.upload_review.is_none(),
+                    egui::Button::new("Upload folders…"),
+                )
+                .clicked()
+            {
+                self.upload_target = Some((p.clone(), self.browser.directory.clone()));
+                self.upload_picker.open_upload(ui.ctx(), true);
             }
 
             if compact_toolbar {
@@ -1983,6 +2025,7 @@ impl Workbench {
                 );
             }
         });
+        ui.small("Drop local files or folders here to review an upload. Track progress and cancel in Activity.");
         let key = (self.browser.filter.clone(), self.browser.order);
         if self.browser.view_key.as_ref() != Some(&key) {
             self.browser.visible = visible_files(&self.browser.items, &key.0, key.1);
@@ -2181,7 +2224,7 @@ impl Workbench {
                         && incomplete.is_none()
                         && !self.runtime.blocked()
                     {
-                        ui.label("Upload a file or create a folder using the buttons above.");
+                        ui.label("Upload files or folders using the buttons above, or drop them into this pane.");
                         if p.config.vault_enabled {
                             ui.label("Looking for an earlier backup? Choose Browse saved backups.");
                         }
@@ -4026,6 +4069,44 @@ wait_for_network: true, conditions: Default::default(),
         self.runtime_error();
     }
     pub fn dialogs(&mut self, ctx: &egui::Context, _p: &Profile) {
+        if let Some((profile, directory, mut paths)) = self.upload_review.take() {
+            let mut keep = true;
+            crate::dialog::window(ctx, "Review uploads").default_width(580.).show(ctx, |ui| {
+                ui.strong(&profile.config.name);
+                ui.label(format!("Destination: /{directory}"));
+                ui.label("Each selected file or folder becomes a separate job in Activity. Folders keep their name and contents; symbolic links inside folders are skipped.");
+                ui.small("Existing destination names are rejected. Rename the local item or choose another destination to resolve a conflict. Failed or cancelled jobs can leave partial uploads; inspect the destination before retrying.");
+                let mut remove = None;
+                egui::ScrollArea::vertical().max_height(280.).show(ui, |ui| {
+                    for (index, path) in paths.iter().enumerate() {
+                        ui.horizontal(|ui| {
+                            if ui.small_button("Remove").clicked() { remove = Some(index); }
+                            ui.label(path.display().to_string());
+                        });
+                    }
+                });
+                if let Some(index) = remove { paths.remove(index); }
+                let mut names = std::collections::HashSet::new();
+                let valid = paths.iter().all(|path| path.is_absolute() && path.file_name().is_some_and(|name| names.insert(name.to_os_string())));
+                if !valid { ui.colored_label(ui.visuals().error_fg_color, "Choose absolute paths with distinct names. Remove duplicate names before uploading."); }
+                ui.small("Local originals remain unchanged. Progress and cancellation are available in Activity.");
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(valid && !paths.is_empty(), egui::Button::new(format!("Upload {} items", paths.len()))).clicked() {
+                        let mut accepted = 0;
+                        for source in &paths {
+                            if !self.enqueue(&profile, Task::Upload { source: source.clone(), directory: directory.clone() }) { break; }
+                            accepted += 1;
+                        }
+                        paths.drain(..accepted);
+                        keep = !paths.is_empty();
+                    }
+                    if ui.button("Cancel").clicked() { keep = false; }
+                });
+            });
+            if keep {
+                self.upload_review = Some((profile, directory, paths));
+            }
+        }
         if let Some((profile, mut wizard)) = self.recovery_apply.take() {
             match wizard.show(ctx) {
                 Some(crate::recovery_ui::Choice::Close) => {}
@@ -5121,10 +5202,10 @@ mod tests {
         };
         assert!((position("Back").y - position("Documents").y).abs() < 3.);
         assert!(
-            position("Filter this folder").x > position("Upload file…").x + 200.,
+            position("Filter this folder").x > position("Upload files…").x + 200.,
             "filter={:?} upload={:?}",
             position("Filter this folder"),
-            position("Upload file…")
+            position("Upload files…")
         );
         let copy = position("Copy path");
         frame(
@@ -6464,6 +6545,66 @@ mod tests {
             w.runtime.fixture().jobs[0].task,
             Task::SnapshotFiles { .. }
         ));
+    }
+
+    #[test]
+    fn batch_picker_keeps_original_destination_and_requires_confirmation() {
+        let d = tempfile::tempdir().unwrap();
+        let mut w = Workbench::new(d.path().join("jobs.json"));
+        let p = Profile {
+            id: "provider".into(),
+            config: vaultbox::Config::defaults(d.path()),
+        };
+        let paths = vec![d.path().join("one.txt"), d.path().join("Photos")];
+        w.upload_target = Some((p.clone(), "original-folder".into()));
+        w.upload_picker = crate::file_picker::Picker::multiple_for_test(paths.clone());
+        w.browser.directory = "other-folder".into();
+        w.tick(&egui::Context::default(), true);
+        let (profile, directory, selected) = w.upload_review.as_ref().unwrap();
+        assert_eq!(profile.id, p.id);
+        assert_eq!(directory, "original-folder");
+        assert_eq!(selected, &paths);
+        assert!(w.runtime.fixture().jobs.is_empty());
+        assert!(w.upload_target.is_none());
+    }
+
+    #[test]
+    fn dropped_files_are_reviewed_without_starting_transfers() {
+        let d = tempfile::tempdir().unwrap();
+        let mut w = Workbench::new(d.path().join("jobs.json"));
+        let p = Profile {
+            id: "provider".into(),
+            config: vaultbox::Config::defaults(d.path()),
+        };
+        w.provider(&p);
+        w.browser.loaded = true;
+        w.browser.directory = "destination".into();
+        let ctx = egui::Context::default();
+        let paths = vec![d.path().join("one.txt"), d.path().join("folder")];
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1000., 800.),
+                )),
+                events: vec![egui::Event::PointerMoved(egui::pos2(300., 200.))],
+                dropped_files: paths
+                    .iter()
+                    .map(|path| egui::DroppedFile {
+                        path: Some(path.clone()),
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| w.files(ui, &p));
+            },
+        );
+        let (_, directory, selected) = w.upload_review.as_ref().unwrap();
+        assert_eq!(directory, "destination");
+        assert_eq!(selected, &paths);
+        assert!(w.runtime.fixture().jobs.is_empty());
     }
 
     #[test]
