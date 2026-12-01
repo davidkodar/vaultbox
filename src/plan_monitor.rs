@@ -124,6 +124,7 @@ mod tests {
             conditions: Default::default(),
             interval_hours: 24,
             next_due: 1,
+            automatic_retention: None,
             retention: Default::default(),
         };
         let mut disabled = make_plan("disabled");
@@ -202,6 +203,7 @@ mod tests {
             interval_hours: 24,
             enabled: true,
             next_due: 1,
+            automatic_retention: None,
             retention: Default::default(),
             computer: Some(Recipe {
                 home: std::env::var_os("HOME").unwrap().into(),

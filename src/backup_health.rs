@@ -95,6 +95,7 @@ mod tests {
             interval_hours: 24,
             enabled: true,
             next_due: 200_000,
+            automatic_retention: None,
             retention: Default::default(),
         };
         assert!(runtime.enqueue_source(

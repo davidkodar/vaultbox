@@ -4596,6 +4596,7 @@ mod tests {
             interval_hours: 24,
             enabled: false,
             next_due: 0,
+            automatic_retention: None,
             retention: Default::default(),
         });
         plans.save(&path).unwrap();

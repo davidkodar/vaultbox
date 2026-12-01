@@ -348,6 +348,9 @@ Available in the native packages and signed Flatpak preview.
 > A Ctrl+K command palette searches pages, storage accounts, settings and reviewed
 > backup actions. The capacity bar distinguishes reported usage, available space,
 > and unclassified space without guessing backup sizes.
+> Plans can opt into automatic retention after successful backups, with a reviewed
+> policy, protected new snapshot, separate Activity job and optional space reclamation.
+> Existing and copied plans leave this off.
 
 ## Documentation
 

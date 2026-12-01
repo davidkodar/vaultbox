@@ -86,6 +86,12 @@ pub enum Task {
         exclusions: String,
     },
     RepositoryStats,
+    AutomaticRetention {
+        plan_id: String,
+        plans_path: PathBuf,
+        authorization: crate::plans::AutomaticRetention,
+        snapshot: String,
+    },
     RetentionApply {
         tag: String,
         policy: crate::plans::Retention,
@@ -189,6 +195,7 @@ impl Task {
             Self::UndoRecovery { .. } => "Undo recovered files",
             Self::RewritePrune { .. } => "Rewrite and prune history",
             Self::RepositoryStats => "Analyze backup repository",
+            Self::AutomaticRetention { .. } => "Automatic retention",
             Self::RetentionApply { .. } => "Apply retention and reclaim space",
             Self::Backup { .. } => "Back up folders",
             Self::Check { .. } => "Check repository integrity",
@@ -229,6 +236,7 @@ impl Task {
             Self::RewritePrune { .. }
                 | Self::RepositoryStats
                 | Self::RetentionApply { .. }
+                | Self::AutomaticRetention { .. }
                 | Self::Backup { .. }
                 | Self::Check { .. }
                 | Self::RetentionPreview { .. }
@@ -299,7 +307,9 @@ impl Task {
             Self::Backup { .. } => {
                 "Refresh saved backups first: the last run may have saved a snapshot before Vaultbox stopped. If needed, review a new backup using the same folders. Restic can reuse indexed data already uploaded, but may rescan files and re-upload recent data. A saved, completed snapshot is the recovery point. Do not remove repository locks while another client may be active."
             }
-            Self::RewritePrune { .. } | Self::RetentionApply { .. } => {
+            Self::RewritePrune { .. }
+            | Self::RetentionApply { .. }
+            | Self::AutomaticRetention { .. } => {
                 "Some snapshots may already have been removed; deletion cannot be undone. Refresh snapshots and check repository integrity. Generate a new retention preview before any further cleanup."
             }
             _ => "This read-only operation can be reviewed and run again to obtain a fresh result.",
@@ -324,9 +334,10 @@ impl Task {
                     .unwrap_or("")
                     .to_owned(),
             }),
-            Self::RewritePrune { .. } | Self::Backup { .. } | Self::RetentionApply { .. } => {
-                Some(Self::Snapshots)
-            }
+            Self::RewritePrune { .. }
+            | Self::Backup { .. }
+            | Self::RetentionApply { .. }
+            | Self::AutomaticRetention { .. } => Some(Self::Snapshots),
             _ => None,
         }
     }

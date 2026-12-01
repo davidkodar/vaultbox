@@ -308,7 +308,47 @@ impl Runtime {
                 })
                 .collect(),
         );
-        self.poll()
+        let mut events = self.poll();
+        let mut warnings = Vec::new();
+        for event in &events {
+            if let Event::Finished {
+                job,
+                output: Some(Output::BackupCompleted { snapshot: None, .. }),
+                persisted: true,
+                ..
+            } = event
+                && matches!(&job.task, Task::Backup {tag: Some(tag), ..} if plans.iter().any(|plan| plan.tag() == *tag && plan.automatic_retention.is_some()))
+            {
+                warnings.push(Event::Warning("Backup succeeded, but restic did not report a valid snapshot ID. Automatic retention was skipped to protect the new backup.".into()));
+            }
+            if let Event::Finished {
+                job,
+                output:
+                    Some(Output::BackupCompleted {
+                        snapshot: Some(snapshot),
+                        ..
+                    }),
+                persisted: true,
+                ..
+            } = event
+                && let Some(task) = crate::retention::automatic_followup(
+                    job,
+                    snapshot,
+                    plans,
+                    self.path.with_file_name("plans.json"),
+                )
+            {
+                let profile = Profile {
+                    id: job.provider_id.clone(),
+                    config: job.config.clone(),
+                };
+                if !self.enqueue_source(&profile, task, true) {
+                    warnings.push(Event::Warning("Backup succeeded, but automatic retention could not be queued. No cleanup was started; review Activity.".into()));
+                }
+            }
+        }
+        events.extend(warnings);
+        events
     }
     pub fn request_stop(&self, cancel_running: bool) {
         self.execution.request_stop(cancel_running);
@@ -1309,7 +1349,8 @@ impl Runtime {
                         Ok(output) => {
                             job.state = State::Succeeded;
                             match &output {
-                                Output::Completed(detail) => {
+                                Output::Completed(detail)
+                                | Output::BackupCompleted { detail, .. } => {
                                     job.detail = jobs::bounded_detail(detail)
                                 }
                                 Output::Comparison(result) => {
@@ -1834,6 +1875,81 @@ mod tests {
         }
     }
     #[test]
+    fn automatic_retention_only_follows_persisted_success_once() {
+        use std::time::{Duration, Instant};
+        for (succeeded, persist, has_snapshot) in [
+            (true, true, true),
+            (false, true, true),
+            (true, false, true),
+            (true, true, false),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let path = root.path().join("jobs.json");
+            let profile = queue_profile(root.path());
+            let policy = crate::plans::Retention::default();
+            let plan: crate::plans::Plan = serde_json::from_value(serde_json::json!({
+                "id":"retention-test", "name":"Test plan", "provider_id":profile.id,
+                "config":profile.config, "folders":[root.path()], "interval_hours":24,
+                "enabled":false, "next_due":0, "retention":policy,
+                "automatic_retention":{"policy":policy,"prune":false}
+            }))
+            .unwrap();
+            let mut runtime = Runtime::new(path.clone());
+            assert!(runtime.enqueue_fixture(&profile, plan.task(), false));
+            runtime.journal.jobs[0].state = State::Running;
+            runtime.test_running(Some(runtime.jobs()[0].id.clone()));
+            runtime.permit = runtime.execution.acquire(runtime.cancel.clone(), false);
+            if !persist {
+                std::fs::remove_file(&path).unwrap();
+                std::fs::create_dir(&path).unwrap();
+            }
+            let (tx, rx) = mpsc::channel();
+            runtime.test_receive(rx);
+            tx.send(Message::Done(if succeeded {
+                Ok(Output::BackupCompleted {
+                    detail: "Test backup completed".into(),
+                    snapshot: has_snapshot.then(|| "a".repeat(64)),
+                })
+            } else {
+                Err("partial or failed backup".into())
+            }))
+            .unwrap();
+            drop(tx);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut finished = false;
+            while !finished {
+                finished = runtime
+                    .tick(std::slice::from_ref(&plan))
+                    .iter()
+                    .any(|e| matches!(e, Event::Finished { .. }));
+                assert!(Instant::now() < deadline);
+                thread::sleep(Duration::from_millis(5));
+            }
+            runtime.settle_state_fixture();
+            runtime.tick(std::slice::from_ref(&plan));
+            let expected = usize::from(succeeded && persist && has_snapshot);
+            assert_eq!(
+                runtime
+                    .jobs()
+                    .iter()
+                    .filter(|j| matches!(j.task, Task::AutomaticRetention { .. }))
+                    .count(),
+                expected
+            );
+            if expected == 1 {
+                let saved = Journal::load(&path).unwrap();
+                assert!(
+                    matches!(saved.jobs[1].task, Task::AutomaticRetention {ref plans_path, ..} if plans_path == &path.with_file_name("plans.json"))
+                );
+                assert!(saved.jobs[1].automatic);
+                // An interrupted queued deletion is not replayed after restart.
+                let restarted = Runtime::new(path.clone());
+                assert!(!restarted.jobs()[1].state.unfinished());
+            }
+        }
+    }
+
+    #[test]
     fn queue_save_batches_new_requests_and_cancellation_without_blocking_poll() {
         use std::sync::{Mutex, atomic::AtomicUsize};
         use std::time::{Duration, Instant};
@@ -2074,6 +2190,7 @@ mod tests {
             interval_hours: 24,
             enabled: true,
             next_due: 1,
+            automatic_retention: None,
             retention: Default::default(),
         });
         plans.save(&plans_path).unwrap();

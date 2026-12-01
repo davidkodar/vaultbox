@@ -45,6 +45,7 @@ impl Draft {
         plan.name = self.name.trim().to_owned();
         plan.interval_hours = self.interval;
         plan.enabled = false;
+        plan.automatic_retention = None;
         plan.advance(history::now());
         if let Some(recipe) = &mut plan.computer {
             recipe.expected_excludes = target_rules.to_owned();
@@ -165,6 +166,7 @@ mod tests {
             interval_hours: 48,
             enabled: true,
             next_due: 1,
+            automatic_retention: None,
             retention: Default::default(),
         };
         let mut config = vaultbox::Config::defaults(std::path::Path::new("/tmp/second"));
@@ -181,10 +183,15 @@ mod tests {
 
     #[test]
     fn new_plan_is_independent_paused_and_uses_destination_credentials() {
-        let (draft, target) = fixture();
+        let (mut draft, target) = fixture();
+        draft.source.automatic_retention = Some(crate::plans::AutomaticRetention {
+            policy: draft.source.retention.clone(),
+            prune: true,
+        });
         let before = serde_json::to_string(&draft.source).unwrap();
         let plan = draft.plan(&target, "cache\n", "cache\n").unwrap();
         assert!(!plan.enabled);
+        assert!(plan.automatic_retention.is_none());
         assert_ne!(plan.id, draft.source.id);
         assert_ne!(plan.tag(), draft.source.tag());
         assert_eq!(plan.config, target.config);

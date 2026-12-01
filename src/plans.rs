@@ -53,12 +53,20 @@ impl Retention {
         .collect()
     }
 }
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct AutomaticRetention {
+    pub policy: Retention,
+    #[serde(default)]
+    pub prune: bool,
+}
 pub fn wait_for_network_default() -> bool {
     true
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Plan {
+    #[serde(default)]
+    pub automatic_retention: Option<AutomaticRetention>,
     #[serde(default)]
     pub computer: Option<crate::computer_recovery::Recipe>,
     pub id: String,
@@ -131,6 +139,12 @@ impl Plan {
         }
         if let Some(recipe) = &self.computer {
             recipe.validate()?;
+        }
+        if let Some(automatic) = &self.automatic_retention {
+            ensure!(
+                automatic.policy == self.retention,
+                "Retention policy changed; preview and authorize automatic retention again"
+            );
         }
         self.retention.validate()?;
         Ok(())
@@ -225,6 +239,7 @@ mod tests {
         let mut value = serde_json::json!({"id":"fixture", "name":"Daily", "provider_id":"fixture", "config": Config::defaults(d.path()), "folders":[d.path()], "interval_hours":24, "enabled":false, "next_due":0, "retention": Retention::default()});
         let legacy: Plan = serde_json::from_value(value.clone()).unwrap();
         assert!(legacy.source_mounts.is_none());
+        assert!(legacy.automatic_retention.is_none());
         assert!(legacy.wait_for_network);
         legacy.validate().unwrap();
         value["source_mounts"] = serde_json::json!([{ "folder":d.path(), "target":d.path(), "uuid":"fixture", "fstype":"ext4", "fsroot":"/" }]);
@@ -271,6 +286,7 @@ mod tests {
             interval_hours: 24,
             enabled: false,
             next_due: 0,
+            automatic_retention: None,
             retention: Retention::default(),
         };
         let mut legacy = serde_json::to_value(&p).unwrap();

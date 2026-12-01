@@ -80,6 +80,38 @@ impl Preview {
         Ok(())
     }
 }
+/// No retrospective replay: called only for a newly persisted successful backup.
+pub fn automatic_followup(
+    job: &crate::jobs::Job,
+    snapshot: &str,
+    plans: &[crate::plans::Plan],
+    plans_path: std::path::PathBuf,
+) -> Option<crate::jobs::Task> {
+    use crate::jobs::{State, Task};
+    if job.state != State::Succeeded
+        || !(8..=64).contains(&snapshot.len())
+        || !snapshot.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return None;
+    }
+    let Task::Backup { tag: Some(tag), .. } = &job.task else {
+        return None;
+    };
+    let plan = plans
+        .iter()
+        .find(|p| p.tag() == *tag && p.provider_id == job.provider_id && p.config == job.config)?;
+    let authorization = plan.automatic_retention.as_ref()?;
+    if authorization.policy != plan.retention {
+        return None;
+    }
+    Some(Task::AutomaticRetention {
+        plan_id: plan.id.clone(),
+        plans_path,
+        authorization: authorization.clone(),
+        snapshot: snapshot.into(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

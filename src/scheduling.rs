@@ -323,6 +323,7 @@ mod tests {
             interval_hours: 24,
             enabled: true,
             next_due: 1,
+            automatic_retention: None,
             retention: Default::default(),
         });
         let mut runtime = Runtime::new(root.join("jobs.json"));

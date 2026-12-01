@@ -1,3 +1,4 @@
+mod automatic_retention;
 use crate::{
     jobs::{Progress, Task},
     process,
@@ -210,6 +211,10 @@ fn size_report(text: &str) -> Result<String> {
 }
 #[derive(Clone, Debug)]
 pub enum Output {
+    BackupCompleted {
+        detail: String,
+        snapshot: Option<String>,
+    },
     BackupMatches {
         query: String,
         matches: Vec<BackupMatch>,
@@ -809,7 +814,19 @@ pub fn execute(
             crate::source_mounts::during_backup(&watched, cancel, || {
                 process::run(&mut cmd, Duration::from_secs(86400), cancel, move |line| {
                     if let Some(report) = backup_summary(&line) {
-                        *captured.lock().unwrap() = Some(report);
+                        let snapshot = serde_json::from_str::<serde_json::Value>(&line)
+                            .ok()
+                            .and_then(|value| {
+                                value
+                                    .get("snapshot_id")
+                                    .and_then(|id| id.as_str())
+                                    .map(str::to_owned)
+                            })
+                            .filter(|id| {
+                                (8..=64).contains(&id.len())
+                                    && id.bytes().all(|b| b.is_ascii_hexdigit())
+                            });
+                        *captured.lock().unwrap() = Some((report, snapshot));
                     } else if let Some(p) = progress(&line) {
                         notify(Update::Progress(p));
                     } else {
@@ -817,7 +834,7 @@ pub fn execute(
                     }
                 })
             })?;
-            let report = summary.lock().unwrap().take().unwrap_or_else(|| "Backup completed. Open Saved backups to inspect the snapshot; this restic version did not provide a detailed summary.".into());
+            let (report, snapshot) = summary.lock().unwrap().take().unwrap_or_else(|| ("Backup completed. Open Saved backups to inspect the snapshot; this restic version did not provide a detailed summary.".into(), None));
             let report = if let Some(kit) = fresh_kit {
                 format!(
                     "{report}\nFresh computer recovery kit: {}. Kept locally for inspection. Active applications may require a separate consistency check.",
@@ -826,7 +843,10 @@ pub fn execute(
             } else {
                 report
             };
-            Ok(Output::Completed(report))
+            Ok(Output::BackupCompleted {
+                detail: report,
+                snapshot,
+            })
         }
         Task::Check { read_data } => {
             ensure!(runtime.config.backup_enabled, "Backups are not configured");
@@ -845,6 +865,20 @@ pub fn execute(
                 .into(),
             ))
         }
+        Task::AutomaticRetention {
+            plan_id,
+            plans_path,
+            authorization,
+            snapshot,
+        } => automatic_retention::execute(
+            runtime,
+            cancel,
+            plan_id,
+            plans_path,
+            authorization,
+            snapshot,
+            notify.clone(),
+        ),
         Task::RetentionPreview { tag, policy } => Ok(Output::Retention(retention_preview(
             runtime, cancel, tag, policy,
         )?)),
@@ -1778,7 +1812,7 @@ mod tests {
             |_| {},
         )
         .unwrap();
-        let Output::Completed(report) = result else {
+        let Output::BackupCompleted { detail: report, .. } = result else {
             panic!("Expected backup summary");
         };
         assert!(

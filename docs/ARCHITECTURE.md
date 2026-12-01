@@ -448,3 +448,16 @@ Configuration checks establish policy eligibility, not proof of the connected
 server's identity; rclone verifies that identity during connection. The policy
 also applies through supported wrappers. It does not rewrite independently
 managed mount services or replace restic's OpenSSH configuration.
+
+### Automatic plan retention
+
+A persisted successful `BackupCompleted` result may enqueue a distinct
+`AutomaticRetention` task through the shared runtime. The task captures the plan
+identity, successful snapshot and saved authorization, never credentials. Failed
+or unpersisted results and historical jobs cannot trigger it. Copied plans clear
+authorization. `operations/automatic_retention.rs` reloads the saved plan before
+expiration and prune, checks repository/policy identity, recomputes scoped
+previews, protects the successful snapshot and rejects shared plan tags. Explicit
+full-ID expiration precedes optional prune; interrupted maintenance is never
+replayed. Native restic locking remains the external-client boundary. These checks
+are conservative gates, not a transaction spanning concurrent external clients.

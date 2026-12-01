@@ -399,6 +399,46 @@ snapshot decisions. It forgets only the full IDs reviewed, then prunes unreferen
 repository data. A failed forget prevents prune; a failed prune reports that
 snapshot removal already happened. Interrupted deletion is never automatically retried.
 
+### Optional automatic retention (source builds after 0.3.5)
+
+Automatic retention is **off by default**, including for existing plans and plans
+copied to a second destination. In **Edit plan → Automatic retention after
+successful backups**, generate a preview for the keep policy, inspect the counts
+and snapshot IDs, then type `ENABLE AUTOMATIC RETENTION`, choose **Authorize this
+policy**, and **Save plan**. The matching preview must be less than 15 minutes
+old. Saving authorizes future policy decisions; it does not delete anything now.
+Changing the keep policy clears authorization and requires another preview.
+
+Each successful Vaultbox backup for that plan can queue a separate **Automatic
+retention** job after the backup result is safely recorded. This includes manually
+running a plan whose schedule is paused. Failed, partial, cancelled, interrupted,
+and external CLI backups do not trigger cleanup. A missing successful snapshot ID
+also prevents cleanup. A cleanup failure does not turn the saved backup into a
+failed backup: inspect the separate job in Activity.
+
+Before expiration, Vaultbox reloads the saved authorization, computes a fresh
+plan-tag-scoped preview, protects the newly saved snapshot, and refuses snapshots
+shared with another Vaultbox plan tag. It unmounts configured backup browsing and
+checks the preview again before forgetting the selected full snapshot IDs.
+Removed plans, changed repositories, revoked authorization and changed snapshot
+decisions stop queued cleanup. Saving a disable stops future deletion checks; it
+cannot undo a command already running. Cancel an ongoing cleanup in Activity.
+
+**Also reclaim space with prune** is a separate opt-in, off by default. Without
+it, expiration removes recovery points but does not immediately reclaim their
+unreferenced data. With it, prune runs only after successful expiration and a new
+authorization check. Prune reclaims unreferenced data across the repository and
+can take time. Other clients' native restic locks remain respected; Vaultbox does
+not forcibly unlock a repository. External clients can still change a repository
+between checks, so avoid overlapping maintenance from other tools.
+
+Cleanup uses the normal repository credential flow. Unattended runs need an
+accessible supported credential method; a one-operation unlock may require
+another prompt. No cleanup is replayed after a crash, nor inferred from old job
+history. Interrupted maintenance requires review. If the app closes before a
+follow-up can be queued, cleanup is skipped until a later successful plan backup.
+Manual preview-and-confirm maintenance remains available independently.
+
 ## Backup safety
 
 Cleanup requires typing `REWRITE AND PRUNE`. It unmounts the snapshot browser,
@@ -1371,7 +1411,8 @@ and retention settings are retained. The destination keeps its own credentials
 and exclusion file. Matching exclusion rules preserve the same selection;
 different rules require explicit review and approval. No shared exclusion files
 are overwritten. Ordinary plans continue to use their storage's current rules
-on each run. Retention deletion remains manual.
+on each run. Automatic retention authorization is never copied; deletion remains
+manual unless you separately review and authorize it on the new plan.
 
 This creates future backups from local sources, not a copy of existing snapshots.
 Different accounts or repository names do not prove physical independence: choose

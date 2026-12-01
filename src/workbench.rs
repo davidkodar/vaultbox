@@ -2618,6 +2618,7 @@ wait_for_network: true, conditions: Default::default(),
                         interval_hours: 24,
                         enabled: false,
                         next_due: 0,
+                        automatic_retention: None,
                         retention: crate::plans::Retention::default(),
                     };
                     plan.advance(history::now());
@@ -2672,6 +2673,9 @@ wait_for_network: true, conditions: Default::default(),
                 } else { ui.small("No backup for this plan in the retained job history."); }
                 if !same {ui.colored_label(ui.visuals().warn_fg_color,"Provider configuration changed. Review and create a new plan before running this one.");}
                 if !plan.enabled { ui.small("Run now performs one backup. Enable scheduled backups in Edit plan for recurring protection."); }
+                if let Some(authorization) = &plan.automatic_retention {
+                    ui.small(if authorization.prune { "Automatic retention: expire older snapshots and reclaim space after successful plan backups." } else { "Automatic retention: expire older snapshots after successful plan backups; prune remains manual." });
+                }
                 ui.add_space(8.);
                 ui.horizontal_wrapped(|ui|{
                     if ui.add_enabled(same && !self.runtime.blocked() && !pending,egui::Button::new(if self.runtime.condition_wait(&plan.conditions, &plan.config).is_some() { "Run anyway" } else { "Run now" })).on_hover_text("One manual run ignores power and metered preferences; bandwidth limits and drive/restore safeguards still apply").clicked(){self.enqueue(p,plan.task());}
@@ -3437,6 +3441,7 @@ wait_for_network: true, conditions: Default::default(),
                 interval_hours: 24,
                 enabled: false,
                 next_due: 0,
+                automatic_retention: None,
                 retention: crate::plans::Retention::default(),
             };
             match plan_folder_text(&plan.folders) {
@@ -4364,6 +4369,25 @@ fn task_summary(ui: &mut egui::Ui, task: &Task) {
         ui.add_space(6.);
     };
     match task {
+        Task::AutomaticRetention {
+            plan_id,
+            authorization,
+            snapshot,
+            ..
+        } => {
+            row(ui, "Plan", plan_id);
+            row(ui, "Protected backup", snapshot);
+            row(
+                ui,
+                "Prune",
+                if authorization.prune {
+                    "Authorized after expiration"
+                } else {
+                    "Off"
+                },
+            );
+            ui.label("Runs only after a successful backup. Current plan authorization and snapshot scope are checked again before deletion.");
+        }
         Task::CompareSnapshots { before, after } => {
             row(ui, "From snapshot", before);
             row(ui, "To snapshot", after);
@@ -5918,6 +5942,7 @@ mod tests {
                 interval_hours: 24,
                 enabled: true,
                 next_due: 1,
+                automatic_retention: None,
                 retention: Default::default(),
             });
         }
@@ -6801,6 +6826,7 @@ mod tests {
             interval_hours: 24,
             enabled: false,
             next_due: 0,
+            automatic_retention: None,
             retention: Default::default(),
         });
         saved.save(&path).unwrap();
@@ -7220,6 +7246,7 @@ mod tests {
             interval_hours: 24,
             enabled: true,
             next_due: 1,
+            automatic_retention: None,
             retention: Default::default(),
         });
         settle_plan_checks(&mut w);
@@ -7300,6 +7327,7 @@ mod tests {
             interval_hours: 24,
             enabled: true,
             next_due: 1,
+            automatic_retention: None,
             retention: Default::default(),
         });
         settle_plan_checks(&mut w);
@@ -7471,6 +7499,7 @@ mod tests {
             interval_hours: 24,
             enabled: false,
             next_due: 1,
+            automatic_retention: None,
             retention: Default::default(),
         };
         assert!(w.commit_plans(
@@ -7584,6 +7613,7 @@ mod tests {
             interval_hours: 24,
             enabled: false,
             next_due: 1,
+            automatic_retention: None,
             retention: Default::default(),
         };
         let next = crate::plans::Plans {
