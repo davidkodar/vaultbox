@@ -129,14 +129,25 @@ fn open_copy(path: &Path) -> anyhow::Result<String> {
         "Automatic opening is limited to PDF, common images and plain-text files. Scripts, applications and other formats are not launched. Use Download to inspect this file manually."
     );
     file.rewind()?;
-    async_io::block_on(async {
+    let response = async_io::block_on(async {
         ashpd::desktop::open_uri::OpenFileRequest::default()
             .writeable(true)
             .send_file(&file)
             .await?
             .response()
-    }).context("The desktop portal could not open this copy. Check the portal service or use Download to save a normal copy")?;
-    Ok("Asked your desktop to open the copy. Edits are local only; save important changes elsewhere before deleting it.".into())
+    });
+    opening_result(response)
+}
+fn opening_result(response: Result<(), ashpd::Error>) -> anyhow::Result<String> {
+    match response {
+        Err(ashpd::Error::Response(ashpd::desktop::ResponseError::Cancelled)) => {
+            Ok("Opening cancelled. Your temporary copy is still available.".into())
+        }
+        result => {
+            result.context("The desktop portal could not open this copy. Check the portal service or use Download to save a normal copy")?;
+            Ok("Asked your desktop to open the copy. Edits are local only; save important changes elsewhere before deleting it.".into())
+        }
+    }
 }
 fn delete_copy(path: &Path) -> anyhow::Result<String> {
     validate_path(path)?;
@@ -271,6 +282,23 @@ impl Workbench {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancelling_the_desktop_chooser_is_not_a_storage_failure() {
+        let cancelled = ashpd::Error::Response(ashpd::desktop::ResponseError::Cancelled);
+        assert!(
+            opening_result(Err(cancelled))
+                .unwrap()
+                .contains("cancelled")
+        );
+        let failed = ashpd::Error::Response(ashpd::desktop::ResponseError::Other);
+        assert!(opening_result(Err(failed)).is_err());
+        assert!(
+            opening_result(Ok(()))
+                .unwrap()
+                .contains("Asked your desktop")
+        );
+    }
 
     #[test]
     fn opening_requires_matching_allowed_extension_mime_and_content() {
