@@ -97,11 +97,11 @@ be private, user-owned and not a symlink. Socket access is not protection agains
 malware running as your user or root. Status includes private filenames; treat it
 like Activity output when sharing.
 
-The foreground command does not install a service. Source builds after 0.3.5 also
+The foreground command does not install a service. Version 0.3.6 and later also
 provide the opt-in service below. Lingering alone is not proof that a plan can run
 after logout, and no backup runs while the computer is powered off.
 
-## Optional background service (source builds after 0.3.5)
+## Optional background service (since 0.3.6)
 
 Open **Settings → Background → Advanced background service**. Readiness checks run
 off the GUI thread and inspect saved plans, supported credentials, source folders,
@@ -155,7 +155,11 @@ interrupted work without review. If the service fails, inspect
 `systemctl --user status vaultbox-worker.service` and start it after resolving the
 problem. An already-open desktop causes a safe ownership-conflict failure.
 
-**After logout remains unverified.** Even `Linger=yes` does not prove that the
+**Check your own session dependencies.** Graphical logout/login and reboot were
+tested on Arch Linux with XFCE, LightDM and GNOME Keyring: the user service stopped
+without lingering, and a password-file plan ran with lingering enabled. Completed
+backups were not replayed after restart, and restored test data was verified.
+Other desktops and credential arrangements may differ. Even `Linger=yes` does not prove that the
 password file, home directory, SSH agent, NAS/USB mounts or network survives logout.
 Vaultbox does not enable lingering, weaken SSH checks, or claim a backup was made
 when a prerequisite is missing. Prefer the normal tray workflow unless you need
@@ -165,8 +169,8 @@ and [service lifecycle documentation](https://www.freedesktop.org/software/syste
 
 ### Plans with backup scripts
 
-Source builds also enforce local hook approval before admitting scheduled plans.
+Version 0.3.6 and later also enforce local hook approval before admitting scheduled plans.
 Scripts are never trusted because a plan was loaded or copied. Review and authorize
 scripts in the native plan editor (or with `vaultbox hooks review/trust`) before
 using the worker. They run with the same restricted environment and failure rules
-as desktop backups; see [Trusted backup scripts](USER_GUIDE.md#trusted-backup-scripts-source-builds-after-035).
+as desktop backups; see [Trusted backup scripts](USER_GUIDE.md#trusted-backup-scripts-since-036).

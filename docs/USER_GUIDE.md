@@ -399,7 +399,7 @@ snapshot decisions. It forgets only the full IDs reviewed, then prunes unreferen
 repository data. A failed forget prevents prune; a failed prune reports that
 snapshot removal already happened. Interrupted deletion is never automatically retried.
 
-### Optional automatic retention (source builds after 0.3.5)
+### Optional automatic retention (since 0.3.6)
 
 Automatic retention is **off by default**, including for existing plans and plans
 copied to a second destination. In **Edit plan → Automatic retention after
@@ -1400,7 +1400,7 @@ creates a new private folder containing `SUPPORT.txt`; nothing is uploaded. Shar
 it only where you choose, and describe the problem separately without pasting
 passwords, tokens or personal paths.
 
-### Add a second backup destination (source builds)
+### Add a second backup destination (since 0.3.6)
 
 In **Backups → Plans → More → Add a second backup destination…**, choose
 another configured backup storage. The guide reviews the repository, its unlock
@@ -1421,7 +1421,7 @@ This creates future backups from local sources, not a copy of existing snapshots
 Different accounts or repository names do not prove physical independence: choose
 a separate device or location when building an independent backup copy.
 
-### Open a temporary cloud-file copy (source builds)
+### Open a temporary cloud-file copy (since 0.3.6)
 
 Select a file in **Files → Open temporary copy…**, review it, and choose
 **Download temporary copy**. This uses the regular download queue, progress and
@@ -1444,7 +1444,7 @@ system may clear temporary files. Expired history can leave unlisted copies;
 the dialog shows their private parent directory for manual cleanup when idle.
 The Flatpak uses its own temporary directory and the desktop portal.
 
-### Command palette (source builds)
+### Command palette (since 0.3.6)
 
 Press **Ctrl+K**, or click **Search commands…** in the sidebar, to search pages,
 storage accounts, settings and common backup actions. Type part of a name or
@@ -1457,7 +1457,7 @@ dialog. Unsaved preferences still require a decision when leaving Settings.
 **Back up now…** opens the normal source review; **Check my backup…** opens the
 restore-test guide. Neither shortcut bypasses confirmation or credential checks.
 
-### Storage capacity breakdown (source builds)
+### Storage capacity breakdown (since 0.3.6)
 
 Overview shows a labeled bar for reported **Used** and **Available** space.
 A striped **Not classified** segment represents the remainder of the reported
@@ -1471,7 +1471,7 @@ or binary display settings; hover for exact byte counts. It does not infer a
 split between Vaultbox backups and other files from snapshot restore sizes.
 
 
-## Trusted backup scripts (source builds after 0.3.5)
+## Trusted backup scripts (since 0.3.6)
 
 Native installations offer **Edit plan → Advanced: trusted backup scripts**.
 Hooks are off by default. Saving a plan with hooks upgrades the plan file to format

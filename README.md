@@ -328,37 +328,25 @@ rclone security-version diagnostics and scheduled dependency advisory checks.
 See [Security](SECURITY.md) for the precise limits and the
 [provider support matrix](docs/PROVIDER_SUPPORT.md) for tested workflows and remaining gaps.
 
-## What changed in 0.3.5
+## What changed in 0.3.6
 
-Version **0.3.5** improves selected-symlink backup safety, imported SFTP host
-verification, background source checks, and durable job-history handling.
-Available in the native packages and signed Flatpak preview.
-[Read the release notes](https://github.com/davidkodar/vaultbox/releases/tag/v0.3.5).
+Version **0.3.6** adds reviewed multi-file and folder uploads, native Wayland
+file drops with a highlighted drop area, private temporary file copies, and a
+Ctrl+K command palette. Backup plans can guide you through a second destination,
+opt into reviewed automatic retention, and run explicitly trusted backup scripts.
 
-> **Source builds only — not included in 0.3.5:** optional automatic update checks
-> under Settings → Notifications check on startup and every 24 hours while running.
-> Off by default; downloads and installation remain explicit.
-> Multi-file and folder uploads are also available in source builds: select multiple
-> items or drop them into Files, review the destination, then follow individual
-> progress and cancellation in Activity. Existing destination names are protected.
-> Plans also offer a guided second backup destination, with exclusion review,
-> separate credentials and snapshot tags, and scheduling initially paused.
-> Files can download private temporary copies for opening supported documents,
-> images and text through the desktop portal, with explicit cleanup controls.
-> A Ctrl+K command palette searches pages, storage accounts, settings and reviewed
-> backup actions. The capacity bar distinguishes reported usage, available space,
-> and unclassified space without guessing backup sizes.
-> Plans can opt into automatic retention after successful backups, with a reviewed
-> policy, protected new snapshot, separate Activity job and optional space reclamation.
-> Existing and copied plans leave this off.
-> Settings → Background also offers an opt-in user service with per-plan readiness
-> checks for supported local/SFTP backups. Its monitor can close without stopping
-> the worker; after-logout availability remains unverified. See the
-> [worker guide](docs/HEADLESS_WORKER.md) before enabling it.
-> Advanced plans can also run explicitly trusted local shell scripts before backup
-> and after success, with content-bound local approval, time limits, restricted
-> environments and clear failure outcomes. Hooks are off by default and are not
-> copied to a second destination.
+Optional update checks and a clearer storage-capacity bar improve everyday use.
+The native app also offers an opt-in background worker with per-plan readiness
+checks. Automatic retention now runs correctly in that worker, and the Arch
+package includes the X11 keyboard library needed on minimal desktops.
+
+Desktop logout/login and reboot were tested in a disposable Arch/XFCE VM with
+GNOME Keyring, including duplicate-run prevention and verified restores. This
+does not guarantee identical wallet behavior on every desktop. Read the
+[worker guide](docs/HEADLESS_WORKER.md) before enabling unattended backups.
+Flatpak retains its documented host-integration limits.
+
+[Read the release notes](https://github.com/davidkodar/vaultbox/releases/tag/v0.3.6).
 
 ## Documentation
 
