@@ -44,6 +44,7 @@ pub(super) struct State {
     link_review: Option<String>,
     automatic_confirmation: String,
     automatic_prune: bool,
+    hooks: super::hook_editor::Panel,
 }
 impl State {
     pub(super) fn begin(&mut self, plan: crate::plans::Plan, creating: bool, folders: String) {
@@ -66,6 +67,7 @@ impl State {
         self.link_review = None;
         self.automatic_confirmation.clear();
         self.automatic_prune = false;
+        self.hooks = Default::default();
     }
     fn confirm_links(
         &mut self,
@@ -272,10 +274,11 @@ impl Workbench {
                 ui.label("Retention policy — preview and review are required before deleting snapshots");
                 ui.horizontal_wrapped(|ui|{for (label,value) in [("Latest",&mut plan.retention.last),("Daily",&mut plan.retention.daily),("Weekly",&mut plan.retention.weekly),("Monthly",&mut plan.retention.monthly)]{ui.label(label);ui.add(egui::DragValue::new(value).range(0..=10000));}});
                 self.automatic_retention_editor(ui, &mut plan);
+                self.plan_editor.hooks.show(ui, &mut plan);
                 ui.small("Changing folders preserves this plan's snapshot tag. Retention previews include its earlier backups. Already queued jobs keep their original settings.");
                 if ui.add_enabled(self.plan_editor.source_capture.is_none(), egui::Button::new("Save plan")).clicked(){
                     plan.folders=self.plan_editor.folders.split('\n').filter(|s|!s.is_empty()).map(PathBuf::from).collect();
-                    match plan_folder_text(&plan.folders).and_then(|_|plan.validate()){Err(e)=>self.error=Some(e.to_string()),Ok(())=>{
+                    match plan_folder_text(&plan.folders).and_then(|_|plan.validate()).and_then(|_|self.plan_editor.hooks.ensure_authorized(&plan)){Err(e)=>self.error=Some(e.to_string()),Ok(())=>{
                         let mut next=self.plans.clone();
                         if let Some(old)=next.items.iter_mut().find(|p|p.id==plan.id){
                             if plan.interval_hours!=old.interval_hours || (plan.enabled && !old.enabled){plan.advance(history::now());}
@@ -321,6 +324,7 @@ mod tests {
             enabled: false,
             next_due: 0,
             automatic_retention: None,
+            hooks: Default::default(),
             retention: Default::default(),
             computer: None,
             wait_for_network: true,

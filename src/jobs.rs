@@ -99,6 +99,8 @@ pub enum Task {
     },
     Backup {
         #[serde(default)]
+        hooks: crate::backup_hooks::Hooks,
+        #[serde(default)]
         computer: Option<Box<crate::computer_recovery::Recipe>>,
         /// Explicit extra exclusions reviewed for this one-off backup.
         #[serde(default)]
@@ -303,6 +305,9 @@ impl Task {
             }
             Self::Mkdir { .. } => {
                 "Refresh the parent folder to check whether the directory was created before trying again."
+            }
+            Self::Backup { hooks, .. } if hooks.enabled() => {
+                "Refresh saved backups first: a snapshot may already have been saved. Trusted scripts may have run partially; inspect their outputs and side effects before retrying. The after-success script is not guaranteed to have run. Nothing is replayed automatically. Do not remove repository locks while another client may be active."
             }
             Self::Backup { .. } => {
                 "Refresh saved backups first: the last run may have saved a snapshot before Vaultbox stopped. If needed, review a new backup using the same folders. Restic can reuse indexed data already uploaded, but may rescan files and re-upload recent data. A saved, completed snapshot is the recovery point. Do not remove repository locks while another client may be active."
@@ -838,6 +843,7 @@ mod tests {
             provider_name: "Fixture".into(),
             config: Config::defaults(d.path()),
             task: Task::Backup {
+                hooks: Default::default(),
                 computer: None,
                 extra_excludes: Vec::new(),
                 expected_excludes: None,
@@ -903,6 +909,7 @@ mod tests {
                 is_dir: false,
             },
             Task::Backup {
+                hooks: Default::default(),
                 computer: None,
                 extra_excludes: Vec::new(),
                 expected_excludes: None,

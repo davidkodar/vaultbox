@@ -990,6 +990,7 @@ fn adopt_live_backup(root: &Path) -> Harness {
     assert!(runtime.enqueue_fixture(
         &profile,
         crate::jobs::Task::Backup {
+            hooks: Default::default(),
             computer: None,
             extra_excludes: vec![],
             expected_excludes: None,

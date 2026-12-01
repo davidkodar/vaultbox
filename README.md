@@ -355,6 +355,10 @@ Available in the native packages and signed Flatpak preview.
 > checks for supported local/SFTP backups. Its monitor can close without stopping
 > the worker; after-logout availability remains unverified. See the
 > [worker guide](docs/HEADLESS_WORKER.md) before enabling it.
+> Advanced plans can also run explicitly trusted local shell scripts before backup
+> and after success, with content-bound local approval, time limits, restricted
+> environments and clear failure outcomes. Hooks are off by default and are not
+> copied to a second destination.
 
 ## Documentation
 

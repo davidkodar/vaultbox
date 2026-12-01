@@ -61,6 +61,12 @@ fn supported(config: &Config) -> Result<()> {
 }
 pub(crate) fn eligibility(plan: &Plan) -> Result<()> {
     supported(&plan.config)?;
+    if plan.hooks.enabled() {
+        ensure!(
+            crate::backup_hooks::review(&crate::backup_hooks::Request::from_plan(plan))?.trusted,
+            "Backup scripts require local authorization in Edit plan"
+        );
+    }
     password(&plan.config).map(|_| ())
 }
 

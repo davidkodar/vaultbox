@@ -1652,6 +1652,7 @@ mod tests {
             config: vaultbox::Config::defaults(root.path()),
         };
         let task = Task::Backup {
+            hooks: Default::default(),
             folders: vec![root.path().into()],
             computer: None,
             tag: None,
@@ -2191,6 +2192,7 @@ mod tests {
             enabled: true,
             next_due: 1,
             automatic_retention: None,
+            hooks: Default::default(),
             retention: Default::default(),
         });
         plans.save(&plans_path).unwrap();
@@ -2661,6 +2663,7 @@ mod tests {
         runtime.enqueue_fixture(
             &profile,
             Task::Backup {
+                hooks: Default::default(),
                 computer: None,
                 extra_excludes: Vec::new(),
                 expected_excludes: None,
@@ -2704,6 +2707,7 @@ mod tests {
         runtime.enqueue_fixture(
             &profile,
             Task::Backup {
+                hooks: Default::default(),
                 computer: None,
                 extra_excludes: Vec::new(),
                 expected_excludes: None,
@@ -2797,6 +2801,7 @@ mod tests {
         assert!(runtime.enqueue_fixture(
             &profile,
             Task::Backup {
+                hooks: Default::default(),
                 computer: None,
                 extra_excludes: Vec::new(),
                 expected_excludes: None,

@@ -5,6 +5,7 @@ use std::path::PathBuf;
 #[derive(Clone, PartialEq)]
 struct Request {
     id: String,
+    hooks: Option<crate::backup_hooks::Request>,
     recipe: Option<Recipe>,
     folders: Vec<PathBuf>,
     excludes: PathBuf,
@@ -15,6 +16,10 @@ impl From<&Plan> for Request {
     fn from(plan: &Plan) -> Self {
         Self {
             id: plan.id.clone(),
+            hooks: plan
+                .hooks
+                .enabled()
+                .then(|| crate::backup_hooks::Request::from_plan(plan)),
             recipe: plan.computer.clone(),
             folders: plan.folders.clone(),
             excludes: plan.config.excludes.clone(),
@@ -52,12 +57,21 @@ impl Default for Monitor {
                         .password_file
                         .as_ref()
                         .is_some_and(|p| p.is_file()),
-                    sources: match &request.recipe {
-                        Some(recipe) => recipe.review(&request.folders, &request.excludes),
-                        None => {
-                            vaultbox::backup_sources::validate(&request.folders, &request.excludes)
+                    sources: (|| -> anyhow::Result<()> {
+                        if let Some(hooks) = &request.hooks {
+                            anyhow::ensure!(
+                                crate::backup_hooks::review(hooks)?.trusted,
+                                "Backup scripts require local authorization in Edit plan"
+                            );
                         }
-                    }
+                        match &request.recipe {
+                            Some(recipe) => recipe.review(&request.folders, &request.excludes),
+                            None => vaultbox::backup_sources::validate(
+                                &request.folders,
+                                &request.excludes,
+                            ),
+                        }
+                    })()
                     .map_err(|error| format!("{error:#}")),
                 },
                 conflicts,
@@ -125,6 +139,7 @@ mod tests {
             interval_hours: 24,
             next_due: 1,
             automatic_retention: None,
+            hooks: Default::default(),
             retention: Default::default(),
         };
         let mut disabled = make_plan("disabled");
@@ -204,6 +219,7 @@ mod tests {
             enabled: true,
             next_due: 1,
             automatic_retention: None,
+            hooks: Default::default(),
             retention: Default::default(),
             computer: Some(Recipe {
                 home: std::env::var_os("HOME").unwrap().into(),

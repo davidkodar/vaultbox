@@ -3155,6 +3155,7 @@ impl Gui {
                     if self.workbench.enqueue(
                         &wizard.profile,
                         crate::jobs::Task::Backup {
+                            hooks: Default::default(),
                             computer: None,
                             extra_excludes,
                             expected_excludes: Some(expected_excludes),
@@ -3186,6 +3187,7 @@ impl Gui {
                     if self.workbench.enqueue(
                         &profile,
                         crate::jobs::Task::Backup {
+                            hooks: Default::default(),
                             computer: None,
                             extra_excludes: Vec::new(),
                             expected_excludes: Some(self.original.clone()),
@@ -4619,6 +4621,7 @@ mod tests {
             enabled: false,
             next_due: 0,
             automatic_retention: None,
+            hooks: Default::default(),
             retention: Default::default(),
         });
         plans.save(&path).unwrap();

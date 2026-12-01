@@ -96,11 +96,13 @@ mod tests {
             enabled: true,
             next_due: 200_000,
             automatic_retention: None,
+            hooks: Default::default(),
             retention: Default::default(),
         };
         assert!(runtime.enqueue_source(
             &profile,
             Task::Backup {
+                hooks: Default::default(),
                 computer: None,
                 extra_excludes: Vec::new(),
                 expected_excludes: None,
@@ -146,6 +148,7 @@ mod tests {
         assert!(overdue(&plan, &[], 200_000));
         // A manual backup without this plan's tag cannot silently satisfy its coverage.
         runtime.fixture().jobs[0].task = Task::Backup {
+            hooks: Default::default(),
             computer: None,
             extra_excludes: Vec::new(),
             expected_excludes: None,

@@ -588,6 +588,7 @@ mod tests {
             enabled: true,
             next_due: 1,
             automatic_retention: None,
+            hooks: Default::default(),
             retention: Default::default(),
         };
         let credentials = crate::credentials::Credentials::new(root.join("credentials.json"));

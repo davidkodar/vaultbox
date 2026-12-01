@@ -1466,3 +1466,75 @@ Low-space colors use reported available space. Cached values remain explicitly
 marked as last known, without a current-health color. The bar respects decimal
 or binary display settings; hover for exact byte counts. It does not infer a
 split between Vaultbox backups and other files from snapshot restore sizes.
+
+
+## Trusted backup scripts (source builds after 0.3.5)
+
+Native installations offer **Edit plan → Advanced: trusted backup scripts**.
+Hooks are off by default. Saving a plan with hooks upgrades the plan file to format
+version 2: older builds refuse it instead of silently ignoring scripts. Before a
+downgrade, clear hooks from every plan and save using a build that supports them.
+Choose an absolute path for an optional **before-backup**
+shell script and/or an **after-success** shell script, plus a time limit per script
+(default 60 seconds, maximum one hour). Selected source folders must already exist;
+a before script can prepare application exports inside those folders. Vaultbox does
+not itself guarantee database or application consistency.
+
+Read the scripts and the programs they invoke first. Choose **Review local script
+authorization**, inspect the paths and fingerprint, type `TRUST BACKUP SCRIPTS`,
+then authorize and **Save plan**. The fingerprint covers the plan tag, provider
+configuration, hook settings and both script contents. Changed scripts/settings
+require a fresh approval. Trust receipts live separately under
+`$XDG_STATE_HOME/vaultbox/hook-trust` (normally `~/.local/state/vaultbox/hook-trust`),
+not in plan JSON. Loading a plan does not create approval; copied destination plans
+clear hooks. Treat those receipts as local executable trust, not portable settings:
+do not import or restore them from another computer. Review scripts again instead.
+To stop future hooks, clear both paths and save the plan. Already queued jobs retain
+their original settings; cancel those jobs too if their scripts must not run.
+
+| Event | Result |
+| --- | --- |
+| Missing local approval or changed script | Schedule needs attention; execution refuses the hook and backup |
+| Before script fails, times out or is cancelled | Backup does not start; after script does not run |
+| Backup fails, is partial or is cancelled | After script does not run; automatic retention does not run |
+| Backup succeeds, after script succeeds | Job succeeds; separately authorized retention can follow |
+| Backup succeeds, after script fails | Job fails **after saving the backup**; details identify the saved snapshot, and automatic retention does not run |
+| Crash, shutdown or power loss | No guaranteed cleanup and no automatic replay; inspect interrupted work before retrying |
+
+Scripts run as your user, **not inside a sandbox**. They can read or change your
+files and can access credentials available to your user. Approval of the entry
+script does not secure programs or additional files that it calls or sources.
+Keep scripts simple, idempotent and under your control; do not daemonize helpers or
+rely on an after hook to restore critical system state after every failure.
+
+The selected script must be a regular, non-symlink UTF-8 shell script, owned by you,
+not writable by group/others, and at most 64 KiB. Executable permission is not
+required: Vaultbox runs a private pinned copy using `/bin/sh`, with HOME as its
+working directory. Use absolute paths; the temporary script path is not the original
+script directory. Other interpreters can be invoked explicitly by a trusted wrapper,
+but their code and dependencies are your responsibility.
+
+The child gets a restricted environment: HOME, a fixed `/usr/bin:/bin` PATH,
+`LANG=C.UTF-8`, and `VAULTBOX_HOOK_PHASE=before` or `after`, along with the launcher's
+constant HTTPS-downgrade guard and shell-generated variables. Vaultbox does not
+pass its backup passwords, cloud keys, SSH agent socket or inherited session
+environment to scripts. This does not prevent trusted user-level code from reading
+credentials on disk. Avoid embedding secrets in scripts.
+
+Activity shows the hook phase, timeout/failure and backup result. Script output is
+not streamed or retained, because it may contain private database or credential
+information. If needed, make the script write its own carefully protected log.
+Timeout/cancellation uses the normal process-group shutdown mechanism with a grace
+period; detached helpers and power loss cannot be made into guaranteed cleanup.
+Source/destination identity checks still apply to the backup and monitored hooks.
+
+Advanced CLI approval uses the same local checks:
+
+```sh
+vaultbox hooks review PLAN_ID
+vaultbox hooks trust PLAN_ID FINGERPRINT_FROM_REVIEW
+```
+
+Read the configured scripts before using `trust`. These commands do not execute
+hooks or start backups. Headless workers require the same local approvals and keep
+unapproved plans waiting. This feature is unavailable in the Flatpak preview.

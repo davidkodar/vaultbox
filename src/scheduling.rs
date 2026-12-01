@@ -61,7 +61,7 @@ impl Readiness {
                 "Checking selected backup folders and exclusions in the background. No backup has started."
             }
             Self::SourceAttention => {
-                "Needs attention: review the selected folders and exclusions in this backup plan. Missing folders are still selected; no backup has started."
+                "Needs attention: review selected folders, exclusions and script authorization in this backup plan. Missing folders are still selected; no backup has started."
             }
             Self::Offline => crate::network_status::WAITING,
             Self::DestinationNetwork => crate::local_backup::WAITING_NETWORK,
@@ -324,6 +324,7 @@ mod tests {
             enabled: true,
             next_due: 1,
             automatic_retention: None,
+            hooks: Default::default(),
             retention: Default::default(),
         });
         let mut runtime = Runtime::new(root.join("jobs.json"));
@@ -937,6 +938,7 @@ mod tests {
         jobs.enqueue_source(
             &profile,
             Task::Backup {
+                hooks: Default::default(),
                 computer: None,
                 extra_excludes: Vec::new(),
                 expected_excludes: None,

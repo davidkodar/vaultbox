@@ -720,6 +720,7 @@ pub fn execute(
 
         Task::Backup {
             folders,
+            hooks,
             computer,
             tag,
             source_mounts,
@@ -731,6 +732,44 @@ pub fn execute(
             if let Some(guards) = source_mounts {
                 crate::source_mounts::coverage(guards, folders)?;
                 crate::source_mounts::verify(guards, cancel)?;
+            }
+            runtime.config.backup(folders)?;
+            if let Some(recipe) = computer {
+                recipe.review(folders, &runtime.config.excludes)?;
+            }
+            if let Some(expected) = expected_excludes {
+                ensure!(
+                    fs::read_to_string(&runtime.config.excludes)? == *expected,
+                    "Backup exclusions changed after review. Review them before running hooks or backing up"
+                );
+            }
+            let mut watched = source_mounts.clone().unwrap_or_default();
+            if let Some(guard) = computer
+                .as_ref()
+                .and_then(|recipe| recipe.kit_guard.as_ref())
+            {
+                watched.push(guard.clone());
+            }
+            watched.extend(runtime.config.destination_drive.clone());
+
+            let prepared_hooks = if hooks.enabled() {
+                Some(crate::backup_hooks::Prepared::new(
+                    &crate::backup_hooks::Request {
+                        tag: tag.clone().context("Hooks require a saved plan")?,
+                        config: runtime.config.clone(),
+                        hooks: hooks.clone(),
+                    },
+                )?)
+            } else {
+                None
+            };
+            if let Some(hooks) = &prepared_hooks {
+                notify(Update::Progress(Progress {
+                    phase: Some("Running before-backup hook".into()),
+                    ..Default::default()
+                }));
+                crate::source_mounts::during_backup(&watched, cancel, || hooks.run(true, cancel))
+                    .context("Before-backup hook failed; no backup was started")?;
             }
             let mut actual_folders = folders.clone();
             let mut actual_excludes = extra_excludes.clone();
@@ -796,15 +835,7 @@ pub fn execute(
             cmd.env("RESTIC_PROGRESS_FPS", "1");
             let summary = Arc::new(std::sync::Mutex::new(None));
             let captured = summary.clone();
-            let notify = notify.clone();
-            let mut watched = source_mounts.clone().unwrap_or_default();
-            if let Some(guard) = computer
-                .as_ref()
-                .and_then(|recipe| recipe.kit_guard.as_ref())
-            {
-                watched.push(guard.clone());
-            }
-            watched.extend(runtime.config.destination_drive.clone());
+            let backup_notify = notify.clone();
             if watched
                 .iter()
                 .any(|guard| matches!(guard.fstype.as_str(), "cifs" | "smb3"))
@@ -828,9 +859,9 @@ pub fn execute(
                             });
                         *captured.lock().unwrap() = Some((report, snapshot));
                     } else if let Some(p) = progress(&line) {
-                        notify(Update::Progress(p));
+                        backup_notify(Update::Progress(p));
                     } else {
-                        notify(Update::Log(line));
+                        backup_notify(Update::Log(line));
                     }
                 })
             })?;
@@ -843,6 +874,13 @@ pub fn execute(
             } else {
                 report
             };
+            if let Some(hooks) = &prepared_hooks {
+                notify(Update::Progress(Progress {
+                    phase: Some("Running after-backup hook".into()),
+                    ..Default::default()
+                }));
+                crate::source_mounts::during_backup(&watched, cancel, || hooks.run(false, cancel)).with_context(|| format!("Backup was saved, but the after-backup hook failed. Automatic retention was not started. {report}"))?;
+            }
             Ok(Output::BackupCompleted {
                 detail: report,
                 snapshot,
@@ -1228,6 +1266,7 @@ mod tests {
         fs::write(&config.excludes, "").unwrap();
         config.repository = temp.path().join("absent repository").display().to_string();
         let task = Task::Backup {
+            hooks: Default::default(),
             folders: vec![selected],
             computer: None,
             tag: None,
@@ -1398,6 +1437,7 @@ mod tests {
         };
         let error = execute(
             &Task::Backup {
+                hooks: Default::default(),
                 computer: None,
                 folders: vec![temp.path().into()],
                 extra_excludes: vec![],
@@ -1638,6 +1678,7 @@ mod tests {
             fs::write(&file, content).unwrap();
             execute(
                 &Task::Backup {
+                    hooks: Default::default(),
                     computer: None,
                     extra_excludes: vec![source.join(".cache").display().to_string()],
                     expected_excludes: None,
@@ -1798,6 +1839,7 @@ mod tests {
         .unwrap();
         let result = execute(
             &Task::Backup {
+                hooks: Default::default(),
                 computer: None,
                 extra_excludes: Vec::new(),
                 expected_excludes: None,
@@ -1945,6 +1987,7 @@ mod tests {
 
         fs::create_dir_all(&config.backup_mount).unwrap();
         let backup = Task::Backup {
+            hooks: Default::default(),
             computer: None,
             extra_excludes: Vec::new(),
             expected_excludes: None,

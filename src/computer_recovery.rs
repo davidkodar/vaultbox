@@ -603,7 +603,8 @@ impl Wizard {
                             let mut kit_guard = inventory.source_mounts.as_ref().and_then(|guards| guards.last()).cloned();
                             if let Some(guard) = &mut kit_guard { guard.folder = kit_root.clone(); }
                             let source_mounts = inventory.source_mounts.map(|mut guards| { guards.pop(); guards });
-                            let plan = crate::plans::Plan { id: crate::jobs::id(), name: "Computer setup".into(), provider_id: self.profile.id.clone(), config: self.profile.config.clone(), folders: inventory.sources, source_mounts, computer: Some(Recipe { home: inventory.original_home, kit_root, kit_guard, extra_excludes: inventory.extra_excludes, expected_excludes: inventory.configured_excludes, include_shell: inventory.shell_configuration }), wait_for_network: true, conditions: Default::default(), interval_hours: 24, enabled: false, next_due: crate::history::now() + 86400, automatic_retention: None, retention: Default::default() };
+                            let plan = crate::plans::Plan { id: crate::jobs::id(), name: "Computer setup".into(), provider_id: self.profile.id.clone(), config: self.profile.config.clone(), folders: inventory.sources, source_mounts, computer: Some(Recipe { home: inventory.original_home, kit_root, kit_guard, extra_excludes: inventory.extra_excludes, expected_excludes: inventory.configured_excludes, include_shell: inventory.shell_configuration }), wait_for_network: true, conditions: Default::default(), interval_hours: 24, enabled: false, next_due: crate::history::now() + 86400, automatic_retention: None,
+            hooks: Default::default(), retention: Default::default() };
                             plan.validate()?; Ok(plan)
                         })();
                         match planned { Ok(plan) => result = Some(Outcome::Schedule(Box::new(plan))), Err(e) => self.error = Some(format!("{e:#}")) }
@@ -719,6 +720,7 @@ mod tests {
         .unwrap();
         let result = crate::operations::execute(
             &crate::jobs::Task::Backup {
+                hooks: Default::default(),
                 computer: Some(Box::new(recipe.clone())),
                 folders: sources.clone(),
                 tag: Some("vaultbox-plan-fixture".into()),

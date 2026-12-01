@@ -66,6 +66,8 @@ pub fn wait_for_network_default() -> bool {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Plan {
     #[serde(default)]
+    pub hooks: crate::backup_hooks::Hooks,
+    #[serde(default)]
     pub automatic_retention: Option<AutomaticRetention>,
     #[serde(default)]
     pub computer: Option<crate::computer_recovery::Recipe>,
@@ -99,6 +101,7 @@ impl Plan {
     }
     pub fn task(&self) -> crate::jobs::Task {
         crate::jobs::Task::Backup {
+            hooks: self.hooks.clone(),
             computer: self.computer.clone().map(Box::new),
             folders: self.folders.clone(),
             tag: Some(self.tag()),
@@ -146,6 +149,7 @@ impl Plan {
                 "Retention policy changed; preview and authorize automatic retention again"
             );
         }
+        self.hooks.validate()?;
         self.retention.validate()?;
         Ok(())
     }
@@ -179,7 +183,10 @@ impl Plans {
         );
         let mut result: Self = serde_json::from_str(&text)
             .context("Backup plans are damaged; the file has not been replaced")?;
-        ensure!(result.version == 1, "Unsupported backup-plan version");
+        ensure!(
+            matches!(result.version, 1 | 2),
+            "Unsupported backup-plan version"
+        );
         let mut ids = std::collections::HashSet::new();
         for p in &result.items {
             p.validate()?;
@@ -213,7 +220,14 @@ impl Plans {
             read_current()? == self.revision,
             "Backup plans changed outside Vaultbox. Reload plans before saving; the external file was not overwritten"
         );
-        let mut encoded = serde_json::to_string_pretty(self)?;
+        // Old builds must refuse plans requiring preparation scripts, not ignore them.
+        let mut snapshot = self.clone();
+        snapshot.version = if self.items.iter().any(|plan| plan.hooks.enabled()) {
+            2
+        } else {
+            1
+        };
+        let mut encoded = serde_json::to_string_pretty(&snapshot)?;
         encoded.push('\n');
         let mut temp = tempfile::NamedTempFile::new_in(parent)?;
         temp.as_file()
@@ -226,6 +240,7 @@ impl Plans {
         );
         temp.persist(path)?;
         fs::File::open(parent)?.sync_all()?;
+        self.version = snapshot.version;
         self.revision = Some(encoded);
         Ok(())
     }
@@ -240,6 +255,7 @@ mod tests {
         let legacy: Plan = serde_json::from_value(value.clone()).unwrap();
         assert!(legacy.source_mounts.is_none());
         assert!(legacy.automatic_retention.is_none());
+        assert!(!legacy.hooks.enabled());
         assert!(legacy.wait_for_network);
         legacy.validate().unwrap();
         value["source_mounts"] = serde_json::json!([{ "folder":d.path(), "target":d.path(), "uuid":"fixture", "fstype":"ext4", "fsroot":"/" }]);
@@ -251,6 +267,24 @@ mod tests {
         roundtrip.folders.push(d.path().join("other"));
         assert!(roundtrip.validate().is_err());
     }
+    #[test]
+    fn hook_plans_use_version_two_so_older_builds_cannot_ignore_preparation() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("plans.json");
+        let plan: Plan = serde_json::from_value(serde_json::json!({"id":"fixture", "name":"Daily", "provider_id":"fixture", "config": Config::defaults(d.path()), "folders":[d.path()], "interval_hours":24, "enabled":false, "next_due":0, "retention": Retention::default(), "hooks":{"before":"/tmp/reviewed-script.sh","after":null,"timeout_seconds":60}})).unwrap();
+        let mut plans = Plans::load(&path).unwrap();
+        plans.items.push(plan);
+        plans.save(&path).unwrap();
+        assert_eq!(plans.version, 2);
+        let encoded: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(encoded["version"], 2);
+        let mut loaded = Plans::load(&path).unwrap();
+        assert!(loaded.items[0].hooks.enabled());
+        loaded.items[0].hooks = Default::default();
+        loaded.save(&path).unwrap();
+        assert_eq!(Plans::load(&path).unwrap().version, 1);
+    }
+
     #[test]
     fn detects_external_edits_and_creation_before_save() {
         let d = tempfile::tempdir().unwrap();
@@ -287,6 +321,7 @@ mod tests {
             enabled: false,
             next_due: 0,
             automatic_retention: None,
+            hooks: Default::default(),
             retention: Retention::default(),
         };
         let mut legacy = serde_json::to_value(&p).unwrap();

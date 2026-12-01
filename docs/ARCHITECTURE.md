@@ -471,3 +471,26 @@ never starts another execution owner and never exports secrets or enables linger
 `worker run --supervised` refuses desktop promotion and keeps the existing private
 monitor protocol available; the single journal/execution owner and native restic
 locks are unchanged. Service lifecycle and limits are documented in the worker guide.
+
+### Locally trusted backup hooks
+
+`backup_hooks.rs` separates hook configuration from local approval receipts.
+Versioned fingerprints bind the plan tag, provider config, time limit, selected
+paths and bounded script bytes. Descriptor-based inspection rejects symlinks,
+non-regular files and group/other-writable scripts. The executor checks approval
+before preparing pinned copies, then runs `/bin/sh` through the bounded shared
+process runner with an explicit cleared environment. Script output is discarded
+and error wrapping never forwards its captured text. This is a trusted-code feature,
+not a sandbox against the user's own code or its dependencies.
+
+The plan editor's review/approval I/O runs off-thread; saved/imported plan data has
+no trust bit. Source monitoring and the headless worker hold unapproved plans.
+Operations run pre-hooks only after local preflight and post-hooks only after
+restic success. Post-hook failure produces a failed job containing the saved
+snapshot result, so automatic retention cannot follow. Cloned destination plans
+clear hooks; interrupted runs retain the existing no-replay recovery contract.
+
+Plan files containing configured hooks are saved as version 2. This deliberately
+fails closed in older clients, whose version-1 reader would otherwise ignore an
+unknown hook field. Current readers accept both versions; removing all hooks saves
+version 1 again. The format version is adopted only after the atomic write succeeds.

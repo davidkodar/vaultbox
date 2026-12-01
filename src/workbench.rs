@@ -1,5 +1,6 @@
 //! Reviewed storage workflows and their rendering surfaces.
 mod destination;
+mod hook_editor;
 mod plan_editor;
 mod second_destination;
 mod temporary_copy;
@@ -2619,6 +2620,7 @@ wait_for_network: true, conditions: Default::default(),
                         enabled: false,
                         next_due: 0,
                         automatic_retention: None,
+            hooks: Default::default(),
                         retention: crate::plans::Retention::default(),
                     };
                     plan.advance(history::now());
@@ -2673,6 +2675,7 @@ wait_for_network: true, conditions: Default::default(),
                 } else { ui.small("No backup for this plan in the retained job history."); }
                 if !same {ui.colored_label(ui.visuals().warn_fg_color,"Provider configuration changed. Review and create a new plan before running this one.");}
                 if !plan.enabled { ui.small("Run now performs one backup. Enable scheduled backups in Edit plan for recurring protection."); }
+                if plan.hooks.enabled() {ui.small("Trusted backup scripts configured. Review paths, authorization and failure rules in Edit plan.");}
                 if let Some(authorization) = &plan.automatic_retention {
                     ui.small(if authorization.prune { "Automatic retention: expire older snapshots and reclaim space after successful plan backups." } else { "Automatic retention: expire older snapshots after successful plan backups; prune remains manual." });
                 }
@@ -3442,6 +3445,7 @@ wait_for_network: true, conditions: Default::default(),
                 enabled: false,
                 next_due: 0,
                 automatic_retention: None,
+                hooks: Default::default(),
                 retention: crate::plans::Retention::default(),
             };
             match plan_folder_text(&plan.folders) {
@@ -4442,6 +4446,7 @@ fn task_summary(ui: &mut egui::Ui, task: &Task) {
         }
         Task::Backup {
             folders,
+            hooks,
             extra_excludes,
             ..
         } => {
@@ -4454,6 +4459,20 @@ fn task_summary(ui: &mut egui::Ui, task: &Task) {
                     .collect::<Vec<_>>()
                     .join("\n"),
             );
+            if hooks.enabled() {
+                for (label, path) in [
+                    ("Before-backup shell script", &hooks.before),
+                    ("After-success shell script", &hooks.after),
+                ] {
+                    if let Some(path) = path {
+                        row(ui, label, &path.display().to_string());
+                    }
+                }
+                ui.label(format!(
+                    "Trusted local scripts · {} second limit per script · output not retained",
+                    hooks.timeout_seconds
+                ));
+            }
             if !extra_excludes.is_empty() {
                 row(
                     ui,
@@ -5943,6 +5962,7 @@ mod tests {
                 enabled: true,
                 next_due: 1,
                 automatic_retention: None,
+                hooks: Default::default(),
                 retention: Default::default(),
             });
         }
@@ -6827,6 +6847,7 @@ mod tests {
             enabled: false,
             next_due: 0,
             automatic_retention: None,
+            hooks: Default::default(),
             retention: Default::default(),
         });
         saved.save(&path).unwrap();
@@ -7128,6 +7149,7 @@ mod tests {
         assert!(w.enqueue_source(
             &p,
             Task::Backup {
+                hooks: Default::default(),
                 computer: None,
                 extra_excludes: Vec::new(),
                 expected_excludes: None,
@@ -7247,6 +7269,7 @@ mod tests {
             enabled: true,
             next_due: 1,
             automatic_retention: None,
+            hooks: Default::default(),
             retention: Default::default(),
         });
         settle_plan_checks(&mut w);
@@ -7289,6 +7312,7 @@ mod tests {
         w.enqueue(
             &p,
             Task::Backup {
+                hooks: Default::default(),
                 computer: None,
                 extra_excludes: Vec::new(),
                 expected_excludes: None,
@@ -7328,6 +7352,7 @@ mod tests {
             enabled: true,
             next_due: 1,
             automatic_retention: None,
+            hooks: Default::default(),
             retention: Default::default(),
         });
         settle_plan_checks(&mut w);
@@ -7500,6 +7525,7 @@ mod tests {
             enabled: false,
             next_due: 1,
             automatic_retention: None,
+            hooks: Default::default(),
             retention: Default::default(),
         };
         assert!(w.commit_plans(
@@ -7565,6 +7591,7 @@ mod tests {
         w.enqueue(
             &profile,
             Task::Backup {
+                hooks: Default::default(),
                 computer: None,
                 extra_excludes: Vec::new(),
                 expected_excludes: None,
@@ -7614,6 +7641,7 @@ mod tests {
             enabled: false,
             next_due: 1,
             automatic_retention: None,
+            hooks: Default::default(),
             retention: Default::default(),
         };
         let next = crate::plans::Plans {

@@ -5,6 +5,7 @@ mod background_checks;
 mod backup_browser;
 mod backup_conditions;
 mod backup_health;
+mod backup_hooks;
 mod backup_review;
 mod build_info;
 mod capacity_ui;
@@ -298,6 +299,7 @@ impl App {
                 .collect::<Result<Vec<_>>>()?
         };
         self.task(jobs::Task::Backup {
+            hooks: Default::default(),
             computer: None,
             extra_excludes: Vec::new(),
             expected_excludes: None,
@@ -447,6 +449,9 @@ fn main() -> Result<()> {
             "Usage: worker service install | status | unit"
         );
         return worker_service::command(&home, &config_path, &args[2]);
+    }
+    if args.first().is_some_and(|s| s == "hooks") {
+        return backup_hooks::cli(&home, &args[1..]);
     }
     let worker_run =
         args.first().is_some_and(|s| s == "worker") && args.get(1).is_some_and(|s| s == "run");
@@ -634,6 +639,7 @@ fn main() -> Result<()> {
         Some("tui") => app.menu(),
         Some("status") => app.status(args.get(1).is_some_and(|s| s == "--json")),
         Some("backup") => app.task(jobs::Task::Backup {
+            hooks: Default::default(),
             computer: None,
             extra_excludes: Vec::new(),
             expected_excludes: None,

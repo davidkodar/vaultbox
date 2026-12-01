@@ -481,3 +481,110 @@ fn supervised_worker_keeps_execution_ownership_when_desktop_is_requested() {
         "run\n"
     );
 }
+
+#[test]
+fn trusted_backup_hooks_gate_backup_and_report_saved_snapshot_on_post_failure() {
+    for (phase, before_exit, backup_exit, after_exit) in [
+        ("before", 5, 0, 0),
+        ("backup", 0, 3, 0),
+        ("after", 0, 0, 6),
+        ("success", 0, 0, 0),
+    ] {
+        let fixture = Fixture::new();
+        let before = fixture.root().join("before.sh");
+        let after = fixture.root().join("after.sh");
+        fs::write(&before, format!("test -z \"${{RESTIC_PASSWORD+x}}\" || exit 77\nprintf before > \"$HOME/before-ran\"\necho script-secret-output\nexit {before_exit}\n")).unwrap();
+        fs::write(&after, format!("printf after > \"$HOME/after-ran\"\necho script-secret-output >&2\nexit {after_exit}\n")).unwrap();
+        let path = fixture.root().join("state/vaultbox/plans.json");
+        let mut plans: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        plans["items"][0]["hooks"] = json!({"before":before,"after":after,"timeout_seconds":2});
+        if phase != "success" {
+            plans["items"][0]["automatic_retention"] =
+                json!({"policy":plans["items"][0]["retention"],"prune":true});
+        }
+        fs::write(path, serde_json::to_vec(&plans).unwrap()).unwrap();
+        let review = fixture
+            .command(&["hooks", "review", "fixture-plan"])
+            .output()
+            .unwrap();
+        assert!(
+            review.status.success(),
+            "{}",
+            String::from_utf8_lossy(&review.stderr)
+        );
+        let review: Value = serde_json::from_slice(&review.stdout).unwrap();
+        assert_eq!(review["trusted"], false);
+        if phase == "before" {
+            let mut held = fixture.start();
+            fixture.wait(|s| {
+                s["plans"][0]["detail"]
+                    .as_str()
+                    .is_some_and(|d| d.contains("scripts"))
+            });
+            assert!(!fixture.root().join("before-ran").exists());
+            assert!(!fixture.root().join("runs").exists());
+            fixture.control("stop");
+            fixture.stopped(&mut held);
+        }
+        let approval = fixture
+            .command(&[
+                "hooks",
+                "trust",
+                "fixture-plan",
+                review["digest"].as_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            approval.status.success(),
+            "{}",
+            String::from_utf8_lossy(&approval.stderr)
+        );
+        let restic_path = fixture.root().join("bin/restic");
+        let restic = fs::read_to_string(&restic_path)
+            .unwrap()
+            .replace("exit 0;;", &format!("exit {backup_exit};;"))
+            .replace("fixture-snapshot", &"a".repeat(64));
+        fs::write(restic_path, restic).unwrap();
+        fs::write(fixture.root().join("finish"), "").unwrap();
+        let mut child = fixture.start();
+        let expected = if phase == "success" {
+            "Succeeded"
+        } else {
+            "Failed"
+        };
+        let status = fixture.wait(|s| s["jobs"][0]["state"] == expected);
+        assert!(
+            !serde_json::to_string(&status)
+                .unwrap()
+                .contains("script-secret-output")
+        );
+        assert_eq!(fixture.root().join("runs").exists(), phase != "before");
+        assert_eq!(
+            fixture.root().join("after-ran").exists(),
+            phase == "after" || phase == "success"
+        );
+        if phase == "after" {
+            assert!(
+                status["jobs"][0]["detail"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Backup was saved")
+            );
+            assert!(
+                status["jobs"][0]["detail"]
+                    .as_str()
+                    .unwrap()
+                    .contains(&"a".repeat(64))
+            );
+        }
+        assert_eq!(
+            status["jobs"].as_array().unwrap().len(),
+            1,
+            "No retention may follow failed hooks"
+        );
+        fixture.control("stop");
+        fixture.stopped(&mut child);
+        assert!(!fixture.root().join("keyring-used").exists());
+    }
+}

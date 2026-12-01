@@ -161,3 +161,12 @@ Vaultbox does not enable lingering, weaken SSH checks, or claim a backup was mad
 when a prerequisite is missing. Prefer the normal tray workflow unless you need
 this advanced mode. See systemd's [user persistence documentation](https://www.freedesktop.org/software/systemd/man/latest/loginctl.html)
 and [service lifecycle documentation](https://www.freedesktop.org/software/systemd/man/latest/systemd.service.html).
+
+
+### Plans with backup scripts
+
+Source builds also enforce local hook approval before admitting scheduled plans.
+Scripts are never trusted because a plan was loaded or copied. Review and authorize
+scripts in the native plan editor (or with `vaultbox hooks review/trust`) before
+using the worker. They run with the same restricted environment and failure rules
+as desktop backups; see [Trusted backup scripts](USER_GUIDE.md#trusted-backup-scripts-source-builds-after-035).
