@@ -254,19 +254,31 @@ impl Worker {
         let Some(job) = next else {
             return;
         };
-        // Only this adapter's freshly dispatched scheduled backups may execute.
-        let Task::Backup { tag: Some(tag), .. } = &job.task else {
-            self.error = Some("Unexpected queued operation. Stop the worker and review Activity in the desktop app.".into());
-            return;
-        };
+        // Recovery never replays old queued work. Admit only fresh plan backups
+        // and their explicitly authorized retention follow-up from the runtime.
         let valid = job.automatic
             && self.plans.items.iter().any(|plan| {
-                plan.tag() == *tag
-                    && plan.provider_id == job.provider_id
-                    && plan.config == job.config
+                if plan.provider_id != job.provider_id || plan.config != job.config {
+                    return false;
+                }
+                match &job.task {
+                    Task::Backup { tag: Some(tag), .. } => plan.tag() == *tag,
+                    Task::AutomaticRetention {
+                        plan_id,
+                        plans_path,
+                        authorization,
+                        ..
+                    } => {
+                        plan.id == *plan_id
+                            && *plans_path == self.plans_path
+                            && plan.automatic_retention.as_ref() == Some(authorization)
+                            && plan.retention == authorization.policy
+                    }
+                    _ => false,
+                }
             });
         if !valid {
-            self.error = Some("Queued backup no longer matches a saved plan. Stop the worker and review Activity.".into());
+            self.error = Some("Queued operation no longer matches an authorized saved plan. Stop the worker and review Activity.".into());
             return;
         }
         match supported(&job.config).and_then(|_| password(&job.config)) {

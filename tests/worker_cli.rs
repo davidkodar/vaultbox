@@ -588,3 +588,64 @@ fn trusted_backup_hooks_gate_backup_and_report_saved_snapshot_on_post_failure() 
         assert!(!fixture.root().join("keyring-used").exists());
     }
 }
+
+#[test]
+fn scheduled_backup_runs_authorized_retention_with_real_restic() {
+    let fixture = Fixture::new();
+    let restic = std::env::var_os("PATH")
+        .into_iter()
+        .flat_map(|path| std::env::split_paths(&path).collect::<Vec<_>>())
+        .map(|path| path.join("restic"))
+        .find(|path| path.is_file())
+        .expect("real restic is required for worker retention coverage");
+    fs::remove_file(fixture.root().join("bin/restic")).unwrap();
+    std::os::unix::fs::symlink(&restic, fixture.root().join("bin/restic")).unwrap();
+    let source = fixture.root().join("source/file.txt");
+    fs::write(&source, "first version").unwrap();
+    let run_restic = |args: &[&str]| {
+        let output = Command::new(&restic)
+            .env_clear()
+            .env("HOME", fixture.root())
+            .arg("-r")
+            .arg(fixture.root().join("repository"))
+            .arg("--password-file")
+            .arg(fixture.root().join("password"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output.stdout
+    };
+    run_restic(&["init"]);
+    let folder = fixture.root().join("source");
+    run_restic(&[
+        "backup",
+        "--tag",
+        "vaultbox-plan-fixture-plan",
+        folder.to_str().unwrap(),
+    ]);
+    run_restic(&["backup", "--tag", "external", folder.to_str().unwrap()]);
+    fs::write(&source, "second version").unwrap();
+    let path = fixture.root().join("state/vaultbox/plans.json");
+    let mut plans: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let policy = json!({"last":1,"daily":0,"weekly":0,"monthly":0});
+    plans["items"][0]["retention"] = policy.clone();
+    plans["items"][0]["automatic_retention"] = json!({"policy":policy,"prune":true});
+    fs::write(&path, serde_json::to_vec(&plans).unwrap()).unwrap();
+    let mut worker = fixture.start();
+    fixture.wait(|s| {
+        let jobs = s["jobs"].as_array().unwrap();
+        jobs.len() == 2 && jobs.iter().all(|job| job["state"] == "Succeeded")
+    });
+    fixture.control("stop");
+    fixture.stopped(&mut worker);
+    let snapshots: Value = serde_json::from_slice(&run_restic(&["snapshots", "--json"])).unwrap();
+    let snapshots = snapshots.as_array().unwrap();
+    assert_eq!(snapshots.len(), 2);
+    assert!(snapshots.iter().any(|s| s["tags"] == json!(["external"])));
+    run_restic(&["check", "--read-data"]);
+}
