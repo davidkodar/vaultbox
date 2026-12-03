@@ -434,8 +434,11 @@ revalidates folders through backup source preflight. This does not provide an
 atomic filesystem snapshot or protect against later source changes.
 
 Transport admission resolves the selected remote's named wrapper/upstream graph,
-including environment-defined accounts. Certificate and HTTPS-downgrade overrides
-are rejected. Composite quoting or inline connection syntax that cannot be
+including environment-defined accounts. Environment overrides resolve exactly as
+rclone v1.76 resolves them at runtime: backend-wide `RCLONE_<BACKEND>_<KEY>` before
+per-remote `RCLONE_CONFIG_<NAME>_<KEY>` before the config file (verified against
+the rclone v1.76.0 binary; an empty backend-wide value is an error there, not
+"unset"). Certificate and HTTPS-downgrade overrides are rejected. Composite quoting or inline connection syntax that cannot be
 inspected is rejected with guidance rather than silently accepted. Unrelated
 remote sections do not affect the selected connection's result.
 

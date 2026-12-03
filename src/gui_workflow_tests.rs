@@ -471,9 +471,9 @@ fn compact_backup_navigation_and_dialog_cancellation() {
             assert!(h.jobs().is_empty());
             h.click("More");
             h.click("Repository maintenance");
-            assert_eq!(h.app.navigation.backup(), 3);
+            assert_eq!(h.app.navigation.backup_section(), Backup::Maintenance);
             h.click("Browse and restore files");
-            assert_eq!(h.app.navigation.backup(), 2);
+            assert_eq!(h.app.navigation.backup_section(), Backup::Snapshots);
             h.start_review();
             h.click("Start backup");
             h.wait_for("Enter your backup password");
@@ -560,7 +560,7 @@ fn computer_recovery_requires_review_and_queues_selected_components_with_exclusi
             assert!(h.jobs().is_empty());
             h.click("Browse saved backups");
             assert!(h.app.computer_recovery.is_none());
-            assert_eq!(h.app.navigation.backup(), 2);
+            assert_eq!(h.app.navigation.backup_section(), Backup::Snapshots);
             h.wait_for("Your saved computer setups");
             assert!(h.jobs().is_empty());
             h.click("More");
@@ -722,7 +722,7 @@ fn fresh_install_recovery_finds_repository_snapshots_without_old_history_or_writ
             assert!(h.jobs().is_empty());
             h.click("Cancel");
             h.click("Find setup backups");
-            assert_eq!(h.app.navigation.backup(), 2);
+            assert_eq!(h.app.navigation.backup_section(), Backup::Snapshots);
             h.unlock();
             h.wait_state(crate::jobs::State::Succeeded);
             h.wait_for("Saved computer setups found: 1");

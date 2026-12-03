@@ -633,7 +633,7 @@ pub(crate) struct Gui {
     original: String,
     save_pending: Option<String>,
     pending: Option<Action>,
-    password: String,
+    password: Zeroizing<String>,
     password_prompt: crate::password_prompt::Prompt,
     cleanup: bool,
     confirmation: String,
@@ -791,6 +791,13 @@ fn security_summary(
             });
         });
     clicked
+}
+
+impl Drop for Gui {
+    fn drop(&mut self) {
+        // A crash/abort path must not leave the typed backup password in memory.
+        self.password.zeroize();
+    }
 }
 
 impl Gui {
@@ -995,7 +1002,7 @@ impl Gui {
             original,
             save_pending: None,
             pending: None,
-            password: String::new(),
+            password: Zeroizing::default(),
             password_prompt: Default::default(),
             cleanup: false,
             confirmation: String::new(),
@@ -1736,7 +1743,7 @@ impl Gui {
                 (Backup::Settings, "Backup settings"),
             ] {
                 if ui
-                    .selectable_label(self.navigation.backup() == index as usize, label)
+                    .selectable_label(self.navigation.backup_section() == index, label)
                     .clicked()
                 {
                     self.navigate(Route::Backup(index));
@@ -1790,12 +1797,14 @@ impl Gui {
             }
         });
         ui.separator();
-        if self.navigation.backup() == 4 {
+        if self.navigation.backup_section() == Backup::RecoveryCopies {
             Self::card(ui, |ui| self.workbench.recovery_copies(ui, &profile));
             return;
         }
 
-        if self.navigation.backup() == 2 && self.workbench.rehearsal_active() {
+        if self.navigation.backup_section() == Backup::Snapshots
+            && self.workbench.rehearsal_active()
+        {
             if ui.button("Back to backup summary").clicked() {
                 self.workbench.finish_rehearsal_guide();
             }
@@ -1825,14 +1834,14 @@ impl Gui {
             self.workbench.backup_access(ui, &profile)
         });
         ui.add_space(8.);
-        if self.navigation.backup() == 2 {
+        if self.navigation.backup_section() == Backup::Snapshots {
             Self::card(ui, |ui| self.workbench.restores(ui, &profile));
             if let Some(path) = self.workbench.take_restore_folder() {
                 self.start(Action::Open(path));
             }
             return;
         }
-        if self.navigation.backup() == 1 {
+        if self.navigation.backup_section() == Backup::Plans {
             let selected: Vec<_> = self
                 .folders
                 .iter()
@@ -1861,7 +1870,7 @@ impl Gui {
             self.workbench.plans(ui, &profile, &selected);
             return;
         }
-        if self.navigation.backup() == 0 {
+        if self.navigation.backup_section() == Backup::Settings {
             if self.navigation.take_focus(Focus::Sources) {
                 ui.scroll_to_cursor(Some(egui::Align::Min));
             }
@@ -3358,7 +3367,7 @@ impl Gui {
                 crate::password_prompt::Decision::Submit => {
                     let action = self.pending.take().unwrap();
                     self.workbench.credentials.allow_unlock(&self.c.repository);
-                    let password = std::mem::take(&mut self.password);
+                    let password = std::mem::take(&mut *self.password);
                     self.send(action, password, false);
                 }
                 crate::password_prompt::Decision::Cancel => {
@@ -4015,15 +4024,16 @@ impl Gui {
                                     (Page::Backups, "Backups", Icon::Backup),
                                     (Page::Security, "Connection & security", Icon::Shield),
                                 ] {
+                                    let current = self.navigation.current();
                                     if nav(
                                         ui,
                                         label,
                                         icon,
-                                        self.navigation.page() == page as usize
+                                        current == page
                                             || (page == Page::Backups
-                                                && self.navigation.page() == 3)
+                                                && current == Page::Exclusions)
                                             || (page == Page::Security
-                                                && self.navigation.page() == 7),
+                                                && current == Page::Providers),
                                     )
                                     .clicked()
                                     {
@@ -4040,14 +4050,19 @@ impl Gui {
                                 ui,
                                 "Activity",
                                 Icon::Activity,
-                                matches!(self.navigation.page(), 4 | 8),
+                                matches!(self.navigation.current(), Page::History | Page::Activity),
                             )
                             .clicked()
                             {
                                 self.request_preference_exit(PreferenceExit::Page(Page::Activity));
                             }
-                            if nav(ui, "Settings", Icon::Settings, self.navigation.page() == 6)
-                                .clicked()
+                            if nav(
+                                ui,
+                                "Settings",
+                                Icon::Settings,
+                                self.navigation.current() == Page::Settings,
+                            )
+                            .clicked()
                             {
                                 self.navigate(Route::Page(Page::Settings));
                             }
@@ -4055,7 +4070,7 @@ impl Gui {
                                 ui,
                                 "Getting started",
                                 Icon::Overview,
-                                self.navigation.page() == 9,
+                                self.navigation.current() == Page::Guide,
                             )
                             .clicked()
                             {
@@ -4168,7 +4183,7 @@ impl Gui {
                     .inner_margin(if ctx.screen_rect().width() < 900. { 16. } else { 28. }),
             )
             .show(ctx, |ui| {
-                if self.navigation.page() == 6 {
+                if self.navigation.current() == Page::Settings {
                     ui.add_enabled_ui(!modal, |ui| {
                         self.settings_actions(ui);
                         self.settings_header(ui);
@@ -4176,7 +4191,7 @@ impl Gui {
                 }
                 let content_width = ui.available_width();
                 egui::ScrollArea::vertical()
-                    .id_salt(("main-scroll", self.navigation.page(), if self.navigation.page() == Page::Settings as usize { self.navigation.settings() } else { 0 }, &self.catalog.active))
+                    .id_salt(("main-scroll", self.navigation.page(), if self.navigation.current() == Page::Settings { self.navigation.settings() } else { 0 }, &self.catalog.active))
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         ui.set_width(content_width);
@@ -4238,18 +4253,20 @@ impl Gui {
                             !self.legacy_permit.is_some()
                                 && !modal
                                 && (!self.workbench.active()
-                                    || matches!(self.navigation.page(), 0 | 1 | 2 | 4 | 6 | 8 | 9)),
-                            |ui| match self.navigation.page() {
-                                0 => self.overview(ui),
-                                1 => self.files(ui),
-                                2 => self.backups(ui),
-                                3 => self.exclusions(ui),
-                                4 => self.activity_hub(ui),
-                                5 => self.security(ui),
-                                6 => self.settings_page(ui),
-                                8 => self.activity_hub(ui),
-                                9 => self.getting_started(ui),
-                                _ => self.providers(ui),
+                                    || !matches!(
+                                    self.navigation.current(),
+                                    Page::Exclusions | Page::Security | Page::Providers
+                                )),
+                            |ui| match self.navigation.current() {
+                                Page::Overview => self.overview(ui),
+                                Page::Files => self.files(ui),
+                                Page::Backups => self.backups(ui),
+                                Page::Exclusions => self.exclusions(ui),
+                                Page::History | Page::Activity => self.activity_hub(ui),
+                                Page::Security => self.security(ui),
+                                Page::Settings => self.settings_page(ui),
+                                Page::Guide => self.getting_started(ui),
+                                Page::Providers => self.providers(ui),
                             },
                         );
                     });

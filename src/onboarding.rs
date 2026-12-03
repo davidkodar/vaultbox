@@ -439,7 +439,9 @@ impl Wizard {
                                     })
                                     && !answer.is_empty()
                                 {
-                                    crate::transport_security::webdav_url(&answer)?;
+                                    // The same endpoint validator admission uses,
+                                    // so setup cannot accept a URL later rejected.
+                                    crate::transport_security::endpoint_url(&answer)?;
                                 }
                                 ensure!(
                                     current_question

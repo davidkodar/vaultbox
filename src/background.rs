@@ -4,9 +4,12 @@ use ksni::blocking::TrayMethods;
 use std::{
     fs,
     io::{Read, Write},
-    os::unix::{
-        fs::PermissionsExt,
-        net::{UnixListener, UnixStream},
+    os::{
+        fd::AsRawFd,
+        unix::{
+            fs::PermissionsExt,
+            net::{UnixListener, UnixStream},
+        },
     },
     path::PathBuf,
     sync::{
@@ -50,6 +53,24 @@ pub fn forward(command: &str) -> Result<()> {
     stream.set_write_timeout(Some(Duration::from_secs(2)))?;
     stream.write_all(command.as_bytes())?;
     Ok(())
+}
+/// Same-UID peer check, matching the worker socket: the control channel must not
+/// be drivable by another local user even if directory permissions leak.
+fn authenticate(stream: &UnixStream) -> bool {
+    let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    let result = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&mut cred as *mut libc::ucred).cast(),
+            &mut len,
+        )
+    };
+    result == 0
+        && len as usize == std::mem::size_of::<libc::ucred>()
+        && cred.uid == unsafe { libc::geteuid() }
 }
 fn parse(s: &str) -> Option<Control> {
     match s {
@@ -224,6 +245,9 @@ impl Host {
             while !stopped.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
+                        if !authenticate(&stream) {
+                            continue;
+                        }
                         let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
                         let mut bytes = Vec::new();
                         if Read::by_ref(&mut stream)
@@ -471,5 +495,12 @@ mod tests {
         assert!(matches!(parse("open jobs"), Some(Control::Open(_))));
         assert!(parse("rm -rf /").is_none());
         assert!(matches!(parse("pause"), Some(Control::Pause(true))));
+    }
+
+    #[test]
+    fn control_socket_authenticates_same_uid_peer() {
+        let (a, b) = UnixStream::pair().unwrap();
+        assert!(authenticate(&a));
+        assert!(authenticate(&b));
     }
 }

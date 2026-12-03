@@ -155,7 +155,7 @@ impl Gui {
                 (Preferences::About, "About"),
             ] {
                 if ui
-                    .selectable_label(self.navigation.settings() == index as usize, label)
+                    .selectable_label(self.navigation.settings_section() == index, label)
                     .clicked()
                 {
                     self.navigate(Route::Preferences(index));
@@ -167,17 +167,17 @@ impl Gui {
     }
 
     pub(super) fn settings_page(&mut self, ui: &mut egui::Ui) {
-        if self.navigation.settings() == 5 {
+        if self.navigation.settings_section() == Preferences::Credentials {
             let idle =
                 !self.workbench.running() && self.legacy_permit.is_none() && self.wizard.is_none();
             self.cloud_credentials.show(ui, idle);
             return;
         }
-        if self.navigation.settings() == 4 {
+        if self.navigation.settings_section() == Preferences::About {
             self.about(ui);
             return;
         }
-        if self.navigation.settings() == 1 {
+        if self.navigation.settings_section() == Preferences::Appearance {
             Self::card(ui, |ui| {
                 ui.heading("Appearance");
                 egui::ComboBox::from_id_salt("appearance")
@@ -264,7 +264,7 @@ impl Gui {
                 ui.label("Automatic follows the active Omarchy palette. Other desktops use the appearance portal or window-system light/dark preference; arbitrary GTK/Qt widget themes are not reproduced.");
             });
         }
-        if self.navigation.settings() == 2 {
+        if self.navigation.settings_section() == Preferences::Background {
             self.worker_service_settings(ui);
             Self::card(ui, |ui| {
                 ui.heading("Start at login");
@@ -330,7 +330,7 @@ impl Gui {
                 }
             });
         }
-        if self.navigation.settings() == 3 {
+        if self.navigation.settings_section() == Preferences::Notifications {
             Self::card(ui, |ui| {
                 ui.heading("Notifications");
                 ui.checkbox(
@@ -351,7 +351,7 @@ impl Gui {
                 }
             });
         }
-        if self.navigation.settings() == 0 {
+        if self.navigation.settings_section() == Preferences::General {
             Self::card(ui, |ui| {
                 ui.heading("Storage display");
                 ui.radio_value(

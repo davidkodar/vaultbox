@@ -22,10 +22,9 @@ pub fn webdav_url(value: &str) -> Result<()> {
         url.host().is_some() && (url.scheme() == "https" || (url.scheme() == "http" && local)),
         "WebDAV requires HTTPS to protect your password and files. Ask your server administrator for its HTTPS address. Plain HTTP is allowed only for numeric loopback addresses on this computer."
     );
-    ensure!(
-        !value.chars().any(char::is_control),
-        "Server address contains control characters"
-    );
+    // Share the remaining endpoint checks (query/fragment/control characters)
+    // with every other backend so onboarding and admission can never disagree.
+    endpoint_url(value)?;
     Ok(())
 }
 fn env(command: &Command, key: &str) -> Option<String> {
@@ -34,6 +33,13 @@ fn env(command: &Command, key: &str) -> Option<String> {
         None => std::env::var(key).ok(),
     }
 }
+/// Resolve an option exactly the way rclone v1.76 resolves it at runtime:
+/// backend-wide environment (`RCLONE_<BACKEND>_<KEY>`) beats per-remote
+/// environment (`RCLONE_CONFIG_<NAME>_<KEY>`), which beats the config file.
+/// Verified against rclone v1.76.0: with conflicting values the backend-wide
+/// value is the one the backend actually uses (an empty backend-wide value is
+/// an error there, not "unset"), so admission must evaluate the same winner —
+/// otherwise Vaultbox can approve an HTTPS endpoint while rclone dials HTTP.
 fn option(
     command: &Command,
     document: &crate::rclone_document::Document<'_>,
@@ -44,8 +50,8 @@ fn option(
     env(
         command,
         &format!(
-            "RCLONE_CONFIG_{}_{}",
-            name.to_ascii_uppercase(),
+            "RCLONE_{}_{}",
+            backend.to_ascii_uppercase(),
             key.to_ascii_uppercase()
         ),
     )
@@ -53,8 +59,8 @@ fn option(
         env(
             command,
             &format!(
-                "RCLONE_{}_{}",
-                backend.to_ascii_uppercase(),
+                "RCLONE_CONFIG_{}_{}",
+                name.to_ascii_uppercase(),
                 key.to_ascii_uppercase()
             ),
         )
@@ -185,7 +191,10 @@ fn transport_options(
     }
     Ok(())
 }
-fn endpoint_url(value: &str) -> Result<()> {
+/// Shared endpoint validator for configurable backend URLs: HTTPS only (numeric
+/// loopback HTTP excepted), no URL credentials, query tokens or fragments.
+/// Used identically by guided setup and by process admission.
+pub(crate) fn endpoint_url(value: &str) -> Result<()> {
     let url = url::Url::parse(value)
         .map_err(|_| anyhow::anyhow!("Use an explicit HTTPS endpoint address"))?;
     let local = matches!(url.host(), Some(url::Host::Ipv4(ip)) if ip.is_loopback())
@@ -442,6 +451,75 @@ mod tests {
     }
 
     #[test]
+    fn conflicting_env_overrides_resolve_like_rclone_backend_wide_first() {
+        // rclone v1.76 runtime precedence (verified against the binary): the
+        // backend-wide RCLONE_<BACKEND>_<KEY> wins over the per-remote
+        // RCLONE_CONFIG_<NAME>_<KEY>, which wins over the config file.
+        let document = "[dav]\ntype=webdav\nurl=https://document.invalid/dav\n[wrapped]\ntype=crypt\nremote=dav:files\n";
+        // Backend-wide HTTP must be rejected even when the per-remote override is HTTPS.
+        let mut cmd = Command::new("rclone");
+        cmd.env("RCLONE_CONFIG_DAV_URL", "https://per-remote.invalid/dav")
+            .env("RCLONE_WEBDAV_URL", "http://backend-wide.invalid/dav");
+        assert!(check_document(document, &["dav:".into()], &cmd).is_err());
+        assert!(check_document(document, &["wrapped:".into()], &cmd).is_err());
+        // Reverse conflict: backend-wide HTTPS wins, the per-remote HTTP is shadowed.
+        let mut cmd = Command::new("rclone");
+        cmd.env("RCLONE_CONFIG_DAV_URL", "http://per-remote.invalid/dav")
+            .env("RCLONE_WEBDAV_URL", "https://backend-wide.invalid/dav");
+        assert!(check_document(document, &["dav:".into()], &cmd).is_ok());
+        // Agreement on HTTPS passes; either single HTTP source fails.
+        let mut cmd = Command::new("rclone");
+        cmd.env("RCLONE_CONFIG_DAV_URL", "https://per-remote.invalid/dav")
+            .env("RCLONE_WEBDAV_URL", "https://backend-wide.invalid/dav");
+        assert!(check_document(document, &["dav:".into()], &cmd).is_ok());
+        for (key, value) in [
+            ("RCLONE_CONFIG_DAV_URL", "http://per-remote.invalid/dav"),
+            ("RCLONE_WEBDAV_URL", "http://backend-wide.invalid/dav"),
+        ] {
+            let mut cmd = Command::new("rclone");
+            cmd.env(key, value);
+            assert!(
+                check_document(document, &["dav:".into()], &cmd).is_err(),
+                "{key}"
+            );
+        }
+        // S3 endpoint conflicts, direct and wrapped.
+        let s3 = "[box]\ntype=s3\nendpoint=https://document.invalid\n[wrapped]\ntype=crypt\nremote=box:files\n";
+        let mut cmd = Command::new("rclone");
+        cmd.env("RCLONE_CONFIG_BOX_ENDPOINT", "https://per-remote.invalid")
+            .env("RCLONE_S3_ENDPOINT", "http://backend-wide.invalid");
+        assert!(check_document(s3, &["box:".into()], &cmd).is_err());
+        assert!(check_document(s3, &["wrapped:".into()], &cmd).is_err());
+    }
+
+    #[test]
+    fn conflicting_ftp_tls_env_uses_the_backend_wide_winner() {
+        // Document enables implicit TLS; a backend-wide RCLONE_FTP_TLS=false wins
+        // over a per-remote RCLONE_CONFIG_FTP_TLS=true, so the XOR check must fail.
+        let doc = "[ftp]\ntype=ftp\ntls=true\n";
+        let mut cmd = Command::new("rclone");
+        cmd.env("RCLONE_CONFIG_FTP_TLS", "true")
+            .env("RCLONE_FTP_TLS", "false");
+        assert!(check_document(doc, &["ftp:".into()], &cmd).is_err());
+        // Reverse: backend-wide true wins over per-remote false and the document.
+        let mut cmd = Command::new("rclone");
+        cmd.env("RCLONE_CONFIG_FTP_TLS", "false")
+            .env("RCLONE_FTP_TLS", "true");
+        assert!(check_document(doc, &["ftp:".into()], &cmd).is_ok());
+        // Certificate-verification conflict through the same resolver: the
+        // backend-wide RCLONE_FTP_NO_CHECK_CERTIFICATE=true wins and must fail.
+        let doc = "[ftp]\ntype=ftp\nexplicit_tls=true\n";
+        let mut cmd = Command::new("rclone");
+        cmd.env("RCLONE_CONFIG_FTP_NO_CHECK_CERTIFICATE", "false")
+            .env("RCLONE_FTP_NO_CHECK_CERTIFICATE", "true");
+        assert!(check_document(doc, &["ftp:".into()], &cmd).is_err());
+        let mut cmd = Command::new("rclone");
+        cmd.env("RCLONE_CONFIG_FTP_NO_CHECK_CERTIFICATE", "true")
+            .env("RCLONE_FTP_NO_CHECK_CERTIFICATE", "false");
+        assert!(check_document(doc, &["ftp:".into()], &cmd).is_ok());
+    }
+
+    #[test]
     fn rc_startup_checks_version_even_without_a_remote() {
         use std::os::unix::fs::PermissionsExt;
         let root = tempfile::tempdir().unwrap();
@@ -623,5 +701,43 @@ mod tests {
         assert!(check_document(text, &[":webdav,url=http://evil:".into()], &cmd).is_err());
         cmd.env("RCLONE_NO_CHECK_CERTIFICATE", "true");
         assert!(check_document(text, &["dav:".into()], &cmd).is_err());
+    }
+
+    #[test]
+    fn endpoint_validator_rejects_query_fragments_credentials_and_plaintext() {
+        // Guided setup and launch-time admission share endpoint_url, so these
+        // must be rejected identically in both paths.
+        for url in [
+            "https://example.invalid/bucket?token=SECRET",
+            "https://example.invalid/bucket#frag",
+            "https://user:SECRET@example.invalid/bucket",
+            "https://user@example.invalid/bucket",
+            "http://example.invalid/bucket",
+            "http://192.168.1.10/bucket",
+            "https://",
+            "ftp://example.invalid/",
+            "https://exa\tmple.invalid/",
+        ] {
+            assert!(endpoint_url(url).is_err(), "endpoint_url accepted {url:?}");
+            assert!(webdav_url(url).is_err(), "webdav_url accepted {url:?}");
+        }
+        for url in [
+            "https://example.invalid/bucket",
+            "https://example.invalid/bucket/path",
+            "http://127.0.0.1:8080/dav",
+            "http://[::1]:8080/dav",
+        ] {
+            endpoint_url(url).unwrap();
+            webdav_url(url).unwrap();
+        }
+        // Query tokens and fragments are rejected through named remotes and wrappers.
+        let text = "[dav]\ntype=webdav\nurl=https://example.invalid/dav?token=SECRET\n[wrapped]\ntype=crypt\nremote=dav:files\n";
+        assert!(check_document(text, &["dav:".into()], &Command::new("rclone")).is_err());
+        assert!(check_document(text, &["wrapped:".into()], &Command::new("rclone")).is_err());
+        let s3 = "[box]\ntype=s3\nendpoint=https://example.invalid#frag\n";
+        assert!(check_document(s3, &["box:".into()], &Command::new("rclone")).is_err());
+        // Onboarding accepts exactly what admission accepts.
+        assert!(endpoint_url("https://s3.example.invalid").is_ok());
+        assert!(endpoint_url("https://s3.example.invalid?token=x").is_err());
     }
 }

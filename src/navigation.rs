@@ -98,15 +98,22 @@ impl Navigation {
     pub fn settings(&self) -> usize {
         self.settings as usize
     }
+    /// Typed accessors for comparisons; the usize forms remain for id salts and tests.
+    pub fn current(&self) -> Page {
+        self.page
+    }
+    pub fn backup_section(&self) -> Backup {
+        self.backup
+    }
+    pub fn settings_section(&self) -> Settings {
+        self.settings
+    }
     pub fn preferences(&mut self, section: Settings) {
         self.go(Page::Settings);
         self.settings = section;
     }
     pub fn page(&self) -> usize {
         self.page as usize
-    }
-    pub fn backup(&self) -> usize {
-        self.backup as usize
     }
     pub fn go(&mut self, page: Page) {
         self.page = page;
@@ -173,8 +180,8 @@ mod tests {
             existing.open(name);
             assert_eq!(startup.page(), Page::Backups as usize);
             assert_eq!(existing.page(), startup.page());
-            assert_eq!(existing.backup(), section as usize);
-            assert_eq!(startup.backup(), existing.backup());
+            assert_eq!(existing.backup_section(), section);
+            assert_eq!(startup.backup_section(), existing.backup_section());
             assert!(!existing.take_focus(Focus::Progress));
         }
     }
@@ -185,9 +192,9 @@ mod tests {
         assert_eq!(nav.page(), Page::Guide as usize);
         nav.backups(Backup::Plans);
         nav.open("open");
-        assert_eq!(nav.backup(), Backup::Plans as usize);
+        assert_eq!(nav.backup_section(), Backup::Plans);
         nav.focus(Focus::Sources);
-        assert_eq!(nav.backup(), Backup::Settings as usize);
+        assert_eq!(nav.backup_section(), Backup::Settings);
         assert!(nav.take_focus(Focus::Sources));
         assert!(!nav.take_focus(Focus::Sources));
         nav.startup(None, true);
