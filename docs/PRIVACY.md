@@ -7,6 +7,10 @@ crash-report upload, and does not operate a file relay or account service.
 This describes the current application, not the privacy practices of your cloud
 provider, browser, operating system or installed command-line tools.
 
+The project website (davidkodar.github.io/vaultbox) counts page visits with
+[GoatCounter](https://www.goatcounter.com/). It sets no cookies and stores no
+personal data. The application itself never contacts GoatCounter.
+
 ## Connections and authorization
 
 | Action | Where the connection goes |
