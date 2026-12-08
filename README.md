@@ -1,8 +1,9 @@
 # Vaultbox
 
-Manage cloud files and keep encrypted, versioned backups on Linux—from your
-existing cloud storage to a local disk, USB drive or mounted NAS share.
-Vaultbox is a native Rust desktop app powered by **rclone**, **rclone crypt**
+Back up your files and restore them when you need them, encrypted and
+versioned, to your cloud storage, a local disk, USB drive or mounted NAS share.
+Vaultbox also lets you browse your cloud files and move your settings to a new
+or reinstalled computer. It is a native Rust desktop app powered by **rclone**, **rclone crypt**
 and **restic**, with Wayland/X11 support and your choice of file manager.
 
 [Website](https://davidkodar.github.io/vaultbox/) · [User guide](docs/USER_GUIDE.md)

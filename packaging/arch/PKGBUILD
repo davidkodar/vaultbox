@@ -2,7 +2,7 @@
 pkgname=vaultbox
 pkgver=0.3.7
 pkgrel=1
-pkgdesc='Native cloud storage manager and encrypted local/remote backups for Linux'
+pkgdesc='Encrypted backup and restore for Linux: files, settings and cloud storage in one app'
 arch=('x86_64')
 url='https://github.com/davidkodar/vaultbox'
 license=('GPL-3.0-only')

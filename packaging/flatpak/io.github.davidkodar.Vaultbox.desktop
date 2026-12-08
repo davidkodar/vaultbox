@@ -1,7 +1,7 @@
 [Desktop Entry]
 Type=Application
 Name=Vaultbox (Flatpak preview)
-Comment=Manage encrypted storage and versioned backups
+Comment=Back up and restore your files to the cloud, a USB drive or your NAS
 Exec=vaultbox open
 Icon=io.github.davidkodar.Vaultbox
 Terminal=false

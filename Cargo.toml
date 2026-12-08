@@ -3,7 +3,7 @@ name = "vaultbox"
 version = "0.3.7"
 edition = "2024"
 rust-version = "1.89"
-description = "Native storage manager for rclone vaults and restic backups"
+description = "Encrypted backup and restore for Linux: files, settings and cloud storage in one app"
 license = "GPL-3.0-only"
 
 [dependencies]

@@ -1,6 +1,6 @@
 kind = "app"
 name = "Vaultbox"
-summary = "Manage cloud storage, encrypted backups and guided computer-settings recovery in one native Linux app."
+summary = "Back up your files and restore them when you need them, encrypted, to the cloud, a USB drive or your NAS. Vaultbox also lets you browse your cloud storage and move your settings to a new or reinstalled computer."
 categories = ["Utility", "Archiving"]
 icon = "packaging/vaultbox.svg"
 screenshots = [

@@ -4,7 +4,7 @@
   <metadata_license>CC0-1.0</metadata_license>
   <project_license>GPL-3.0-only</project_license>
   <name>Vaultbox</name>
-  <summary>Manage cloud files and encrypted folder backups</summary>
+  <summary>Back up and restore your files and browse your cloud storage</summary>
   <description>
     <p>Connect supported cloud accounts, browse and transfer files, and protect selected folders with encrypted, versioned restic backups. Browse saved snapshots and restore files into a separate folder.</p>
     <p>This Flatpak preview includes rclone and restic. Host-managed drive mounts, login startup and computer setup recovery require the native Vaultbox package. Schedules run while Vaultbox remains open or running in the tray.</p>
