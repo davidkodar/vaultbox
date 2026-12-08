@@ -13,10 +13,10 @@ and **restic**, with Wayland/X11 support and your choice of file manager.
 <!-- published-release:start -->
 **Arch Linux, Omarchy and CachyOS · x86_64**
 
-Copy this line into your terminal to install the **0.3.7 preview**:
+Copy this line into your terminal to install the **0.3.8 preview**:
 
 ```sh
-(vaultbox_tmp=$(mktemp -d) && trap 'rm -rf "$vaultbox_tmp"' EXIT && cd "$vaultbox_tmp" && curl -fLO https://github.com/davidkodar/vaultbox/releases/download/v0.3.7/vaultbox-0.3.7-1-x86_64.pkg.tar.zst && echo 'baa74ddd161a1c710042782846e1145c36470ff68f040503b7439a00123ce278  vaultbox-0.3.7-1-x86_64.pkg.tar.zst' | sha256sum -c - && sudo pacman -U ./vaultbox-0.3.7-1-x86_64.pkg.tar.zst)
+(vaultbox_tmp=$(mktemp -d) && trap 'rm -rf "$vaultbox_tmp"' EXIT && cd "$vaultbox_tmp" && curl -fLO https://github.com/davidkodar/vaultbox/releases/download/v0.3.8/vaultbox-0.3.8-1-x86_64.pkg.tar.zst && echo 'cdde15e05acff2b6e7fd58bf221fbb97d9a1f51d616da8baaafe058eca730738  vaultbox-0.3.8-1-x86_64.pkg.tar.zst' | sha256sum -c - && sudo pacman -U ./vaultbox-0.3.8-1-x86_64.pkg.tar.zst)
 ```
 
 The download is checksum-verified before installation. Pacman shows the package
