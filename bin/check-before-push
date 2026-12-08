@@ -19,6 +19,11 @@ check() {
 check 'release metadata' python3 bin/update-release-docs.py --check
 check 'workflow validator availability' command -v actionlint
 check 'formatting' cargo fmt --check
+# Same gate as the Dependency security workflow: RustSec publishes new advisories
+# daily, so catch them here instead of failing CI after the push.
+check 'dependency security (RustSec)' python3 bin/audit-dependencies.py
+# The build steps below run offline; make sure an updated Cargo.lock is downloaded.
+check 'dependency download' cargo fetch --locked
 check 'Python regression tests' python3 -m unittest discover -s tests
 check 'Clippy' cargo clippy --release --locked --offline -j1 --all-targets -- -D warnings
 check 'Rust regression tests' cargo test --release --locked --offline -j1 --config 'profile.release.package.vaultbox.opt-level=0' -- --test-threads=2
