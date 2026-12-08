@@ -1,6 +1,6 @@
 [package]
 name = "vaultbox"
-version = "0.3.7"
+version = "0.3.8"
 edition = "2024"
 rust-version = "1.89"
 description = "Encrypted backup and restore for Linux: files, settings and cloud storage in one app"

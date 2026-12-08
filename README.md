@@ -178,25 +178,16 @@ unlocked computer from malware running as your user or administrator.
 <a id="what-changed-in-036"></a>
 
 <details>
-<summary><strong>What changed in 0.3.7</strong></summary>
+<summary><strong>What changed in 0.3.8</strong></summary>
 
-Version **0.3.7** strengthens credential handling and connection validation.
-Backup passwords use a private descriptor-backed channel instead of a child
-process environment variable. Repository addresses cannot embed credentials;
-configurable endpoints require secure transport, and remote-control startup
-requires rclone 1.76.0 or newer.
+Version **0.3.8** is a small update that makes Vaultbox even safer behind the
+scenes. Your passwords are cleared from memory as soon as they are no longer
+needed, and Vaultbox keeps your cloud connections secure in more situations.
+Nothing changes in how you use the app, and your backups, plans and settings
+stay exactly as they are.
 
-Credential files receive bounded, ownership-checked reads. Cloud protection has
-an optional idle lock, and in-app native downloads verify GitHub build provenance
-as well as checksums (requires the optional `github-cli` package).
-
-Read the [security migration guidance](docs/SECURITY_MIGRATION.md) before updating
-if you use inline repository secrets, insecure custom endpoints, symlink credential
-files, or backup passwords with surrounding whitespace. This update does not
-rewrite existing backups or change repository passwords.
-
-[0.3.7 release notes](https://github.com/davidkodar/vaultbox/releases/tag/v0.3.7) ·
-[0.3.6 features](https://github.com/davidkodar/vaultbox/releases/tag/v0.3.6).
+[0.3.8 release notes](https://github.com/davidkodar/vaultbox/releases/tag/v0.3.8) ·
+[0.3.7 release notes](https://github.com/davidkodar/vaultbox/releases/tag/v0.3.7).
 
 </details>
 

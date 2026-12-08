@@ -144,7 +144,8 @@ are passed in process memory/environments, never worker IPC or argv.
 
 Worker control uses a private Unix socket with same-UID peer checks in both directions,
 version/configuration/instance checks, bounded messages and I/O timeouts. It is not a
-security boundary against another process running as the same user. The worker holds
+security boundary against another process running as the same user. The desktop
+app's own control socket applies the same same-UID peer check. The worker holds
 the existing application and journal locks; the monitoring window cannot mutate
 storage. A graphical-session worker can open the full GUI in its own process,
 retaining its live runtime and locks. Normal interactive credential access then
@@ -187,3 +188,6 @@ Repository identifiers must be credential-free. Configurable endpoint checks rej
 plaintext remote S3/WebDAV URLs and unencrypted FTP. Cloud credential documents use
 bounded, descriptor-based reads. Native in-app downloads additionally require signed
 release-workflow provenance; see the compatibility guide above for scope and limits.
+Environment overrides are resolved in rclone 1.76's own order (backend-wide
+variables, then per-remote variables, then the configuration file), so an
+environment variable cannot swap an approved HTTPS endpoint for plain HTTP.
