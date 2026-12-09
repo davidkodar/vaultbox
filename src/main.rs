@@ -65,6 +65,8 @@ mod startup;
 mod status;
 mod storage_process;
 mod support_report;
+mod sync_engine;
+mod sync_pairs;
 mod terminal;
 mod theme;
 mod tool_checks;

@@ -246,7 +246,7 @@ pub struct Runtime<'a> {
     pub rclone_config: Option<&'a Path>,
 }
 impl Runtime<'_> {
-    fn rclone(&self, verb: &str) -> Command {
+    pub(crate) fn rclone(&self, verb: &str) -> Command {
         let mut c = Command::new("rclone");
         c.arg(verb);
         if let Some(path) = self.rclone_config {
@@ -270,7 +270,7 @@ impl Runtime<'_> {
             &self.config.quota_remote
         }
     }
-    fn remote(&self, path: &str) -> Result<String> {
+    pub(crate) fn remote(&self, path: &str) -> Result<String> {
         validate_path(path)?;
         let root = self.root();
         ensure!(
