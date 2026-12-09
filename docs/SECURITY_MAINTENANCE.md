@@ -41,8 +41,16 @@ accounts or user credentials are needed.
 
 The Release artifacts workflow builds the exact checked-out commit in an Arch
 container using the existing PKGBUILD, checks the package, and prepares both Arch
-and portable archives. On a matching version tag it attests the exact artifacts
-and creates a draft GitHub release. A manual branch run builds and checks artifacts
+and portable archives, natively for x86_64 and aarch64 (`bin/ci-build-release`).
+No official Arch container image exists for aarch64, so `bin/ci-alarm-image`
+builds one from the Arch Linux ARM root filesystem and refuses it unless it is
+signed by the pinned Arch Linux ARM Build System key
+(`packaging/ci/archlinuxarm-builder.asc`, fingerprint in
+`archlinuxarm-builder.fingerprint`). That download uses HTTP because the mirror's
+certificate does not match its name; the signature is the trust anchor. On a
+matching version tag the workflow requires both architectures, writes one
+`SHA256SUMS` for all assets, attests the exact artifacts and creates a draft
+GitHub release. A manual branch run builds and checks artifacts
 without publishing a release. The container's system packages are rolling; build
 provenance is evidence of source and workflow identity, not a claim of bit-for-bit
 reproducibility across dates.

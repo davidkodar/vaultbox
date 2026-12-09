@@ -78,6 +78,19 @@ class PackagingTests(unittest.TestCase):
                     MODULE.package(ROOT, binary, '0.2.1', 'x86_64', root / 'out', root / 'notices')
             self.assertFalse((root / 'out').exists())
 
+    def test_arch_recipe_builds_every_supported_architecture_natively(self):
+        from release_info import MACHINES, Published
+        recipe = (ROOT / 'packaging/arch/PKGBUILD').read_text()
+        self.assertIn('arch=(' + ' '.join(f"'{a}'" for a in MACHINES) + ')', recipe)
+        self.assertNotRegex(recipe, r'(x86_64|aarch64)-unknown-linux-gnu')
+        self.assertIn('"$CARCH-unknown-linux-gnu"', recipe)
+        # A published aarch64 record changes download links, not the recipe's architectures.
+        record = dict(Published.load(ROOT).record, architecture='aarch64')
+        rendered = Published(record).rendered_files(ROOT)
+        self.assertEqual(rendered['packaging/arch/PKGBUILD'], recipe)
+        self.assertEqual(rendered['packaging/arch/.SRCINFO'], (ROOT / 'packaging/arch/.SRCINFO').read_text())
+        self.assertIn('-aarch64.pkg.tar.zst', rendered['README.md'])
+
     def test_published_record_drives_readme_website_and_validates_artifact(self):
         from release_info import Published
         release = Published.load(ROOT)

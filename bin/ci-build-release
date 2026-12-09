@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+# Build, test, package and smoke-test a release inside an Arch Linux container
+# of the target architecture. Run as root from the mounted source checkout.
+# Environment: ARCH (x86_64|aarch64), VERSION (tag or ref name), SOURCE_COMMIT,
+# GITHUB_REF_TYPE, GITHUB_EVENT_NAME, HOST_UID, HOST_GID.
+set -euo pipefail
+: "${ARCH:?}" "${VERSION:?}" "${SOURCE_COMMIT:?}" "${GITHUB_REF_TYPE:?}" "${GITHUB_EVENT_NAME:?}" "${HOST_UID:?}" "${HOST_GID:?}"
+workspace="$(pwd)"
+# Give the checkout back to the runner even when a step fails.
+trap 'chown -R "$HOST_UID:$HOST_GID" "$workspace"' EXIT
+
+if [[ "$(uname -m)" != "$ARCH" ]]; then
+  echo "This container runs $(uname -m), not the requested $ARCH" >&2
+  exit 1
+fi
+
+pacman -Syu --noconfirm --needed git rust python pkgconf libglvnd libxkbcommon libxkbcommon-x11 wayland libx11 libxcursor libxi libxrandr rclone restic util-linux glib2 xdg-utils desktop-file-utils openssh fuse2 fuse3 libsecret
+
+VERSION="$(python3 - <<'PY'
+import os, re, tomllib
+tag = os.environ['VERSION']
+version = tomllib.load(open('Cargo.toml', 'rb'))['package']['version']
+if os.environ['GITHUB_REF_TYPE'] == 'tag':
+    if not re.fullmatch(r'v\d+\.\d+\.\d+', tag) or tag != 'v' + version:
+        raise SystemExit('Release tag must match the source version')
+elif os.environ['GITHUB_EVENT_NAME'] != 'workflow_dispatch':
+    raise SystemExit('Only release tags or explicit build checks are supported')
+print('v' + version)
+PY
+)"
+
+useradd --create-home builder
+mkdir -p /tmp/vaultbox-package "$workspace/dist"
+cp packaging/arch/PKGBUILD /tmp/vaultbox-package/PKGBUILD
+WORKSPACE="$workspace" python3 - <<'PY'
+import os, pathlib, re, tomllib
+p = pathlib.Path('/tmp/vaultbox-package/PKGBUILD')
+source = 'source=("vaultbox::git+file://' + os.environ['WORKSPACE'] + '#commit=' + os.environ['SOURCE_COMMIT'] + '")'
+text = re.sub(r'^source=.*$', lambda _: source, p.read_text(), flags=re.M)
+version = tomllib.load(open('Cargo.toml', 'rb'))['package']['version']
+text = re.sub(r'^pkgver=.*$', lambda _: 'pkgver=' + version, text, flags=re.M)
+p.write_text(text)
+PY
+chown -R builder:builder "$workspace" /tmp/vaultbox-package
+
+# Build and test the exact source commit. Arch Linux ARM's makepkg defaults to
+# .pkg.tar.xz; release assets and OmaStore expect zstd on every architecture.
+runuser -u builder -- env PKGEXT=.pkg.tar.zst bash -c 'cd /tmp/vaultbox-package && makepkg --noconfirm'
+cp /tmp/vaultbox-package/vaultbox-*-"$ARCH".pkg.tar.zst dist/
+runuser -u builder -- env VERSION="$VERSION" ARCH="$ARCH" OUTPUT="$workspace/dist" bash -c 'cd /tmp/vaultbox-package/src/vaultbox && python3 bin/package-release.py --version "${VERSION#v}" --arch "$ARCH" --binary /tmp/vaultbox-package/src/target/release/vaultbox --notices /tmp/vaultbox-package/src/target/THIRD_PARTY_LICENSES.txt --output "$OUTPUT"'
+
+# Install and smoke-test the Arch package. The minimal Arch image excludes
+# documentation by default; test the complete payload, as on a normal desktop.
+sed -i '/^NoExtract[[:space:]]*=/d' /etc/pacman.conf
+pacman -U --noconfirm dist/vaultbox-*-"$ARCH".pkg.tar.zst
+vaultbox --version
+pacman -Qkk vaultbox
+test -s /usr/share/doc/vaultbox/README.md
+test -s /usr/share/doc/vaultbox/SECURITY.md
+test -s /usr/share/doc/vaultbox/INSTALLATION.md
+desktop-file-validate /usr/share/applications/vaultbox.desktop
+pacman -R --noconfirm vaultbox
