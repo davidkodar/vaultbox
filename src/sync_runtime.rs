@@ -884,7 +884,25 @@ impl Service {
                     status.blocked = false;
                 }
                 self.set(&pair.id, State::Synced, None);
-                if *changes > 0 || *conflicts > 0 {
+                if let Work::First(reviewed) = &running.work {
+                    // A resync prints no per-path change counts; report the
+                    // reviewed preview, which is what the user approved.
+                    let mut detail = format!(
+                        "First sync between {} and {}: {} file(s) copied to the storage, {} copied to this computer, {} already the same.",
+                        pair.local.display(),
+                        pair.config.name,
+                        reviewed.to_cloud.len(),
+                        reviewed.to_local.len(),
+                        reviewed.same
+                    );
+                    if !reviewed.differ.is_empty() {
+                        detail.push_str(&format!(
+                            " {} file(s) differed: the newer version kept its name and the older one was kept as a .conflict copy.",
+                            reviewed.differ.len()
+                        ));
+                    }
+                    notices.push(entry("Succeeded", detail));
+                } else if *changes > 0 || *conflicts > 0 {
                     let mut detail = format!(
                         "{changes} change(s) synced between {} and {}.",
                         pair.local.display(),
@@ -1232,10 +1250,17 @@ mod tests {
         };
         assert_eq!(preview.to_cloud, vec!["notes/a.md", "notes/b.md"]);
         f.service.start_first_sync("minni", preview);
-        f.poll_until(Network::Available, |s| {
+        let notices = f.poll_until(Network::Available, |s| {
             s.status("minni")
                 .is_some_and(|st| st.state == State::Synced)
         });
+        // A first sync prints no per-path change counts, yet it is the
+        // biggest sync of all: it must always reach Activity.
+        assert!(
+            notices.iter().any(|n| matches!(n, Notice::History(e)
+                if e.outcome == "Succeeded" && e.detail.starts_with("First sync"))),
+            "{notices:?}"
+        );
         assert_eq!(fs::read_to_string(f.cloud.join("notes/a.md")).unwrap(), "a");
         assert!(
             !f.service.pairs()[0].needs_first_sync(),
