@@ -83,8 +83,13 @@ pub fn files() -> Files {
     Cache::new(Duration::from_secs(5), |path: PathBuf| path.is_file())
 }
 pub type Text = Cache<PathBuf, Result<String, String>>;
+/// Reads an exclusions file; one that does not exist yet is an empty list
+/// (like [`vaultbox::read_excludes`]).
 pub fn text() -> Text {
     Cache::new(Duration::from_secs(3600), |path: PathBuf| {
+        if matches!(path.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
+            return Ok(String::new());
+        }
         read_text(&path, 1024 * 1024).map_err(|e| format!("{e:#}"))
     })
 }

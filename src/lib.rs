@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     fs,
     io::Write,
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::Command,
 };
@@ -356,21 +357,41 @@ pub fn parse_df(text: &str) -> Result<Vec<Capacity>> {
     Ok(rows)
 }
 
+/// The exclusion patterns for editing. A file that does not exist yet (for
+/// example settings copied to a new computer) is an empty list; backups
+/// still refuse to run without the file.
+pub fn read_excludes(path: &Path) -> Result<String> {
+    match fs::read_to_string(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        result => Ok(result?),
+    }
+}
+
 pub fn save_excludes(path: &Path, original: &str, updated: &str) -> Result<()> {
     ensure!(!updated.contains('\0'), "Patterns cannot contain NUL");
-    let current = fs::read_to_string(path)?;
+    let current = read_excludes(path)?;
     ensure!(
         current == original,
         "Excludes changed externally; reopen the editor"
     );
-    let metadata = fs::symlink_metadata(path)?;
-    ensure!(
-        !metadata.file_type().is_symlink(),
-        "Refusing to replace a symlink; edit its target directly"
-    );
-    let mut tmp =
-        tempfile::NamedTempFile::new_in(path.parent().context("Missing parent directory")?)?;
-    tmp.as_file().set_permissions(metadata.permissions())?;
+    let parent = path.parent().context("Missing parent directory")?;
+    let permissions = match fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            ensure!(
+                !metadata.file_type().is_symlink(),
+                "Refusing to replace a symlink; edit its target directly"
+            );
+            metadata.permissions()
+        }
+        // First save on this computer: create the file, private to you.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir_all(parent)?;
+            fs::Permissions::from_mode(0o600)
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    tmp.as_file().set_permissions(permissions)?;
     tmp.write_all(updated.as_bytes())?;
     tmp.as_file().sync_all()?;
     tmp.persist(path)?;
@@ -380,6 +401,23 @@ pub fn save_excludes(path: &Path, original: &str, updated: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_missing_exclusions_file_is_an_empty_list_and_saving_creates_it() {
+        // Settings copied to a new computer point at an exclusions file
+        // that is not there yet.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("restic/excludes.txt");
+        assert_eq!(read_excludes(&path).unwrap(), "");
+        save_excludes(&path, "", "**/target\n").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "**/target\n");
+        assert_eq!(read_excludes(&path).unwrap(), "**/target\n");
+        // Another program creating the file meanwhile is still detected.
+        let other = dir.path().join("other.txt");
+        assert_eq!(read_excludes(&other).unwrap(), "");
+        fs::write(&other, "x\n").unwrap();
+        assert!(save_excludes(&other, "", "y\n").is_err());
+    }
+
     #[test]
     fn a_missing_mount_folder_is_simply_not_mounted() {
         // A fresh computer has no mount folders yet; saving settings or

@@ -403,7 +403,7 @@ impl Worker {
             }
             Action::Save(old, new) => save_excludes(&self.c.excludes, &old, &new),
             Action::ReloadExclusions => {
-                let text = fs::read_to_string(&self.c.excludes)?;
+                let text = vaultbox::read_excludes(&self.c.excludes)?;
                 let _ = self.tx.send(Event::Exclusions(text));
                 Ok(())
             }
