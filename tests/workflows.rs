@@ -31,6 +31,8 @@ esac
     fs::write(home.join("password"), "fixture").unwrap();
     fs::set_permissions(home.join("password"), fs::Permissions::from_mode(0o600)).unwrap();
     fs::write(&config.excludes, "target\n").unwrap();
+    // A mounted folder always exists; the fake mountpoint reads the marker.
+    fs::create_dir_all(&config.backup_mount).unwrap();
     fs::write(home.join("mounted"), "").unwrap();
     let path = home.join("config.toml");
     fs::write(&path, toml::to_string(&config).unwrap()).unwrap();

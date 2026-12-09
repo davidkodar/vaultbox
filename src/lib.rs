@@ -306,6 +306,14 @@ pub fn run(cmd: &mut Command) -> Result<()> {
     Ok(())
 }
 pub fn mounted(path: &Path) -> Result<bool> {
+    // A folder that does not exist yet (a fresh computer) is not mounted.
+    // Only "not found" counts: a stale network mount also fails to stat,
+    // and must still be reported instead of hidden.
+    if let Err(e) = std::fs::symlink_metadata(path)
+        && e.kind() == std::io::ErrorKind::NotFound
+    {
+        return Ok(false);
+    }
     let status = Command::new("mountpoint")
         .arg("-q")
         .arg("--")
@@ -372,6 +380,15 @@ pub fn save_excludes(path: &Path, original: &str, updated: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_missing_mount_folder_is_simply_not_mounted() {
+        // A fresh computer has no mount folders yet; saving settings or
+        // switching storages must not fail because of that.
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!mounted(&dir.path().join("hetzner-backup")).unwrap());
+        assert!(!mounted(dir.path()).unwrap());
+    }
+
     #[test]
     fn mounted_storage_identities_preserve_disks_and_reject_unsafe_network_paths() {
         let mut disk: DriveIdentity = serde_json::from_value(serde_json::json!({
