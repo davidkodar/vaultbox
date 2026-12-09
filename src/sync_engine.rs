@@ -520,7 +520,9 @@ fn parse_pending(line: &str) -> Option<Pending> {
         Change::Deleted
     } else if body.contains("File is new") {
         Change::New
-    } else if body.contains("File changed") {
+    } else if body.contains("File changed") || body.contains("File ") {
+        // Any other per-file line counts as a change, so an unexpected
+        // kind makes a reviewed list differ instead of slipping through.
         Change::Changed
     } else {
         return None;
@@ -636,6 +638,7 @@ mod tests {
             let places = Locations {
                 home: root.clone(),
                 config: root.join("config/vaultbox"),
+                rclone_config: root.join("config/rclone/rclone.conf"),
                 state: root.join("state/vaultbox/sync"),
                 safety: root.join("data/vaultbox/sync-safety"),
             };
@@ -748,6 +751,15 @@ mod tests {
         assert_eq!(
             (p.side, p.change, p.path.as_str()),
             (Side::Local, Change::Deleted, "notes/a.md")
+        );
+        let odd = parse_pending("NOTICE: - Path2    File is something new - notes/b.md").unwrap();
+        assert_eq!(
+            (odd.side, odd.change),
+            (Side::Cloud, Change::Changed),
+            "an unknown per-file line still counts, so a reviewed list cannot miss it"
+        );
+        assert!(
+            parse_pending("NOTICE: - Path1    Queue copy to Path2       - b/change.md").is_none()
         );
         let lines = |s: &str| {
             let mut output = Output::default();

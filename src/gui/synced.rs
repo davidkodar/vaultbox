@@ -2,7 +2,7 @@
 //! per-frame tick that drives the sync lane.
 use super::*;
 use crate::{
-    sync_engine::{Change, Pending, Preview, Side},
+    sync_engine::Preview,
     sync_pairs::{DEFAULT_EXCLUDES, Pair, SAFETY_DAYS},
     sync_runtime::{Notice, Review, Service, State as SyncState, SyncContext, short_time},
 };
@@ -21,11 +21,15 @@ pub(crate) struct SyncedUi {
 struct Outbox {
     tx: mpsc::Sender<(PathBuf, Notice)>,
     errors: Receiver<String>,
+    /// Notices sent but not delivered yet; closing waits for them.
+    pending: Arc<std::sync::atomic::AtomicUsize>,
 }
 impl Outbox {
     fn start() -> Self {
         let (tx, rx) = mpsc::channel::<(PathBuf, Notice)>();
         let (report, errors) = mpsc::channel();
+        let pending = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let delivered = pending.clone();
         thread::spawn(move || {
             for (history_path, notice) in rx {
                 let failure = match notice {
@@ -45,9 +49,20 @@ impl Outbox {
                 if let Some(failure) = failure {
                     let _ = report.send(failure);
                 }
+                delivered.fetch_sub(1, Ordering::SeqCst);
             }
         });
-        Self { tx, errors }
+        Self {
+            tx,
+            errors,
+            pending,
+        }
+    }
+    fn send(&self, history_path: PathBuf, notice: Notice) {
+        self.pending.fetch_add(1, Ordering::SeqCst);
+        if self.tx.send((history_path, notice)).is_err() {
+            self.pending.fetch_sub(1, Ordering::SeqCst);
+        }
     }
 }
 
@@ -115,12 +130,20 @@ impl Gui {
         f(&mut self.sync, &context)
     }
 
+    /// Nothing of the sync lane is left to finish: closing may proceed.
+    pub(super) fn sync_settled(&self) -> bool {
+        self.sync.idle()
+            && self
+                .synced_ui
+                .outbox
+                .as_ref()
+                .is_none_or(|o| o.pending.load(Ordering::SeqCst) == 0)
+    }
+
     /// Advances synced folders every frame (also while hidden in the tray)
     /// and delivers their Activity entries and notifications.
     pub(super) fn sync_tick(&mut self) {
-        if self.execution.stopping() {
-            self.sync.cancel_all();
-        }
+        self.sync.set_closing(self.execution.stopping());
         let notices = self.with_sync(|sync, context| sync.poll(context));
         let outbox = self.synced_ui.outbox.get_or_insert_with(Outbox::start);
         for notice in notices {
@@ -129,7 +152,7 @@ impl Gui {
                 Notice::Notify { .. } if !self.catalog.settings.notifications => continue,
                 Notice::Notify { .. } => {}
             }
-            let _ = outbox.tx.send((self.history_path.clone(), notice));
+            outbox.send(self.history_path.clone(), notice);
         }
         if let Ok(error) = outbox.errors.try_recv() {
             self.error = Some(error);
@@ -207,7 +230,10 @@ impl Gui {
                     format!("Synced folders could not be loaded, so none are running: {error}"),
                 );
             }
-            if let Some(error) = self.sync.save_error() {
+            for error in [self.sync.save_error(), self.sync.status_error()]
+                .into_iter()
+                .flatten()
+            {
                 ui.colored_label(ui.visuals().error_fg_color, error);
             }
             self.sync_startup_banner(ui);
@@ -431,7 +457,7 @@ impl Gui {
         }
     }
 
-    fn show_preview(&mut self, ui: &mut egui::Ui, pair: &Pair, preview: Preview, busy: bool) {
+    fn show_preview(&mut self, ui: &mut egui::Ui, pair: &Pair, preview: Arc<Preview>, busy: bool) {
         let nothing =
             preview.to_cloud.is_empty() && preview.to_local.is_empty() && preview.differ.is_empty();
         if nothing {
@@ -473,7 +499,7 @@ impl Gui {
                 )
                 .clicked()
             {
-                self.sync.start_first_sync(&pair.id, preview.clone());
+                self.sync.start_first_sync(&pair.id, (*preview).clone());
             }
             if ui.button("Cancel").clicked() {
                 self.sync.review.remove(&pair.id);
@@ -509,39 +535,27 @@ impl Gui {
                     self.sync.request_pending(&pair.id);
                 }
             }
-            Some(Review::Pending(pending)) => {
-                let deleted = |side: Side| -> Vec<String> {
-                    pending
-                        .iter()
-                        .filter(|p: &&Pending| p.side == side && p.change == Change::Deleted)
-                        .map(|p| p.path.clone())
-                        .collect()
-                };
+            Some(Review::Pending(review)) => {
                 list(
                     ui,
                     format!(
                         "{} deleted on this computer → will be deleted from the storage",
-                        deleted(Side::Local).len()
+                        review.deleted_here.len()
                     ),
-                    &deleted(Side::Local),
+                    &review.deleted_here,
                 );
                 list(
                     ui,
                     format!(
                         "{} deleted in the storage → will be deleted here",
-                        deleted(Side::Cloud).len()
+                        review.deleted_in_storage.len()
                     ),
-                    &deleted(Side::Cloud),
+                    &review.deleted_in_storage,
                 );
-                let changed: Vec<String> = pending
-                    .iter()
-                    .filter(|p| p.change != Change::Deleted)
-                    .map(|p| p.path.clone())
-                    .collect();
                 list(
                     ui,
-                    format!("{} new or changed files", changed.len()),
-                    &changed,
+                    format!("{} new or changed files", review.new_or_changed.len()),
+                    &review.new_or_changed,
                 );
                 ui.label(format!(
                     "If you continue, deleted and overwritten files are kept for {SAFETY_DAYS} days in the safety folder. If this looks wrong (for example a drive or folder went missing), keep it stopped and check the folder first."
@@ -551,7 +565,7 @@ impl Gui {
                         .add_enabled(!busy, egui::Button::new("Continue sync"))
                         .clicked()
                     {
-                        self.sync.force_reviewed(&pair.id, pending.clone());
+                        self.sync.force_reviewed(&pair.id, review.changes.clone());
                     }
                     if ui.button("Keep stopped").clicked() {
                         self.sync.review.remove(&pair.id);

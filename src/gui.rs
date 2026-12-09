@@ -3819,7 +3819,7 @@ impl Gui {
         }
         // Closing waits for a cancelled sync to stop and for settings saves.
         let adapter_busy =
-            self.legacy_permit.is_some() || self.setup_running() || !self.sync.idle();
+            self.legacy_permit.is_some() || self.setup_running() || !self.sync_settled();
         match self.workbench.stop_outcome(adapter_busy) {
             crate::job_runtime::StopOutcome::Ready => {
                 self.pending = None;

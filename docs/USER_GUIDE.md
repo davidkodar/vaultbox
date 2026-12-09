@@ -460,7 +460,7 @@ not changed by synced folders.
    storage (it is created if it does not exist yet).
 3. Choose how often Vaultbox checks the storage for changes (every 5 minutes by
    default). Changes on this computer sync about 5 seconds after you stop
-   editing; a file that keeps changing still syncs at least once a minute.
+   editing; a file that keeps changing syncs at the next storage check.
 4. Save. Vaultbox checks the folder and that the storage answers before it
    saves. Then select **Preview first sync**.
 
@@ -468,8 +468,10 @@ Vaultbox refuses folders it should not sync: your whole home folder, folders
 reached through a link, folders inside a mounted cloud drive (sync talks to the
 storage directly, never through a mount such as `~/GoogleDrive`), folders with
 another drive mounted inside, folders that overlap another synced folder, and
-Vaultbox's own folders (its settings, which can hold password files, and its
-records).
+Vaultbox's own folders (its settings, credentials and records), rclone's
+configuration, and folders holding a backup password file. Two synced folders
+may not overlap in the same place on a storage, also when two storages point
+at the same place.
 
 ### The first sync
 
@@ -483,6 +485,22 @@ Changing a folder's **Files to skip** list, moving it to another folder or
 storage, or changing where the storage itself points needs a new reviewed
 first sync. So does a sync whose records were lost or damaged: the folder then
 shows **Preview first sync** again, and nothing is changed until you confirm.
+
+### Managing synced folders
+
+Each folder's card shows its state, the last sync and any conflict copies, and
+has these buttons:
+
+- **Sync now** syncs at once instead of waiting for the next check.
+- **Pause** / **Resume** stops and restarts syncing this folder (a running
+  sync is stopped safely).
+- **Open folder** opens the folder on this computer in your file manager.
+- **Open safety folder** opens the copies of files a sync overwrote or
+  deleted.
+- **Edit** changes the name, folders, storage, check interval or files to
+  skip.
+- **Remove** stops syncing the folder. Its files stay where they are, on this
+  computer and in the storage, and so do its safety copies.
 
 ### Conflicts
 
@@ -557,9 +575,10 @@ runs. Only your user can read it. It contains no credentials or file contents:
 ```
 
 `state` is one of `synced`, `syncing`, `waiting`, `paused`, `error` or
-`needs_review`. Times are Unix seconds or `null`. A file older than about 20
-minutes means Vaultbox is not running (except for paused folders). A changed
-shape will use a new `version`.
+`needs_review`. Times are Unix seconds or `null`. The whole file, paused
+folders included, is rewritten at least every 5 minutes, so a file older than
+about 20 minutes means Vaultbox is not running. A changed shape will use a new
+`version`.
 
 Example: the Minni notes app saves notes in `~/Documents/Minni` and works
 offline. A synced folder from `~/Documents/Minni` to a folder in an encrypted

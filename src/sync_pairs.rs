@@ -177,7 +177,25 @@ fn remote_overlap(a: &str, b: &str) -> bool {
     a[..n] == b[..n]
 }
 
-/// Pairs must not share files with each other, locally or on the same storage.
+/// Where a storage keeps synced folders, as rclone sees it ("" if invalid).
+/// Two storages with the same root are the same place.
+pub fn storage_root(config: &Config) -> String {
+    remote_in(config, "")
+}
+
+/// `path` inside the storage `config` describes, as rclone sees it.
+pub fn remote_in(config: &Config, path: &str) -> String {
+    crate::operations::Runtime {
+        config,
+        password: "",
+        rclone_config: None,
+    }
+    .remote(path)
+    .unwrap_or_default()
+}
+
+/// Pairs must not share files with each other, locally or in the same place
+/// on a storage (also when two storages point at the same place).
 pub fn check_overlaps(items: &[Pair]) -> Result<()> {
     for (i, a) in items.iter().enumerate() {
         for b in &items[i + 1..] {
@@ -188,7 +206,9 @@ pub fn check_overlaps(items: &[Pair]) -> Result<()> {
                     b.name
                 );
             }
-            if a.provider_id == b.provider_id && remote_overlap(&a.remote_path, &b.remote_path) {
+            let same_storage = a.provider_id == b.provider_id
+                || storage_root(&a.config) == storage_root(&b.config);
+            if same_storage && remote_overlap(&a.remote_path, &b.remote_path) {
                 bail!(
                     "\"{}\" and \"{}\" use overlapping folders on the same storage",
                     a.name,
@@ -228,8 +248,11 @@ pub fn check_local(pair: &Pair, forbidden: &Forbidden, mountinfo: &str) -> Resul
         "Choose a specific folder, not your home folder or a folder that contains it"
     );
     for path in &forbidden.paths {
+        // Compare real locations too: a protected folder reached through a
+        // link (for example a linked ~/.config) is still protected.
+        let real = fs::canonicalize(path).unwrap_or_else(|_| path.clone());
         ensure!(
-            !paths_overlap(local, path),
+            !paths_overlap(local, path) && !paths_overlap(local, &real),
             "The local folder overlaps a folder Vaultbox manages: {}",
             path.display()
         );
@@ -394,6 +417,8 @@ pub struct Locations {
     pub home: PathBuf,
     /// $XDG_CONFIG_HOME/vaultbox: settings and password files.
     pub config: PathBuf,
+    /// rclone's own configuration, which holds storage credentials.
+    pub rclone_config: PathBuf,
     /// $XDG_STATE_HOME/vaultbox/sync: bisync listings, filter files, locks.
     pub state: PathBuf,
     /// $XDG_DATA_HOME/vaultbox/sync-safety: local overwritten/deleted files.
@@ -406,18 +431,27 @@ impl Locations {
                 .map(PathBuf::from)
                 .unwrap_or_else(|| home.join(fallback))
         };
+        let rclone_config = std::env::var_os("RCLONE_CONFIG")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| dir("XDG_CONFIG_HOME", ".config").join("rclone/rclone.conf"));
         Self {
             home: home.to_path_buf(),
             config: dir("XDG_CONFIG_HOME", ".config").join("vaultbox"),
+            rclone_config,
             state: dir("XDG_STATE_HOME", ".local/state").join("vaultbox/sync"),
             safety: dir("XDG_DATA_HOME", ".local/share").join("vaultbox/sync-safety"),
         }
     }
-    /// Vaultbox's own private folders (settings, password files, journals,
-    /// sync records and safety copies). None of them may be synced.
+    /// Vaultbox's own private folders (settings, credential stores, journals,
+    /// sync records and safety copies) and rclone's credentials file. Nothing
+    /// that contains one of them may be synced.
     pub fn private_folders(&self) -> Vec<PathBuf> {
+        // Recovery secrets are always written here, whatever XDG says.
+        let secrets = self.home.join(".config/vaultbox");
         [
             Some(self.config.as_path()),
+            Some(secrets.as_path()),
+            Some(self.rclone_config.as_path()),
             self.state.parent(),
             self.safety.parent(),
         ]
@@ -512,6 +546,7 @@ pub(crate) mod tests {
         let places = Locations {
             home: home.clone(),
             config: home.join(".config/vaultbox"),
+            rclone_config: home.join(".config/rclone/rclone.conf"),
             state: home.join(".local/state/vaultbox/sync"),
             safety: home.join(".local/share/vaultbox/sync-safety"),
         };
@@ -523,6 +558,7 @@ pub(crate) mod tests {
             ".config/vaultbox",
             ".local/state/vaultbox",
             ".local/share/vaultbox",
+            ".config/rclone",
             ".config",
         ] {
             let folder = home.join(private);
@@ -536,6 +572,15 @@ pub(crate) mod tests {
         let notes = home.join("Notes");
         fs::create_dir(&notes).unwrap();
         check_local(&pair(&home, "a", &notes, "Notes"), &forbidden, "").unwrap();
+        // A protected folder reached through a link is still protected.
+        fs::create_dir_all(home.join("real-config/vaultbox")).unwrap();
+        std::os::unix::fs::symlink(home.join("real-config"), home.join("linked-config")).unwrap();
+        let linked = Forbidden {
+            home: home.clone(),
+            paths: vec![home.join("linked-config/vaultbox")],
+        };
+        let real = pair(&home, "a", &home.join("real-config"), "Notes");
+        assert!(check_local(&real, &linked, "").is_err());
     }
 
     pub fn pair(root: &Path, id: &str, local: &Path, remote_path: &str) -> Pair {
@@ -625,8 +670,13 @@ pub(crate) mod tests {
         assert!(check_overlaps(&[a.clone(), nested_local]).is_err());
         let nested_remote = pair(d.path(), "b", Path::new("/home/u/Work"), "Notes/sub");
         assert!(check_overlaps(&[a.clone(), nested_remote.clone()]).is_err());
+        // A second storage pointing at the same place is the same place.
+        let mut same_place = nested_remote.clone();
+        same_place.provider_id = "other".into();
+        assert!(check_overlaps(&[a.clone(), same_place]).is_err());
         let mut other_storage = nested_remote;
         other_storage.provider_id = "other".into();
+        other_storage.config.vault_remote = "elsewhere:".into();
         check_overlaps(&[a.clone(), other_storage]).unwrap();
         let sibling = pair(d.path(), "b", Path::new("/home/u/NotesOld"), "NotesOld");
         check_overlaps(&[a, sibling]).unwrap();

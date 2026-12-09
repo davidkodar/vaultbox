@@ -8,10 +8,10 @@ use crate::{
     history,
     network_status::State as Network,
     operations,
-    sync_engine::{Engine, Outcome, Pending, Preview, check_reachable},
+    sync_engine::{Change, Engine, Outcome, Pending, Preview, Side, check_reachable},
     sync_pairs::{
         Established, Forbidden, Locations, Pair, Pairs, check_local, check_overlaps,
-        conflict_copies,
+        conflict_copies, remote_in, storage_root,
     },
     sync_watch::{Event, Resume, Watcher},
 };
@@ -30,13 +30,16 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use vaultbox::{Config, catalog::Profile};
+use vaultbox::catalog::Profile;
 
 /// Keep the status file fresh so readers can tell Vaultbox is running.
 const HEARTBEAT: Duration = Duration::from_secs(300);
 /// Notify once when a pair has been unable to sync for this long.
 const ALERT_AFTER: u64 = 1800;
 const CLEAN_EVERY: u64 = 86400;
+/// A cancelled sync that has not stopped after this long is stuck in the
+/// system (for example on a hung network drive); closing stops waiting.
+const GIVE_UP_AFTER: Duration = Duration::from_secs(15);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -158,37 +161,22 @@ pub fn short_time(secs: u64) -> String {
     }
 }
 
-/// Where a storage's synced folders live, as rclone sees it. Two settings
-/// with the same root sync to the same place.
-fn storage_root(config: &Config) -> String {
-    operations::Runtime {
-        config,
-        password: "",
-        rclone_config: None,
-    }
-    .remote("")
-    .unwrap_or_default()
-}
-
 /// Pure per-pair scheduling in monotonic milliseconds.
 #[derive(Clone, Debug, Default)]
 pub struct Timer {
     local_due: Option<u64>,
     poll_due: Option<u64>,
-    first_change: Option<u64>,
     backoff: usize,
 }
 impl Timer {
     /// Quiet time after the last local change before syncing.
     pub const DEBOUNCE: u64 = 5_000;
-    /// A file that keeps changing (for example a log) still syncs at least
-    /// this often instead of never.
-    pub const MAX_DELAY: u64 = 60_000;
     const BACKOFF: [u64; 4] = [60_000, 120_000, 300_000, 600_000];
 
+    /// Each change restarts the quiet period. A file that never stops
+    /// changing still syncs at the regular cloud check.
     pub fn local_change(&mut self, now: u64) {
-        let first = *self.first_change.get_or_insert(now);
-        self.local_due = Some((now + Self::DEBOUNCE).min(first + Self::MAX_DELAY));
+        self.local_due = Some(now + Self::DEBOUNCE);
     }
     pub fn trigger(&mut self, now: u64) {
         self.poll_due = Some(self.poll_due.map_or(now, |d| d.min(now)));
@@ -244,13 +232,42 @@ pub enum Notice {
     Notify { title: String, body: String },
 }
 
-/// Results of review steps the Synced folders page shows.
+/// Results of review steps the Synced folders page shows. Shared, so the
+/// page can draw them every frame without copying long lists.
 #[derive(Clone, Debug)]
 pub enum Review {
     Loading,
-    Preview(Preview),
-    Pending(Vec<Pending>),
+    Preview(Arc<Preview>),
+    Pending(Arc<PendingReview>),
     Error(String),
+}
+
+/// What continuing past a safety stop would do, grouped once for display.
+#[derive(Debug)]
+pub struct PendingReview {
+    /// Exactly what the user reviews; continuing requires it unchanged.
+    pub changes: Vec<Pending>,
+    pub deleted_here: Vec<String>,
+    pub deleted_in_storage: Vec<String>,
+    pub new_or_changed: Vec<String>,
+}
+impl PendingReview {
+    pub fn new(changes: Vec<Pending>) -> Self {
+        let paths = |keep: &dyn Fn(&Pending) -> bool| -> Vec<String> {
+            changes
+                .iter()
+                .filter(|p| keep(p))
+                .map(|p| p.path.clone())
+                .collect()
+        };
+        let deleted = |side| move |p: &Pending| p.side == side && p.change == Change::Deleted;
+        Self {
+            deleted_here: paths(&deleted(Side::Local)),
+            deleted_in_storage: paths(&deleted(Side::Cloud)),
+            new_or_changed: paths(&|p| p.change != Change::Deleted),
+            changes,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -283,24 +300,25 @@ enum Done {
     FirstSync(Result<Outcome, String>),
     Pending(Result<Vec<Pending>, String>),
 }
-impl Done {
-    /// The result when the folder check refused to start the work.
-    fn refused(work: &Work, message: String) -> Self {
-        match work {
-            Work::Sync { .. } | Work::Continue(_) => Self::Sync(Outcome::Failed(message)),
-            Work::Preview => Self::Preview(Err(message)),
-            Work::FirstSync(_) => Self::FirstSync(Err(message)),
-            Work::Pending => Self::Pending(Err(message)),
-        }
-    }
-}
 struct Running {
     id: String,
     work: Work,
     manual: bool,
     started: u64,
     cancel: Arc<AtomicBool>,
-    rx: Receiver<(Done, usize)>,
+    /// When the run was asked to stop (paused or closing).
+    cancelled_at: Option<Instant>,
+    /// The finished work and the conflict copies counted after it.
+    rx: Receiver<(Done, Option<usize>)>,
+}
+impl Running {
+    fn cancel(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+        self.cancelled_at.get_or_insert_with(Instant::now);
+    }
+    fn cancelled(&self) -> bool {
+        self.cancelled_at.is_some()
+    }
 }
 
 /// A save waiting for its folder and storage checks.
@@ -309,29 +327,22 @@ struct EditCheck {
     rx: Receiver<Result<(), String>>,
 }
 
-/// Saves synced-folder settings on its own thread, in order, and removes
-/// sync records only after the save that made them obsolete succeeded.
-struct Store {
-    tx: Sender<(Vec<Pair>, Vec<PathBuf>)>,
+/// Does file writes on its own thread, in order, so the window never waits
+/// for the disk. Counts unfinished writes, so closing can wait for them.
+struct Writer<T> {
+    tx: Sender<T>,
     rx: Receiver<Result<(), String>>,
     in_flight: usize,
 }
-impl Store {
-    fn start(path: PathBuf, mut pairs: Pairs) -> Self {
-        let (tx, requests) = mpsc::channel::<(Vec<Pair>, Vec<PathBuf>)>();
+impl<T: Send + 'static> Writer<T> {
+    fn start(name: &str, mut write: impl FnMut(T) -> Result<()> + Send + 'static) -> Self {
+        let (tx, requests) = mpsc::channel::<T>();
         let (results, rx) = mpsc::channel();
         let _ = std::thread::Builder::new()
-            .name("vaultbox-sync-settings".into())
+            .name(name.into())
             .spawn(move || {
-                while let Ok((items, obsolete)) = requests.recv() {
-                    pairs.items = items;
-                    let result = pairs.save(&path).map_err(|e| format!("{e:#}"));
-                    if result.is_ok() {
-                        for dir in obsolete {
-                            let _ = fs::remove_dir_all(dir);
-                        }
-                    }
-                    let _ = results.send(result);
+                for request in requests {
+                    let _ = results.send(write(request).map_err(|e| format!("{e:#}")));
                 }
             });
         Self {
@@ -340,23 +351,35 @@ impl Store {
             in_flight: 0,
         }
     }
-    fn save(&mut self, pairs: &[Pair], obsolete: Vec<PathBuf>) {
-        if self.tx.send((pairs.to_vec(), obsolete)).is_ok() {
+    fn send(&mut self, request: T) {
+        if self.tx.send(request).is_ok() {
             self.in_flight += 1;
         }
     }
-    /// Results of finished saves: the last error, if any.
-    fn drain(&mut self) -> Option<Result<(), String>> {
+    /// The result of the most recent finished write, if any finished. Every
+    /// write is a complete snapshot, so a later success supersedes an
+    /// earlier failure.
+    fn latest(&mut self) -> Option<Result<(), String>> {
         let mut last = None;
         for result in self.rx.try_iter() {
             self.in_flight = self.in_flight.saturating_sub(1);
-            last = Some(match (last, result) {
-                (Some(Err(e)), Ok(())) => Err(e),
-                (_, result) => result,
-            });
+            last = Some(result);
         }
         last
     }
+}
+
+/// Saves the pair list, then deletes the sync records it made obsolete:
+/// only after the save succeeded.
+fn settings_writer(path: PathBuf, mut pairs: Pairs) -> Writer<(Vec<Pair>, Vec<PathBuf>)> {
+    Writer::start("vaultbox-sync-settings", move |(items, obsolete)| {
+        pairs.items = items;
+        pairs.save(&path)?;
+        for dir in obsolete {
+            let _ = fs::remove_dir_all(dir);
+        }
+        Ok(())
+    })
 }
 
 pub struct Service {
@@ -364,7 +387,8 @@ pub struct Service {
     pairs: Pairs,
     load_error: Option<String>,
     save_error: Option<String>,
-    store: Store,
+    status_error: Option<String>,
+    store: Writer<(Vec<Pair>, Vec<PathBuf>)>,
     edit: Option<EditCheck>,
     edit_result: Option<Result<(), String>>,
     status: HashMap<String, Status>,
@@ -382,24 +406,9 @@ pub struct Service {
     dirty: bool,
     stopping: bool,
     last_clean: HashMap<String, u64>,
-    writer: Sender<StatusFile>,
+    status_writer: Writer<StatusFile>,
     /// Tests point rclone at a fixture configuration; the app uses the default.
     rclone_config: Option<PathBuf>,
-}
-
-fn status_writer(path: PathBuf) -> Sender<StatusFile> {
-    let (tx, rx) = mpsc::channel::<StatusFile>();
-    let _ = std::thread::Builder::new()
-        .name("vaultbox-sync-status".into())
-        .spawn(move || {
-            while let Ok(mut latest) = rx.recv() {
-                for newer in rx.try_iter() {
-                    latest = newer;
-                }
-                let _ = write_status(&path, &latest);
-            }
-        });
-    tx
 }
 
 impl Service {
@@ -414,12 +423,18 @@ impl Service {
             .and_then(|t| serde_json::from_str(&t).ok())
             .filter(|f: &StatusFile| f.version == 1);
         let mut service = Self {
-            writer: status_writer(places.status_file()),
-            store: Store::start(places.pairs_file(), pairs.clone()),
+            status_writer: {
+                let path = places.status_file();
+                Writer::start("vaultbox-sync-status", move |file| {
+                    write_status(&path, &file)
+                })
+            },
+            store: settings_writer(places.pairs_file(), pairs.clone()),
             places,
             pairs,
             load_error,
             save_error: None,
+            status_error: None,
             edit: None,
             edit_result: None,
             status: HashMap::new(),
@@ -483,8 +498,7 @@ impl Service {
         self.status.get(id)
     }
     pub fn busy(&self, id: &str) -> bool {
-        self.running.as_ref().is_some_and(|r| r.id == id)
-            || self.queued.iter().any(|(q, ..)| q == id)
+        self.is_running(id) || self.queued.iter().any(|(q, ..)| q == id)
     }
     pub fn running(&self) -> Option<&str> {
         self.running.as_ref().map(|r| r.id.as_str())
@@ -497,9 +511,27 @@ impl Service {
     pub fn take_edit_result(&mut self) -> Option<Result<(), String>> {
         self.edit_result.take()
     }
-    /// Nothing is running or being saved: safe to close.
+    /// Safe to close: no sync is running (or a cancelled one is stuck and
+    /// has been given up on) and every settings and status write finished.
+    /// A save still being checked is simply dropped when closing.
     pub fn idle(&self) -> bool {
-        self.running.is_none() && self.edit.is_none() && self.store.in_flight == 0
+        let stopped = self
+            .running
+            .as_ref()
+            .is_none_or(|r| r.cancelled_at.is_some_and(|t| t.elapsed() >= GIVE_UP_AFTER));
+        stopped && self.store.in_flight == 0 && self.status_writer.in_flight == 0
+    }
+    /// Set when the status file could not be written.
+    pub fn status_error(&self) -> Option<&str> {
+        self.status_error.as_deref()
+    }
+    fn is_running(&self, id: &str) -> bool {
+        self.running.as_ref().is_some_and(|r| r.id == id)
+    }
+    /// Saves the pair list in the background; `obsolete` sync records are
+    /// deleted once the save succeeded.
+    fn save_pairs(&mut self, obsolete: Vec<PathBuf>) {
+        self.store.send((self.pairs.items.clone(), obsolete));
     }
     /// False when the folder could not be watched (too many folders for the
     /// system's watch limit); it then syncs on its cloud check only.
@@ -548,6 +580,8 @@ impl Service {
         for profile in ctx.profiles {
             paths.push(profile.config.vault_mount.clone());
             paths.push(profile.config.backup_mount.clone());
+            // A folder holding a backup password file would upload it.
+            paths.extend(profile.config.password_file.clone());
         }
         paths.retain(|p| p.is_absolute() && p != Path::new("/"));
         Forbidden {
@@ -655,7 +689,7 @@ impl Service {
             };
             let id = saved.id.clone();
             self.pairs.items = self.with_pair(&saved);
-            self.store.save(&self.pairs.items, obsolete);
+            self.save_pairs(obsolete);
             if moved {
                 self.review.remove(&id);
             }
@@ -675,8 +709,7 @@ impl Service {
             "Wait for this folder's sync to finish before removing it"
         );
         self.pairs.items.retain(|p| p.id != id);
-        self.store
-            .save(&self.pairs.items, vec![self.places.workdir(id)]);
+        self.save_pairs(vec![self.places.workdir(id)]);
         self.status.remove(id);
         self.timers.remove(id);
         self.review.remove(id);
@@ -692,7 +725,7 @@ impl Service {
             .find(|p| p.id == id)
             .context("Synced folder not found")?;
         pair.enabled = enabled;
-        self.store.save(&self.pairs.items, vec![]);
+        self.save_pairs(vec![]);
         if enabled {
             let now = self.ms();
             self.timers.entry(id.into()).or_default().trigger(now);
@@ -700,10 +733,10 @@ impl Service {
                 status.state = State::Waiting;
                 status.message = Some("Resumed; syncing shortly".into());
             }
-        } else if let Some(running) = &self.running
+        } else if let Some(running) = &mut self.running
             && running.id == id
         {
-            running.cancel.store(true, Ordering::Relaxed);
+            running.cancel();
         }
         self.dirty = true;
         Ok(())
@@ -713,7 +746,7 @@ impl Service {
     fn update_pair(&mut self, id: &str, change: impl FnOnce(&mut Pair)) {
         if let Some(pair) = self.pairs.items.iter_mut().find(|p| p.id == id) {
             change(pair);
-            self.store.save(&self.pairs.items, vec![]);
+            self.save_pairs(vec![]);
         }
     }
 
@@ -723,8 +756,9 @@ impl Service {
     fn follow_storages(&mut self, ctx: &SyncContext) {
         let mut changed = false;
         let mut moved_ids = vec![];
+        let running = self.running().map(str::to_owned);
         for pair in &mut self.pairs.items {
-            if self.running.as_ref().is_some_and(|r| r.id == pair.id) {
+            if running.as_ref() == Some(&pair.id) {
                 continue;
             }
             let Some(profile) = ctx.profiles.iter().find(|p| p.id == pair.provider_id) else {
@@ -742,7 +776,7 @@ impl Service {
             changed = true;
         }
         if changed {
-            self.store.save(&self.pairs.items, vec![]);
+            self.save_pairs(vec![]);
             self.dirty = true;
         }
         for id in moved_ids {
@@ -803,13 +837,24 @@ impl Service {
         self.queued.retain(|(q, ..)| q != id);
         self.queued.push((id.into(), work, manual));
     }
-    /// Stops for good (Vaultbox is closing): cancels the running sync and
-    /// starts nothing new. Keep polling until [`Service::idle`].
-    pub fn cancel_all(&mut self) {
-        self.stopping = true;
+    /// Follows Vaultbox closing. While closing, the running sync is
+    /// cancelled, a save still being checked is dropped and nothing new
+    /// starts; keep polling until [`Service::idle`]. If the user keeps
+    /// Vaultbox open after all, syncing simply resumes.
+    pub fn set_closing(&mut self, closing: bool) {
+        if closing == self.stopping {
+            return;
+        }
+        self.stopping = closing;
+        if !closing {
+            return;
+        }
         self.queued.clear();
-        if let Some(running) = &self.running {
-            running.cancel.store(true, Ordering::Relaxed);
+        self.edit = None;
+        // Requests that will never run must not wait forever on the page.
+        self.review.retain(|_, r| !matches!(r, Review::Loading));
+        if let Some(running) = &mut self.running {
+            running.cancel();
         }
     }
 
@@ -855,18 +900,22 @@ impl Service {
     /// Advances triggers and the running sync. Call often (every frame is
     /// fine): it never waits for the disk or the network.
     pub fn poll(&mut self, ctx: &SyncContext) -> Vec<Notice> {
-        match self.store.drain() {
-            Some(Ok(())) => self.save_error = None,
-            Some(Err(e)) => {
-                self.save_error = Some(format!(
-                    "Synced folder changes could not be saved: {e}. They apply until Vaultbox closes."
-                ))
-            }
-            None => {}
+        if let Some(result) = self.store.latest() {
+            self.save_error = result.err().map(|e| {
+                format!("Synced folder changes could not be saved: {e}. They apply until Vaultbox closes.")
+            });
+        }
+        if let Some(result) = self.status_writer.latest() {
+            self.status_error = result
+                .err()
+                .map(|e| format!("The sync status file could not be written: {e}"));
         }
         self.finish_edit();
         let notices = self.finish(ctx);
         if self.stopping {
+            // Still publish the final state (for example "waiting" after a
+            // cancelled sync); closing waits for the write.
+            self.publish();
             return notices;
         }
         self.follow_storages(ctx);
@@ -905,7 +954,7 @@ impl Service {
         // Settle the shown state of idle pairs and pick the next run.
         let pairs = self.pairs.items.clone();
         for pair in &pairs {
-            if self.running.as_ref().is_some_and(|r| r.id == pair.id) {
+            if self.is_running(&pair.id) {
                 continue;
             }
             if let Some((state, message)) = self.gate(pair, ctx) {
@@ -995,23 +1044,19 @@ impl Service {
                     // The folder is checked here, not on the window's
                     // thread: a stalled network drive must not freeze it.
                     let mountinfo = fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
-                    let done = match check_local(&pair, &forbidden, &mountinfo) {
-                        Err(e) => Done::refused(&job, format!("{e:#}")),
-                        Ok(()) => {
-                            let engine = Engine {
-                                runtime: operations::Runtime {
-                                    config: &pair.config,
-                                    password: "",
-                                    rclone_config: rclone_config.as_deref(),
-                                },
-                                pair: &pair,
-                                places: &places,
-                            };
-                            run(&engine, &job, now, &flag)
-                        }
-                    };
-                    let conflicts = conflict_copies(&pair.local);
-                    let _ = tx.send((done, conflicts));
+                    let engine = check_local(&pair, &forbidden, &mountinfo)
+                        .map(|()| Engine {
+                            runtime: operations::Runtime {
+                                config: &pair.config,
+                                password: "",
+                                rclone_config: rclone_config.as_deref(),
+                            },
+                            pair: &pair,
+                            places: &places,
+                        })
+                        .map_err(|e| format!("{e:#}"));
+                    let done = run(engine.as_ref(), &job, now, &flag);
+                    let _ = tx.send((done, Some(conflict_copies(&pair.local))));
                 });
             self.running = Some(Running {
                 id,
@@ -1019,6 +1064,7 @@ impl Service {
                 manual,
                 started: ctx.now,
                 cancel,
+                cancelled_at: None,
                 rx,
             });
             return;
@@ -1033,10 +1079,13 @@ impl Service {
             Ok(result) => result,
             Err(mpsc::TryRecvError::Empty) => return vec![],
             Err(mpsc::TryRecvError::Disconnected) => (
-                Done::Sync(Outcome::Failed(
-                    "The sync worker stopped unexpectedly".into(),
-                )),
-                0,
+                run(
+                    Err(&"The sync worker stopped unexpectedly".to_string()),
+                    &running.work,
+                    ctx.now,
+                    &AtomicBool::new(false),
+                ),
+                None,
             ),
         };
         let Some(running) = self.running.take() else {
@@ -1046,15 +1095,35 @@ impl Service {
         let Some(pair) = self.pairs.items.iter().find(|p| p.id == id).cloned() else {
             return vec![];
         };
-        if let Some(status) = self.status.get_mut(&id) {
+        if let Some(status) = self.status.get_mut(&id)
+            && let Some(conflicts) = conflicts
+        {
             status.conflicts = conflicts;
         }
         self.dirty = true;
+        // A run stopped by pausing or closing did not fail: it will simply
+        // run again, and an interrupted review can be started again.
+        let done = if running.cancelled() {
+            match done {
+                Done::Sync(Outcome::Failed(_)) | Done::FirstSync(Err(_)) => {
+                    Done::Sync(Outcome::Waiting(
+                        "The sync was stopped before it finished; it will run again.".into(),
+                    ))
+                }
+                Done::Preview(Err(_)) | Done::Pending(Err(_)) => {
+                    self.review.remove(&id);
+                    return vec![];
+                }
+                done => done,
+            }
+        } else {
+            done
+        };
         let outcome = match done {
             Done::Preview(result) => {
                 self.review.insert(
                     id.clone(),
-                    result.map_or_else(Review::Error, Review::Preview),
+                    result.map_or_else(Review::Error, |p| Review::Preview(Arc::new(p))),
                 );
                 self.settle_after_review(&pair, ctx);
                 return vec![];
@@ -1062,7 +1131,9 @@ impl Service {
             Done::Pending(result) => {
                 self.review.insert(
                     id.clone(),
-                    result.map_or_else(Review::Error, Review::Pending),
+                    result.map_or_else(Review::Error, |p| {
+                        Review::Pending(Arc::new(PendingReview::new(p)))
+                    }),
                 );
                 return vec![];
             }
@@ -1158,6 +1229,14 @@ impl Service {
                         detail.push_str(&format!(
                             " {} file(s) differed: the newer version kept its name and the older one was kept as a .conflict copy.",
                             reviewed.differ.len()
+                        ));
+                        notices.push(notify(
+                            "Conflict copy kept",
+                            format!(
+                                "{}: {} file(s) differed at the first sync. The newer version kept its name; the older one is saved next to it as name.conflictN. Nothing was lost.",
+                                pair.name,
+                                reviewed.differ.len()
+                            ),
                         ));
                     }
                     notices.push(entry("Succeeded", detail));
@@ -1260,7 +1339,8 @@ impl Service {
         }
         self.dirty = false;
         self.written = Some(Instant::now());
-        let _ = self.writer.send(self.status_file());
+        let file = self.status_file();
+        self.status_writer.send(file);
     }
 
     pub fn status_file(&self) -> StatusFile {
@@ -1286,13 +1366,7 @@ impl Service {
                     FilePair {
                         name: pair.name.clone(),
                         local: pair.local.clone(),
-                        remote: operations::Runtime {
-                            config: &pair.config,
-                            password: "",
-                            rclone_config: None,
-                        }
-                        .remote(&pair.remote_path)
-                        .unwrap_or_default(),
+                        remote: remote_in(&pair.config, &pair.remote_path),
                         state,
                         last_success: status.last_success,
                         last_attempt: status.last_attempt,
@@ -1318,23 +1392,41 @@ fn moved(existing: &Pair, edited: &Pair) -> bool {
         || storage_root(&existing.config) != storage_root(&edited.config)
 }
 
-fn run(engine: &Engine, work: &Work, now: u64, cancel: &AtomicBool) -> Done {
+/// Runs one piece of work. `engine` is an error when the folder check
+/// refused to start it (or the worker was lost); each kind of work reports
+/// that in its own way.
+fn run(engine: Result<&Engine, &String>, work: &Work, now: u64, cancel: &AtomicBool) -> Done {
+    let failed = |e: &String| e.clone();
     match work {
-        Work::Sync { clean } => {
-            let outcome = engine.sync(now, cancel);
-            if *clean && matches!(outcome, Outcome::Synced { .. }) {
-                let _ = engine.clean_safety(now, cancel);
+        Work::Sync { clean } => Done::Sync(match engine {
+            Err(e) => Outcome::Failed(failed(e)),
+            Ok(engine) => {
+                let outcome = engine.sync(now, cancel);
+                if *clean && matches!(outcome, Outcome::Synced { .. }) {
+                    let _ = engine.clean_safety(now, cancel);
+                }
+                outcome
             }
-            Done::Sync(outcome)
-        }
-        Work::Continue(reviewed) => Done::Sync(engine.sync_reviewed(reviewed, now, cancel)),
-        Work::Preview => Done::Preview(engine.preview(cancel).map_err(|e| format!("{e:#}"))),
-        Work::FirstSync(reviewed) => Done::FirstSync(
+        }),
+        Work::Continue(reviewed) => Done::Sync(match engine {
+            Err(e) => Outcome::Failed(failed(e)),
+            Ok(engine) => engine.sync_reviewed(reviewed, now, cancel),
+        }),
+        Work::Preview => Done::Preview(
+            engine
+                .map_err(failed)
+                .and_then(|engine| engine.preview(cancel).map_err(|e| format!("{e:#}"))),
+        ),
+        Work::FirstSync(reviewed) => Done::FirstSync(engine.map_err(failed).and_then(|engine| {
             engine
                 .first_sync(reviewed, now, cancel)
-                .map_err(|e| format!("{e:#}")),
+                .map_err(|e| format!("{e:#}"))
+        })),
+        Work::Pending => Done::Pending(
+            engine
+                .map_err(failed)
+                .and_then(|engine| engine.pending(now, cancel).map_err(|e| format!("{e:#}"))),
         ),
-        Work::Pending => Done::Pending(engine.pending(now, cancel).map_err(|e| format!("{e:#}"))),
     }
 }
 
@@ -1343,7 +1435,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn debounce_waits_for_quiet_but_not_forever() {
+    fn debounce_waits_for_a_quiet_moment() {
         let mut t = Timer::default();
         assert_eq!(t.due(), None);
         t.local_change(0);
@@ -1359,9 +1451,11 @@ mod tests {
         }
         assert_eq!(
             t.due(),
-            Some(60_000),
-            "continuous changes still sync within a minute"
+            Some(73_000),
+            "only a quiet moment triggers a local sync"
         );
+        t.trigger(70_000);
+        assert_eq!(t.due(), Some(70_000), "the cloud check still runs");
         t.started();
         assert_eq!(t.due(), None);
     }
@@ -1430,6 +1524,21 @@ mod tests {
         }
     }
 
+    /// A run that already finished with `done`, as if its worker reported.
+    fn finished_run(service: &mut Service, work: Work, done: Done, cancelled: bool) {
+        let (tx, rx) = mpsc::channel();
+        tx.send((done, None)).unwrap();
+        service.running = Some(Running {
+            id: "minni".into(),
+            work,
+            manual: false,
+            started: 0,
+            cancel: Arc::new(AtomicBool::new(cancelled)),
+            cancelled_at: cancelled.then(Instant::now),
+            rx,
+        });
+    }
+
     struct Fixture {
         _dir: tempfile::TempDir,
         root: PathBuf,
@@ -1439,6 +1548,7 @@ mod tests {
         service: Service,
         /// The wall clock the service sees; tests move it forward.
         now: u64,
+        cloud_locked: bool,
     }
     impl Fixture {
         fn new() -> Self {
@@ -1455,6 +1565,7 @@ mod tests {
             let places = Locations {
                 home: root.clone(),
                 config: root.join("config/vaultbox"),
+                rclone_config: root.join("config/rclone/rclone.conf"),
                 state: root.join("state/vaultbox/sync"),
                 safety: root.join("data/vaultbox/sync-safety"),
             };
@@ -1471,6 +1582,7 @@ mod tests {
                 local,
                 service,
                 now: history::now(),
+                cloud_locked: false,
             }
         }
 
@@ -1480,7 +1592,9 @@ mod tests {
             let mut notices = vec![];
             loop {
                 let profiles = self.profiles.clone();
-                notices.extend(self.service.poll(&context(&profiles, network, self.now)));
+                let mut ctx = context(&profiles, network, self.now);
+                ctx.cloud_locked = self.cloud_locked;
+                notices.extend(self.service.poll(&ctx));
                 if done(&self.service) {
                     return notices;
                 }
@@ -1523,7 +1637,7 @@ mod tests {
             let Some(Review::Preview(preview)) = self.service.review.get("minni").cloned() else {
                 unreachable!()
             };
-            self.service.start_first_sync("minni", preview);
+            self.service.start_first_sync("minni", (*preview).clone());
             self.poll_until(Network::Available, |s| {
                 s.status("minni")
                     .is_some_and(|st| st.state == State::Synced)
@@ -1577,7 +1691,7 @@ mod tests {
             unreachable!()
         };
         assert_eq!(preview.to_cloud, vec!["notes/a.md", "notes/b.md"]);
-        f.service.start_first_sync("minni", preview);
+        f.service.start_first_sync("minni", (*preview).clone());
         let notices = f.poll_until(Network::Available, |s| {
             s.status("minni")
                 .is_some_and(|st| st.state == State::Synced)
@@ -1780,7 +1894,7 @@ mod tests {
         f.service.sync_now("minni");
         f.poll_until(Network::Available, |s| s.running().is_some());
         assert!(!f.service.idle(), "closing must wait for this sync");
-        f.service.cancel_all();
+        f.service.set_closing(true);
         f.poll_until(Network::Available, Service::idle);
         f.service.sync_now("minni");
         f.poll_until(Network::Available, |_| true);
@@ -1788,6 +1902,184 @@ mod tests {
             f.service.running().is_none(),
             "nothing starts while closing"
         );
+        // The last state was published before closing: never "syncing".
+        let status = f.status_file(|_| true);
+        assert_ne!(status["pairs"][0]["state"], "syncing", "{status}");
+
+        // "Keep Vaultbox open": syncing works again.
+        f.service.set_closing(false);
+        fs::write(f.local.join("notes/after.md"), "after").unwrap();
+        f.service.sync_now("minni");
+        f.poll_until(Network::Available, |s| {
+            s.running().is_none() && f_cloud_has(s, "notes/after.md")
+        });
+    }
+
+    fn f_cloud_has(service: &Service, path: &str) -> bool {
+        let pair = &service.pairs()[0];
+        let root = pair.config.vault_remote.trim_start_matches("fixture:");
+        Path::new(root).join(&pair.remote_path).join(path).exists()
+    }
+
+    #[test]
+    fn stopped_runs_are_not_failures_and_stuck_ones_do_not_block_closing() {
+        let mut f = Fixture::new();
+        f.save(f.minni()).unwrap();
+        f.service.pairs.items[0].established = Some(Established {
+            filters_sha256: f.service.pairs.items[0].filters_sha256(),
+            at: 1,
+        });
+        // Pausing or closing stops a sync: rclone reports a cancellation.
+        finished_run(
+            &mut f.service,
+            Work::Sync { clean: false },
+            Done::Sync(Outcome::Failed(
+                "Operation cancelled before starting".into(),
+            )),
+            true,
+        );
+        let notices = f.poll_until(Network::Offline, |s| s.running().is_none());
+        assert!(
+            !notices
+                .iter()
+                .any(|n| matches!(n, Notice::History(e) if e.outcome == "Failed")),
+            "{notices:?}"
+        );
+        assert_ne!(f.service.status("minni").unwrap().state, State::Error);
+        // An interrupted review simply offers its button again.
+        f.service.review.insert("minni".into(), Review::Loading);
+        finished_run(
+            &mut f.service,
+            Work::Pending,
+            Done::Pending(Err(
+                "Cannot list the pending changes: cancelled by you".into()
+            )),
+            true,
+        );
+        f.poll_until(Network::Offline, |s| s.running().is_none());
+        assert!(!f.service.review.contains_key("minni"));
+        // A cancelled run stuck in the system (hung network drive) stops
+        // blocking closing after a grace period.
+        f.poll_until(Network::Offline, |s| {
+            s.store.in_flight == 0 && s.status_writer.in_flight == 0
+        });
+        let (_keep, rx) = mpsc::channel();
+        f.service.running = Some(Running {
+            id: "minni".into(),
+            work: Work::Sync { clean: false },
+            manual: false,
+            started: 0,
+            cancel: Arc::new(AtomicBool::new(true)),
+            cancelled_at: Some(Instant::now()),
+            rx,
+        });
+        assert!(!f.service.idle());
+        f.service.running.as_mut().unwrap().cancelled_at =
+            Instant::now().checked_sub(GIVE_UP_AFTER);
+        assert!(f.service.idle());
+    }
+
+    #[test]
+    fn closing_drops_a_save_still_being_checked() {
+        let mut f = Fixture::new();
+        let profiles = f.profiles.clone();
+        f.service
+            .save_pair(f.minni(), &context(&profiles, Network::Available, f.now))
+            .unwrap();
+        assert!(f.service.edit_checking());
+        f.service.set_closing(true);
+        assert!(!f.service.edit_checking());
+        assert!(f.service.idle(), "closing never waits for a storage check");
+    }
+
+    #[test]
+    fn locked_credentials_wait_quietly() {
+        let mut f = Fixture::new();
+        fs::write(f.local.join("notes/a.md"), "a").unwrap();
+        f.establish();
+        f.cloud_locked = true;
+        f.service.sync_now("minni");
+        let notices = f.poll_until(Network::Available, |s| {
+            s.status("minni")
+                .is_some_and(|st| st.state == State::Waiting)
+        });
+        assert!(
+            notices.is_empty(),
+            "no Activity entry or notification: {notices:?}"
+        );
+        assert!(
+            f.service
+                .status("minni")
+                .unwrap()
+                .message
+                .as_deref()
+                .is_some_and(|m| m.contains("Unlock"))
+        );
+    }
+
+    #[test]
+    fn first_sync_conflict_copies_are_notified_and_password_folders_refused() {
+        let mut f = Fixture::new();
+        fs::write(f.local.join("notes/a.md"), "local").unwrap();
+        fs::create_dir_all(f.cloud.join("notes")).unwrap();
+        fs::write(f.cloud.join("notes/a.md"), "cloud version").unwrap();
+        f.save(f.minni()).unwrap();
+        f.service.request_preview("minni");
+        f.poll_until(Network::Available, |s| {
+            matches!(s.review.get("minni"), Some(Review::Preview(_)))
+        });
+        let Some(Review::Preview(preview)) = f.service.review.get("minni").cloned() else {
+            unreachable!()
+        };
+        f.service.start_first_sync("minni", (*preview).clone());
+        let notices = f.poll_until(Network::Available, |s| {
+            s.status("minni")
+                .is_some_and(|st| st.state == State::Synced)
+        });
+        assert!(
+            notices
+                .iter()
+                .any(|n| matches!(n, Notice::Notify { title, .. } if title.contains("Conflict"))),
+            "{notices:?}"
+        );
+        // A folder holding a backup password file is never synced.
+        let secrets = f.root.join("secrets");
+        fs::create_dir_all(&secrets).unwrap();
+        f.profiles[0].config.password_file = Some(secrets.join("restic-password"));
+        let mut pair = f.minni();
+        pair.id = "secrets".into();
+        pair.local = secrets;
+        pair.remote_path = "Secrets".into();
+        pair.config = f.profiles[0].config.clone();
+        let error = f.save(pair).unwrap_err();
+        assert!(error.contains("Vaultbox manages"), "{error}");
+    }
+
+    #[test]
+    fn a_later_successful_write_clears_an_earlier_failure() {
+        let mut fail = true;
+        let mut writer = Writer::start("test-writer", move |()| {
+            let result = if fail {
+                Err(anyhow::anyhow!("disk full"))
+            } else {
+                Ok(())
+            };
+            fail = false;
+            result
+        });
+        writer.send(());
+        writer.send(());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut last = None;
+        while writer.in_flight > 0 {
+            assert!(Instant::now() < deadline, "writes never finished");
+            if let Some(result) = writer.latest() {
+                last = Some(result);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(last, Some(Ok(())), "the newer snapshot was saved");
+        assert_eq!(writer.in_flight, 0);
     }
 
     #[test]

@@ -116,9 +116,13 @@ checks (`check_local`), the storage reachability check on save, previews and
 syncs run on worker threads; `sync-pairs.json` is written by a settings writer
 thread (sync records of a moved or removed folder are deleted only after that
 save succeeds), the status file by its own writer, and Activity entries and
-notifications by an outbox thread that reports failures. Closing waits until
-`Service::idle()`: a cancelled bisync is allowed to exit (`--recover` resumes
-it next time). The first-sync preview compares two `rclone lsjson` listings
+notifications by an outbox thread that reports failures. Closing
+(`Service::set_closing`) cancels the running sync, drops a save still being
+checked and starts nothing new; the window waits until every settings, status
+and Activity write finished and the cancelled bisync exited (`--recover`
+resumes it next time), giving up on a run stuck in the kernel after 15 s. A
+stopped run is recorded as waiting, never as a failure. "Keep Vaultbox open"
+clears the closing state and syncing resumes. The first-sync preview compares two `rclone lsjson` listings
 rather than `rclone check`, because deciding which copy is older needs both
 modification times. A safety-stop "Continue" carries the reviewed pending list
 and runs `--force` only if a fresh dry run still lists exactly those changes.
