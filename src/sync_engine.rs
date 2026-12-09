@@ -255,7 +255,12 @@ impl Engine<'_> {
                 "--suffix-keep-extension",
                 "--color",
                 "NEVER",
-                "-v",
+                // Not -v: cloud_store pins RCLONE_LOG_LEVEL=NOTICE for every
+                // rclone call, and rclone refuses -v together with a log
+                // level. A flag overrides the variable; classify() and the
+                // review list need bisync's INFO lines.
+                "--log-level",
+                "INFO",
             ])
             .arg("--backup-dir1")
             .arg(self.places.safety_dir(&self.pair.id).join(&stamp))
@@ -619,6 +624,23 @@ mod tests {
         }
         out.sort();
         out
+    }
+
+    #[test]
+    fn bisync_runs_with_the_log_level_the_credential_store_sets() {
+        // In use, cloud_store pins RCLONE_LOG_LEVEL=NOTICE on every rclone
+        // call. Fixtures have no credential store, so set it here: bisync
+        // must still start and still print the INFO lines it is judged by.
+        let f = Fixture::new();
+        write(&f.local.join("a.md"), "a");
+        fs::create_dir_all(&f.cloud).unwrap();
+        let mut cmd = f.engine().command(&["--resync", "--dry-run"], 1).unwrap();
+        cmd.env("RCLONE_LOG_LEVEL", "NOTICE");
+        let output = cmd.output().unwrap();
+        let log = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{log}");
+        assert!(!log.contains("Can't set"), "{log}");
+        assert!(log.contains("INFO"), "INFO lines are needed: {log}");
     }
 
     #[test]
