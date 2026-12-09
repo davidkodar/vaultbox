@@ -67,6 +67,8 @@ mod storage_process;
 mod support_report;
 mod sync_engine;
 mod sync_pairs;
+mod sync_runtime;
+mod sync_watch;
 mod terminal;
 mod theme;
 mod tool_checks;

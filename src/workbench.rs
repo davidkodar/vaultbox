@@ -1006,6 +1006,9 @@ impl Workbench {
         Ok(())
     }
 
+    pub fn network_state(&self) -> crate::network_status::State {
+        self.runtime.network_state()
+    }
     pub fn completed(&mut self) -> Vec<history::Entry> {
         std::mem::take(&mut self.completed)
     }

@@ -609,6 +609,8 @@ pub(crate) struct Gui {
     logs: VecDeque<String>,
     entries: Vec<Entry>,
     history_path: PathBuf,
+    /// Synced folders run in their own lane, independent of the job queue.
+    pub(crate) sync: crate::sync_runtime::Service,
     history_inspection: crate::inspection::Cache<PathBuf, Result<Vec<Entry>, String>>,
     history_loading: bool,
     exclude_inspection: crate::inspection::Text,
@@ -971,6 +973,7 @@ impl Gui {
             error,
             logs: VecDeque::new(),
             entries,
+            sync: crate::sync_runtime::Service::new(crate::sync_pairs::Locations::from_env(&home)),
             history_path,
             history_inspection: crate::inspection::Cache::new(
                 Duration::from_secs(3600),
@@ -3678,6 +3681,7 @@ impl Gui {
                 || self.cloud_credentials.busy(),
         );
         self.entries.extend(self.workbench.completed());
+        self.sync_tick();
         if self.entries.len() > 500 {
             self.entries.drain(..self.entries.len() - 500);
         }
@@ -3845,8 +3849,61 @@ impl Gui {
         } else {
             "Ready".into()
         };
+        let status = match self.sync.summary() {
+            Some(sync) if !self.workbench.active() => format!("{status} · {sync}"),
+            _ => status,
+        };
         if let Some(host) = &mut self.host {
             host.update(status, self.schedules_paused);
+        }
+    }
+
+    /// Advances synced folders and delivers their Activity entries and
+    /// notifications through the same paths as jobs.
+    fn sync_tick(&mut self) {
+        if self.execution.stopping() {
+            self.sync.cancel_all();
+            return;
+        }
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+        let context = crate::sync_runtime::Context {
+            profiles: &self.catalog.profiles,
+            network: self.workbench.network_state(),
+            cloud_locked: crate::cloud_store::waiting(),
+            home: &home,
+            now: history::now(),
+        };
+        for notice in self.sync.poll(&context) {
+            match notice {
+                crate::sync_runtime::Notice::History(entry) => {
+                    let path = self.history_path.clone();
+                    let record = entry.clone();
+                    thread::spawn(move || {
+                        let _ = history::append(&path, &record);
+                    });
+                    self.entries.push(entry);
+                }
+                crate::sync_runtime::Notice::Notify { title, body } => {
+                    if self.catalog.settings.notifications {
+                        thread::spawn(move || {
+                            let mut cmd = std::process::Command::new("notify-send");
+                            cmd.args([
+                                "--app-name=Vaultbox",
+                                "--icon=vaultbox",
+                                "--",
+                                &title,
+                                &body,
+                            ]);
+                            let _ = crate::process::run(
+                                &mut cmd,
+                                Duration::from_secs(10),
+                                &AtomicBool::new(false),
+                                |_| {},
+                            );
+                        });
+                    }
+                }
+            }
         }
     }
 }
