@@ -177,6 +177,14 @@ fn remote_overlap(a: &str, b: &str) -> bool {
     a[..n] == b[..n]
 }
 
+/// Whether two full rclone locations ("remote:path/inside") overlap.
+fn remote_overlap_full(a: &str, b: &str) -> bool {
+    match (a.split_once(':'), b.split_once(':')) {
+        (Some((ra, pa)), Some((rb, pb))) => ra == rb && remote_overlap(pa, pb),
+        _ => false,
+    }
+}
+
 /// Where a storage keeps synced folders, as rclone sees it ("" if invalid).
 /// Two storages with the same root are the same place.
 pub fn storage_root(config: &Config) -> String {
@@ -185,13 +193,20 @@ pub fn storage_root(config: &Config) -> String {
 
 /// `path` inside the storage `config` describes, as rclone sees it.
 pub fn remote_in(config: &Config, path: &str) -> String {
+    rclone_for(config, None).remote(path).unwrap_or_default()
+}
+
+/// rclone access to a storage for syncing: synced folders never use a
+/// restic password. `rclone_config` is only set by tests.
+pub fn rclone_for<'a>(
+    config: &'a Config,
+    rclone_config: Option<&'a Path>,
+) -> crate::operations::Runtime<'a> {
     crate::operations::Runtime {
         config,
         password: "",
-        rclone_config: None,
+        rclone_config,
     }
-    .remote(path)
-    .unwrap_or_default()
 }
 
 /// Pairs must not share files with each other, locally or in the same place
@@ -206,9 +221,15 @@ pub fn check_overlaps(items: &[Pair]) -> Result<()> {
                     b.name
                 );
             }
-            let same_storage = a.provider_id == b.provider_id
-                || storage_root(&a.config) == storage_root(&b.config);
-            if same_storage && remote_overlap(&a.remote_path, &b.remote_path) {
+            // Compare full locations: storages whose roots nest inside each
+            // other on the same remote reach the same files.
+            let same_place = a.provider_id == b.provider_id
+                && remote_overlap(&a.remote_path, &b.remote_path)
+                || remote_overlap_full(
+                    &remote_in(&a.config, &a.remote_path),
+                    &remote_in(&b.config, &b.remote_path),
+                );
+            if same_place {
                 bail!(
                     "\"{}\" and \"{}\" use overlapping folders on the same storage",
                     a.name,
@@ -674,6 +695,18 @@ pub(crate) mod tests {
         let mut same_place = nested_remote.clone();
         same_place.provider_id = "other".into();
         assert!(check_overlaps(&[a.clone(), same_place]).is_err());
+        // Storage B's root is a folder inside storage A's root: B's "sub"
+        // is A's "Notes/sub".
+        let mut on_box = a.clone();
+        on_box.config.vault_enabled = true;
+        on_box.config.vault_remote = "box:base".into();
+        let mut nested_root = pair(d.path(), "b", Path::new("/home/u/Work"), "sub");
+        nested_root.provider_id = "other".into();
+        nested_root.config.vault_enabled = true;
+        nested_root.config.vault_remote = "box:base/Notes".into();
+        assert!(check_overlaps(&[on_box.clone(), nested_root.clone()]).is_err());
+        nested_root.config.vault_remote = "box:base/NotesOld".into();
+        check_overlaps(&[on_box, nested_root]).unwrap();
         let mut other_storage = nested_remote;
         other_storage.provider_id = "other".into();
         other_storage.config.vault_remote = "elsewhere:".into();

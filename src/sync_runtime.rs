@@ -7,11 +7,10 @@
 use crate::{
     history,
     network_status::State as Network,
-    operations,
     sync_engine::{Change, Engine, Outcome, Pending, Preview, Side, check_reachable},
     sync_pairs::{
         Established, Forbidden, Locations, Pair, Pairs, check_local, check_overlaps,
-        conflict_copies, remote_in, storage_root,
+        conflict_copies, rclone_for, remote_in, storage_root,
     },
     sync_watch::{Event, Resume, Watcher},
 };
@@ -333,27 +332,40 @@ struct Writer<T> {
     tx: Sender<T>,
     rx: Receiver<Result<(), String>>,
     in_flight: usize,
+    /// Set when the writer thread is gone, so the failure is reported.
+    broken: Option<String>,
 }
 impl<T: Send + 'static> Writer<T> {
     fn start(name: &str, mut write: impl FnMut(T) -> Result<()> + Send + 'static) -> Self {
         let (tx, requests) = mpsc::channel::<T>();
         let (results, rx) = mpsc::channel();
-        let _ = std::thread::Builder::new()
+        let spawned = std::thread::Builder::new()
             .name(name.into())
             .spawn(move || {
                 for request in requests {
-                    let _ = results.send(write(request).map_err(|e| format!("{e:#}")));
+                    // A panic is reported like any failed write, so the
+                    // count of unfinished writes stays right.
+                    let result =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| write(request)))
+                            .unwrap_or_else(|_| {
+                                Err(anyhow::anyhow!("the writer stopped unexpectedly"))
+                            });
+                    let _ = results.send(result.map_err(|e| format!("{e:#}")));
                 }
             });
         Self {
             tx,
             rx,
             in_flight: 0,
+            broken: spawned.err().map(|e| format!("Cannot start {name}: {e}")),
         }
     }
     fn send(&mut self, request: T) {
         if self.tx.send(request).is_ok() {
             self.in_flight += 1;
+        } else {
+            self.broken
+                .get_or_insert_with(|| "the writer stopped unexpectedly".into());
         }
     }
     /// The result of the most recent finished write, if any finished. Every
@@ -365,17 +377,26 @@ impl<T: Send + 'static> Writer<T> {
             self.in_flight = self.in_flight.saturating_sub(1);
             last = Some(result);
         }
-        last
+        match &self.broken {
+            Some(e) => Some(Err(e.clone())),
+            None => last,
+        }
     }
+}
+
+/// A complete pair list to save, and the sync records it made obsolete.
+struct SettingsSave {
+    pairs: Vec<Pair>,
+    obsolete: Vec<PathBuf>,
 }
 
 /// Saves the pair list, then deletes the sync records it made obsolete:
 /// only after the save succeeded.
-fn settings_writer(path: PathBuf, mut pairs: Pairs) -> Writer<(Vec<Pair>, Vec<PathBuf>)> {
-    Writer::start("vaultbox-sync-settings", move |(items, obsolete)| {
-        pairs.items = items;
+fn settings_writer(path: PathBuf, mut pairs: Pairs) -> Writer<SettingsSave> {
+    Writer::start("vaultbox-sync-settings", move |save: SettingsSave| {
+        pairs.items = save.pairs;
         pairs.save(&path)?;
-        for dir in obsolete {
+        for dir in save.obsolete {
             let _ = fs::remove_dir_all(dir);
         }
         Ok(())
@@ -388,7 +409,7 @@ pub struct Service {
     load_error: Option<String>,
     save_error: Option<String>,
     status_error: Option<String>,
-    store: Writer<(Vec<Pair>, Vec<PathBuf>)>,
+    store: Writer<SettingsSave>,
     edit: Option<EditCheck>,
     edit_result: Option<Result<(), String>>,
     status: HashMap<String, Status>,
@@ -404,7 +425,8 @@ pub struct Service {
     network: Network,
     written: Option<Instant>,
     dirty: bool,
-    stopping: bool,
+    /// Vaultbox is closing: see [`Service::set_closing`].
+    closing: Option<Instant>,
     last_clean: HashMap<String, u64>,
     status_writer: Writer<StatusFile>,
     /// Tests point rclone at a fixture configuration; the app uses the default.
@@ -450,7 +472,7 @@ impl Service {
             network: Network::Unknown,
             written: None,
             dirty: true,
-            stopping: false,
+            closing: None,
             last_clean: HashMap::new(),
             rclone_config: None,
         };
@@ -497,8 +519,10 @@ impl Service {
     pub fn status(&self, id: &str) -> Option<&Status> {
         self.status.get(id)
     }
+    /// True while the folder has work running or queued, and for every
+    /// folder while closing (nothing new can start then).
     pub fn busy(&self, id: &str) -> bool {
-        self.is_running(id) || self.queued.iter().any(|(q, ..)| q == id)
+        self.closing.is_some() || self.is_running(id) || self.queued.iter().any(|(q, ..)| q == id)
     }
     pub fn running(&self) -> Option<&str> {
         self.running.as_ref().map(|r| r.id.as_str())
@@ -511,15 +535,39 @@ impl Service {
     pub fn take_edit_result(&mut self) -> Option<Result<(), String>> {
         self.edit_result.take()
     }
-    /// Safe to close: no sync is running (or a cancelled one is stuck and
-    /// has been given up on) and every settings and status write finished.
-    /// A save still being checked is simply dropped when closing.
+    /// Safe to close: no sync is running and every settings and status write
+    /// finished. A save still being checked is dropped when closing. Writes
+    /// stuck on a hung drive stop blocking after [`GIVE_UP_AFTER`] twice.
     pub fn idle(&self) -> bool {
-        let stopped = self
-            .running
-            .as_ref()
-            .is_none_or(|r| r.cancelled_at.is_some_and(|t| t.elapsed() >= GIVE_UP_AFTER));
-        stopped && self.store.in_flight == 0 && self.status_writer.in_flight == 0
+        self.running.is_none() && self.store.in_flight == 0 && self.status_writer.in_flight == 0
+            || self.given_up()
+    }
+    /// Closing has waited long enough for anything stuck on a hung drive.
+    pub fn given_up(&self) -> bool {
+        self.closing
+            .is_some_and(|t| t.elapsed() >= 2 * GIVE_UP_AFTER)
+    }
+    /// While closing, a cancelled sync that has not stopped after
+    /// [`GIVE_UP_AFTER`] (for example on a hung network drive) is left
+    /// behind: rclone's lock and `--recover` handle it next time. The folder
+    /// is recorded as waiting, never as still syncing.
+    fn give_up_stuck_run(&mut self) {
+        let Some(running) = &self.running else {
+            return;
+        };
+        if running
+            .cancelled_at
+            .is_some_and(|t| t.elapsed() >= GIVE_UP_AFTER)
+        {
+            let id = running.id.clone();
+            self.running = None;
+            self.set_state(
+                &id,
+                State::Waiting,
+                Some("The sync was stopped before it finished; it will run again.".into()),
+            );
+            self.dirty = true;
+        }
     }
     /// Set when the status file could not be written.
     pub fn status_error(&self) -> Option<&str> {
@@ -531,7 +579,10 @@ impl Service {
     /// Saves the pair list in the background; `obsolete` sync records are
     /// deleted once the save succeeded.
     fn save_pairs(&mut self, obsolete: Vec<PathBuf>) {
-        self.store.send((self.pairs.items.clone(), obsolete));
+        self.store.send(SettingsSave {
+            pairs: self.pairs.items.clone(),
+            obsolete,
+        });
     }
     /// False when the folder could not be watched (too many folders for the
     /// system's watch limit); it then syncs on its cloud check only.
@@ -627,11 +678,7 @@ impl Service {
                 let mountinfo = fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
                 let mut result = check_local(&candidate, &forbidden, &mountinfo);
                 if result.is_ok() && reach {
-                    let runtime = operations::Runtime {
-                        config: &candidate.config,
-                        password: "",
-                        rclone_config: rclone_config.as_deref(),
-                    };
+                    let runtime = rclone_for(&candidate.config, rclone_config.as_deref());
                     result = check_reachable(&runtime, &AtomicBool::new(false));
                 }
                 let _ = tx.send(result.map_err(|e| format!("{e:#}")));
@@ -810,20 +857,32 @@ impl Service {
         self.queue(id, Work::Sync { clean: false }, true);
     }
     pub fn request_preview(&mut self, id: &str) {
+        if self.closing.is_some() {
+            return;
+        }
         self.review.insert(id.into(), Review::Loading);
         self.queue(id, Work::Preview, true);
     }
     pub fn start_first_sync(&mut self, id: &str, reviewed: Preview) {
+        if self.closing.is_some() {
+            return;
+        }
         self.review.remove(id);
         self.queue(id, Work::FirstSync(reviewed), true);
     }
     pub fn request_pending(&mut self, id: &str) {
+        if self.closing.is_some() {
+            return;
+        }
         self.review.insert(id.into(), Review::Loading);
         self.queue(id, Work::Pending, true);
     }
     /// Continues past a safety stop with exactly the changes the user
     /// reviewed; if anything differs by then, the folder asks again.
     pub fn force_reviewed(&mut self, id: &str, reviewed: Vec<Pending>) {
+        if self.closing.is_some() {
+            return;
+        }
         self.review.remove(id);
         if let Some(status) = self.status.get_mut(id) {
             status.blocked = false;
@@ -831,7 +890,7 @@ impl Service {
         self.queue(id, Work::Continue(reviewed), true);
     }
     fn queue(&mut self, id: &str, work: Work, manual: bool) {
-        if self.stopping {
+        if self.closing.is_some() {
             return;
         }
         self.queued.retain(|(q, ..)| q != id);
@@ -842,10 +901,10 @@ impl Service {
     /// starts; keep polling until [`Service::idle`]. If the user keeps
     /// Vaultbox open after all, syncing simply resumes.
     pub fn set_closing(&mut self, closing: bool) {
-        if closing == self.stopping {
+        if closing == self.closing.is_some() {
             return;
         }
-        self.stopping = closing;
+        self.closing = closing.then(Instant::now);
         if !closing {
             return;
         }
@@ -912,7 +971,8 @@ impl Service {
         }
         self.finish_edit();
         let notices = self.finish(ctx);
-        if self.stopping {
+        if self.closing.is_some() {
+            self.give_up_stuck_run();
             // Still publish the final state (for example "waiting" after a
             // cancelled sync); closing waits for the write.
             self.publish();
@@ -1046,11 +1106,7 @@ impl Service {
                     let mountinfo = fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
                     let engine = check_local(&pair, &forbidden, &mountinfo)
                         .map(|()| Engine {
-                            runtime: operations::Runtime {
-                                config: &pair.config,
-                                password: "",
-                                rclone_config: rclone_config.as_deref(),
-                            },
+                            runtime: rclone_for(&pair.config, rclone_config.as_deref()),
                             pair: &pair,
                             places: &places,
                         })
@@ -1302,15 +1358,17 @@ impl Service {
             Outcome::Waiting(message) | Outcome::Failed(message) => {
                 let failed = matches!(outcome, Outcome::Failed(_));
                 let state = if failed { State::Error } else { State::Waiting };
+                self.set_state(&pair.id, state, Some(message.clone()));
+                // Waiting (storage down, credentials locked, offline) is
+                // quiet: only real failures count toward the alert.
+                if !failed {
+                    return notices;
+                }
                 let since = previous.failing_since.unwrap_or(ctx.now);
                 if let Some(status) = self.status.get_mut(&pair.id) {
                     status.failing_since = Some(since);
                 }
-                self.set_state(&pair.id, state, Some(message.clone()));
-                if failed
-                    && (previous.state != State::Error
-                        || previous.message.as_deref() != Some(message))
-                {
+                if previous.state != State::Error || previous.message.as_deref() != Some(message) {
                     notices.push(entry("Failed", message.clone()));
                 }
                 if !previous.alerted && ctx.now.saturating_sub(since) >= ALERT_AFTER {
@@ -1357,7 +1415,8 @@ impl Service {
                     } else if self
                         .running
                         .as_ref()
-                        .is_some_and(|r| r.id == pair.id && r.work.changes_files())
+                        .filter(|r| r.work.changes_files())
+                        .is_some_and(|r| r.id == pair.id)
                     {
                         State::Syncing
                     } else {
@@ -1370,10 +1429,15 @@ impl Service {
                         state,
                         last_success: status.last_success,
                         last_attempt: status.last_attempt,
-                        message: if state == State::Syncing {
-                            None
-                        } else {
-                            status.message.clone()
+                        // Error text comes from rclone and can name files or
+                        // remote paths: other programs get a fixed sentence,
+                        // the details stay on Vaultbox's page.
+                        message: match state {
+                            State::Syncing => None,
+                            State::Error => Some(
+                                "Sync failed. Open Synced folders in Vaultbox for details.".into(),
+                            ),
+                            _ => status.message.clone(),
                         },
                         conflicts: status.conflicts,
                     }
@@ -1958,11 +2022,12 @@ mod tests {
         );
         f.poll_until(Network::Offline, |s| s.running().is_none());
         assert!(!f.service.review.contains_key("minni"));
-        // A cancelled run stuck in the system (hung network drive) stops
-        // blocking closing after a grace period.
+        // While closing, a cancelled run stuck in the system (hung network
+        // drive) is left behind after a grace period, recorded as waiting.
         f.poll_until(Network::Offline, |s| {
             s.store.in_flight == 0 && s.status_writer.in_flight == 0
         });
+        f.service.set_closing(true);
         let (_keep, rx) = mpsc::channel();
         f.service.running = Some(Running {
             id: "minni".into(),
@@ -1973,10 +2038,83 @@ mod tests {
             cancelled_at: Some(Instant::now()),
             rx,
         });
+        f.poll_until(Network::Offline, |_| true);
         assert!(!f.service.idle());
         f.service.running.as_mut().unwrap().cancelled_at =
             Instant::now().checked_sub(GIVE_UP_AFTER);
+        f.poll_until(Network::Offline, Service::idle);
+        assert_eq!(f.service.status("minni").unwrap().state, State::Waiting);
+        let status = f.status_file(|_| true);
+        assert_eq!(status["pairs"][0]["state"], "waiting", "{status}");
+        // Writes stuck on a hung drive stop blocking closing as well.
+        f.service.store.in_flight = 1;
+        assert!(!f.service.idle());
+        f.service.closing = Instant::now().checked_sub(2 * GIVE_UP_AFTER);
         assert!(f.service.idle());
+    }
+
+    #[test]
+    fn nothing_new_starts_or_spins_while_closing() {
+        let mut f = Fixture::new();
+        f.save(f.minni()).unwrap();
+        f.service.set_closing(true);
+        assert!(
+            f.service.busy("minni"),
+            "buttons are disabled while closing"
+        );
+        f.service.request_preview("minni");
+        f.service.request_pending("minni");
+        assert!(
+            f.service.review.is_empty(),
+            "no review is left loading forever"
+        );
+        f.service.set_closing(false);
+        assert!(!f.service.busy("minni"));
+    }
+
+    #[test]
+    fn waiting_is_quiet_and_errors_stay_private() {
+        let mut f = Fixture::new();
+        f.establish();
+        let start = f.now;
+        for minutes in [0, 31, 62] {
+            f.now = start + minutes * 60;
+            finished_run(
+                &mut f.service,
+                Work::Sync { clean: false },
+                Done::Sync(Outcome::Waiting(
+                    "The storage cannot be reached right now.".into(),
+                )),
+                false,
+            );
+            let notices = f.poll_until(Network::Offline, |s| s.running().is_none());
+            assert!(
+                notices.is_empty(),
+                "a storage that is down is quiet: {notices:?}"
+            );
+        }
+        finished_run(
+            &mut f.service,
+            Work::Sync { clean: false },
+            Done::Sync(Outcome::Failed(
+                "notes/diary.md: Failed to copy: 403".into(),
+            )),
+            false,
+        );
+        let notices = f.poll_until(Network::Offline, |s| s.running().is_none());
+        assert!(
+            notices
+                .iter()
+                .any(|n| matches!(n, Notice::History(e) if e.detail.contains("diary"))),
+            "Activity keeps the details: {notices:?}"
+        );
+        // Other programs reading the status file get a fixed sentence.
+        let detail = "notes/diary.md: Failed to copy: 403".to_string();
+        f.service
+            .set_state("minni", State::Error, Some(detail.clone()));
+        let message = f.service.status_file().pairs[0].message.clone().unwrap();
+        assert!(!message.contains("diary"), "{message}");
+        assert_eq!(f.service.status("minni").unwrap().message, Some(detail));
     }
 
     #[test]
@@ -2053,6 +2191,34 @@ mod tests {
         pair.config = f.profiles[0].config.clone();
         let error = f.save(pair).unwrap_err();
         assert!(error.contains("Vaultbox manages"), "{error}");
+    }
+
+    #[test]
+    fn a_failing_writer_is_reported_and_never_blocks_closing() {
+        let mut writer = Writer::start("test-writer", |()| -> Result<()> { panic!("bug") });
+        writer.send(());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut last = None;
+        while writer.in_flight > 0 {
+            assert!(
+                Instant::now() < deadline,
+                "the panicked write never finished"
+            );
+            last = writer.latest().or(last);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(matches!(last, Some(Err(_))), "{last:?}");
+        // A writer whose thread is gone reports it instead of saving nothing.
+        let (tx, _) = mpsc::channel();
+        let (_results, rx) = mpsc::channel();
+        let mut gone = Writer::<()> {
+            tx,
+            rx,
+            in_flight: 0,
+            broken: None,
+        };
+        gone.send(());
+        assert!(matches!(gone.latest(), Some(Err(_))));
     }
 
     #[test]

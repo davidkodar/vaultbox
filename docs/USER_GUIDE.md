@@ -508,8 +508,8 @@ If the same file changed in both places since the last sync, the newer version
 keeps the original name and the older one is saved next to it as
 `name.conflict1.ext` (then `conflict2`, and so on). Vaultbox notifies you, and
 the folder shows how many conflict copies are present. Compare the two and
-delete the copy you do not need. Conflict copies inside folders named `trash`
-or `.Trash` are not counted.
+delete the copy you do not need. Conflict copies inside trash folders
+(`trash`, `.trash`, `.Trash`, `.Trash-1000` and similar) are not counted.
 
 ### The safety folder
 

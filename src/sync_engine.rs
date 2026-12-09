@@ -516,18 +516,22 @@ fn parse_pending(line: &str) -> Option<Pending> {
     } else {
         return None;
     };
-    let change = if body.contains("File was deleted") {
+    // "Path1    File is new - some - name.md": the kind is before the first
+    // " - ", the file name (which may contain " - " or "File") after it.
+    let (kind, path) = body.split_once(" - ")?;
+    let kind = kind[5..].trim();
+    let change = if kind.starts_with("File was deleted") {
         Change::Deleted
-    } else if body.contains("File is new") {
+    } else if kind.starts_with("File is new") {
         Change::New
-    } else if body.contains("File changed") || body.contains("File ") {
+    } else if kind.starts_with("File") {
         // Any other per-file line counts as a change, so an unexpected
         // kind makes a reviewed list differ instead of slipping through.
         Change::Changed
     } else {
         return None;
     };
-    let path = body.rsplit_once(" - ")?.1.trim().to_string();
+    let path = path.trim().to_string();
     Some(Pending { side, change, path })
 }
 
@@ -760,6 +764,17 @@ mod tests {
         );
         assert!(
             parse_pending("NOTICE: - Path1    Queue copy to Path2       - b/change.md").is_none()
+        );
+        assert!(
+            parse_pending("NOTICE: - Path1    Queue copy to Path2       - File is new.md")
+                .is_none(),
+            "a file name never reads as a change kind"
+        );
+        let named = parse_pending("NOTICE: - Path2    File is new - notes/a - File was deleted.md")
+            .unwrap();
+        assert_eq!(
+            (named.change, named.path.as_str()),
+            (Change::New, "notes/a - File was deleted.md")
         );
         let lines = |s: &str| {
             let mut output = Output::default();

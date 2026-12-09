@@ -132,12 +132,13 @@ impl Gui {
 
     /// Nothing of the sync lane is left to finish: closing may proceed.
     pub(super) fn sync_settled(&self) -> bool {
-        self.sync.idle()
-            && self
-                .synced_ui
-                .outbox
-                .as_ref()
-                .is_none_or(|o| o.pending.load(Ordering::SeqCst) == 0)
+        self.sync.given_up()
+            || self.sync.idle()
+                && self
+                    .synced_ui
+                    .outbox
+                    .as_ref()
+                    .is_none_or(|o| o.pending.load(Ordering::SeqCst) == 0)
     }
 
     /// Advances synced folders every frame (also while hidden in the tray)
