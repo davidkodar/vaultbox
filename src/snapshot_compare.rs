@@ -297,7 +297,7 @@ fn picker(ui: &mut egui::Ui, label: &str, id: &str, selected: &mut String, snaps
                 snapshots
                     .iter()
                     .find(|s| s.id == *selected)
-                    .map(&title)
+                    .map(title)
                     .unwrap_or_else(|| "Choose snapshot".into()),
             )
             .show_ui(ui, |ui| {
