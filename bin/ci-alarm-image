@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+# Build a local Arch Linux ARM (aarch64) container image for release builds.
+# There is no official Arch container image for aarch64, so start from the
+# official Arch Linux ARM root filesystem and accept it only when it carries a
+# valid signature from the pinned Arch Linux ARM Build System key.
+# Usage: bin/ci-alarm-image IMAGE_TAG   (needs docker, or CONTAINER_ENGINE=podman)
+set -euo pipefail
+image="${1:?usage: bin/ci-alarm-image IMAGE_TAG}"
+engine="${CONTAINER_ENGINE:-docker}"
+root="$(cd "$(dirname "$0")/.." && pwd)"
+fingerprint="$(tr -d '[:space:]' < "$root/packaging/ci/archlinuxarm-builder.fingerprint")"
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+
+# os.archlinuxarm.org serves a certificate for another name, so HTTPS gives no
+# assurance here; the detached signature checked below is the trust anchor.
+base='http://os.archlinuxarm.org/os/ArchLinuxARM-aarch64-latest.tar.gz'
+curl -fsSL --retry 3 -o "$work/rootfs.tar.gz" "$base"
+curl -fsSL --retry 3 -o "$work/rootfs.tar.gz.sig" "$base.sig"
+
+export GNUPGHOME="$work/gnupg"
+mkdir -m 700 "$GNUPGHOME"
+gpg --batch --quiet --import "$root/packaging/ci/archlinuxarm-builder.asc"
+status="$(gpg --batch --status-fd 1 --verify "$work/rootfs.tar.gz.sig" "$work/rootfs.tar.gz" 2>/dev/null || true)"
+if ! grep -Eq "^\[GNUPG:\] VALIDSIG $fingerprint .* $fingerprint\$" <<< "$status"; then
+  echo 'Arch Linux ARM root filesystem signature is missing or not from the pinned key' >&2
+  exit 1
+fi
+
+"$engine" import "$work/rootfs.tar.gz" "$image-raw"
+# Containers need no kernel or initramfs; removing them keeps upgrades fast.
+# Pacman's download sandbox needs kernel features that CI containers often lack.
+"$engine" run --name vaultbox-alarm-setup "$image-raw" bash -euo pipefail -c '
+  sed -i "s/^#DisableSandboxFilesystem/DisableSandboxFilesystem/; s/^#DisableSandboxSyscalls/DisableSandboxSyscalls/; s/^CheckSpace/#CheckSpace/" /etc/pacman.conf
+  pacman-key --init
+  pacman-key --populate archlinuxarm
+  pacman -Rdd --noconfirm linux-aarch64
+  pacman -Syu --noconfirm --needed base-devel
+  pacman -Scc --noconfirm
+'
+"$engine" commit vaultbox-alarm-setup "$image"
+"$engine" rm vaultbox-alarm-setup
+"$engine" rmi "$image-raw"

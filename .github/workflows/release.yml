@@ -7,69 +7,45 @@ permissions:
   contents: read
 jobs:
   build:
-    runs-on: ubuntu-latest
-    container: archlinux:base-devel
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-latest
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
     env:
+      ARCH: ${{ matrix.arch }}
       VERSION: ${{ github.ref_name }}
       SOURCE_COMMIT: ${{ github.sha }}
     steps:
-      - name: Install packaging and runtime dependencies
-        run: pacman -Syu --noconfirm git rust cargo python pkgconf libglvnd libxkbcommon libxkbcommon-x11 wayland libx11 libxcursor libxi libxrandr rclone restic util-linux glib2 xdg-utils desktop-file-utils openssh fuse2 fuse3 libsecret
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - name: Validate release tag and prepare unprivileged build
+      - name: Prepare the Arch Linux build container
         shell: bash
         run: |
-          python3 - <<'PY'
-          import os, re, tomllib
-          tag = os.environ['VERSION']
-          version = tomllib.load(open('Cargo.toml', 'rb'))['package']['version']
-          if os.environ['GITHUB_REF_TYPE'] == 'tag':
-              if not re.fullmatch(r'v\d+\.\d+\.\d+', tag) or tag != 'v' + version:
-                  raise SystemExit('Release tag must match the source version')
-          elif os.environ['GITHUB_EVENT_NAME'] != 'workflow_dispatch':
-              raise SystemExit('Only release tags or explicit build checks are supported')
-          with open(os.environ['GITHUB_ENV'], 'a') as output:
-              output.write('VERSION=v' + version + '\n')
-          PY
-          useradd --create-home builder
-          mkdir -p /tmp/vaultbox-package "$GITHUB_WORKSPACE/dist"
-          cp packaging/arch/PKGBUILD /tmp/vaultbox-package/PKGBUILD
-          python3 - <<'PY'
-          import os, pathlib, re, tomllib
-          p = pathlib.Path('/tmp/vaultbox-package/PKGBUILD')
-          source = 'source=("vaultbox::git+file://' + os.environ['GITHUB_WORKSPACE'] + '#commit=' + os.environ['SOURCE_COMMIT'] + '")'
-          text = re.sub(r'^source=.*$', lambda _: source, p.read_text(), flags=re.M)
-          version = tomllib.load(open('Cargo.toml', 'rb'))['package']['version']
-          text = re.sub(r'^pkgver=.*$', lambda _: 'pkgver=' + version, text, flags=re.M)
-          p.write_text(text)
-          PY
-          chown -R builder:builder "$GITHUB_WORKSPACE" /tmp/vaultbox-package
-      - name: Build and test the exact source commit
+          if [[ "$ARCH" == x86_64 ]]; then
+            docker pull archlinux:base-devel
+            echo 'BUILD_IMAGE=archlinux:base-devel' >> "$GITHUB_ENV"
+          else
+            # No official Arch image exists for aarch64: build one from the
+            # signature-verified Arch Linux ARM root filesystem.
+            bin/ci-alarm-image vaultbox-alarm:build
+            echo 'BUILD_IMAGE=vaultbox-alarm:build' >> "$GITHUB_ENV"
+          fi
+      - name: Build, test, package and smoke-test the exact source commit
         shell: bash
         run: |
-          runuser -u builder -- bash -c 'cd /tmp/vaultbox-package && makepkg --noconfirm'
-          cp /tmp/vaultbox-package/vaultbox-*.pkg.tar.zst dist/
-          runuser -u builder -- bash -c 'cd /tmp/vaultbox-package/src/vaultbox && python3 bin/package-release.py --version "${VERSION#v}" --arch x86_64 --binary /tmp/vaultbox-package/src/target/release/vaultbox --notices /tmp/vaultbox-package/src/target/THIRD_PARTY_LICENSES.txt --output "$GITHUB_WORKSPACE/dist"'
-      - name: Install and smoke-test the Arch package
-        shell: bash
-        run: |
-          # The minimal Arch image excludes documentation by default. Test the
-          # complete package payload, as installed on a normal desktop.
-          sed -i '/^NoExtract[[:space:]]*=/d' /etc/pacman.conf
-          pacman -U --noconfirm dist/vaultbox-*.pkg.tar.zst
-          vaultbox --version
-          pacman -Qkk vaultbox
-          test -s /usr/share/doc/vaultbox/README.md
-          test -s /usr/share/doc/vaultbox/SECURITY.md
-          test -s /usr/share/doc/vaultbox/INSTALLATION.md
-          desktop-file-validate /usr/share/applications/vaultbox.desktop
-          pacman -R --noconfirm vaultbox
-          (cd dist && sha256sum ./*.pkg.tar.zst ./*.tar.gz > SHA256SUMS)
+          docker run --rm -v "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" -w "$GITHUB_WORKSPACE" \
+            -e ARCH -e VERSION -e SOURCE_COMMIT -e GITHUB_REF_TYPE -e GITHUB_EVENT_NAME \
+            -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" \
+            "$BUILD_IMAGE" bash bin/ci-build-release
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
-          name: release-x86_64
+          name: release-${{ matrix.arch }}
           path: dist/*
           if-no-files-found: error
   publish:
@@ -87,8 +63,16 @@ jobs:
     steps:
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
-          name: release-x86_64
+          pattern: release-*
+          merge-multiple: true
           path: dist
+      - name: Check both architectures and write one checksum list
+        run: |
+          for arch in x86_64 aarch64; do
+            test "$(find dist -maxdepth 1 -name "vaultbox-*-$arch.pkg.tar.zst" | wc -l)" -eq 1
+            test "$(find dist -maxdepth 1 -name "vaultbox-*-$arch-linux.tar.gz" | wc -l)" -eq 1
+          done
+          (cd dist && sha256sum ./*.pkg.tar.zst ./*.tar.gz > SHA256SUMS)
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
         with:
           subject-path: |

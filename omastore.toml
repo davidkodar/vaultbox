@@ -17,3 +17,7 @@ screenshots = [
 [linux.x86_64]
 asset = "vaultbox-{version}-*-x86_64.pkg.tar.zst"
 exec = "usr/bin/vaultbox"
+
+[linux.aarch64]
+asset = "vaultbox-{version}-*-aarch64.pkg.tar.zst"
+exec = "usr/bin/vaultbox"
