@@ -140,6 +140,13 @@ impl Gui {
                 true,
             ),
             Entry::new(
+                "Synced folders",
+                "Keep a folder the same here and in your storage",
+                "sync bisync two-way mirror notes",
+                Command::Page(Page::Synced),
+                true,
+            ),
+            Entry::new(
                 "Saved backups",
                 "Browse snapshots and restore files",
                 "restic restore recovery",

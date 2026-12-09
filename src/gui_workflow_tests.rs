@@ -1991,3 +1991,56 @@ fn blocked_exclusion_inspection_keeps_navigation_responsive() {
         },
     );
 }
+
+#[test]
+fn synced_folders_page_requires_a_reviewed_first_sync_and_reports_failures() {
+    isolated(
+        "gui::workflow_tests::synced_folders_page_requires_a_reviewed_first_sync_and_reports_failures",
+        |root| {
+            let notes = root.join("Notes");
+            fs::create_dir_all(&notes).unwrap();
+            fs::write(notes.join("a.md"), "a").unwrap();
+            let profile = Harness::catalog(root).profiles[0].clone();
+            let mut pair = crate::sync_pairs::tests::pair(root, "notes", &notes, "Notes");
+            pair.name = "Fixture notes".into();
+            pair.provider_id = profile.id.clone();
+            pair.config = profile.config.clone();
+            let path = root.join("state/vaultbox/sync-pairs.json");
+            let mut pairs = crate::sync_pairs::Pairs::load(&path).unwrap();
+            pairs.items.push(pair);
+            pairs.save(&path).unwrap();
+
+            let mut h = Harness::new(root, egui::vec2(1400., 1100.));
+            h.wait_idle();
+            h.click("Synced folders");
+            h.wait_for("Fixture notes");
+            h.wait_for("Review the first sync to start syncing this folder.");
+            // The fixture rclone refuses listings: the preview reports it and
+            // nothing is synced or recorded as established.
+            h.click("Preview first sync");
+            h.wait_for("Try again");
+            assert!(h.app.sync.pairs()[0].needs_first_sync());
+            assert!(h.jobs().is_empty(), "sync never uses the backup job queue");
+            let status: serde_json::Value = {
+                let deadline = Instant::now() + Duration::from_secs(8);
+                loop {
+                    h.frame(vec![]);
+                    if let Ok(text) =
+                        fs::read_to_string(root.join("state/vaultbox/sync-status.json"))
+                        && let Ok(value) = serde_json::from_str::<serde_json::Value>(&text)
+                    {
+                        break value;
+                    }
+                    assert!(Instant::now() < deadline, "status file not written");
+                    thread::sleep(Duration::from_millis(10));
+                }
+            };
+            assert_eq!(status["pairs"][0]["state"], "needs_review");
+            h.click("Pause");
+            h.wait_for("Resume");
+            assert!(!h.app.sync.pairs()[0].enabled);
+            h.click("Resume");
+            h.wait_for("Pause");
+        },
+    );
+}

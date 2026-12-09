@@ -2,6 +2,7 @@ mod inspections;
 mod palette;
 mod preferences;
 mod settings;
+mod synced;
 use crate::navigation::{Backup, Focus, Navigation, Page, Route, Settings as Preferences};
 use crate::status::{Status, status};
 use crate::{
@@ -611,6 +612,7 @@ pub(crate) struct Gui {
     history_path: PathBuf,
     /// Synced folders run in their own lane, independent of the job queue.
     pub(crate) sync: crate::sync_runtime::Service,
+    synced_ui: synced::SyncedUi,
     history_inspection: crate::inspection::Cache<PathBuf, Result<Vec<Entry>, String>>,
     history_loading: bool,
     exclude_inspection: crate::inspection::Text,
@@ -974,6 +976,7 @@ impl Gui {
             logs: VecDeque::new(),
             entries,
             sync: crate::sync_runtime::Service::new(crate::sync_pairs::Locations::from_env(&home)),
+            synced_ui: Default::default(),
             history_path,
             history_inspection: crate::inspection::Cache::new(
                 Duration::from_secs(3600),
@@ -4099,7 +4102,7 @@ impl Gui {
                                 }
                             });
                         });
-                        ui.add_space((navigation_height - ui.min_size().y - 265.).max(16.));
+                        ui.add_space((navigation_height - ui.min_size().y - 301.).max(16.));
                         ui.separator();
                         ui.label(RichText::new("VAULTBOX").small().weak());
                         ui.add_enabled_ui(!modal, |ui| {
@@ -4112,6 +4115,16 @@ impl Gui {
                             .clicked()
                             {
                                 self.request_preference_exit(PreferenceExit::Page(Page::Activity));
+                            }
+                            if nav(
+                                ui,
+                                "Synced folders",
+                                Icon::Folder,
+                                self.navigation.current() == Page::Synced,
+                            )
+                            .clicked()
+                            {
+                                self.request_preference_exit(PreferenceExit::Page(Page::Synced));
                             }
                             if nav(
                                 ui,
@@ -4324,6 +4337,7 @@ impl Gui {
                                 Page::Settings => self.settings_page(ui),
                                 Page::Guide => self.getting_started(ui),
                                 Page::Providers => self.providers(ui),
+                                Page::Synced => self.synced_folders(ui),
                             },
                         );
                     });

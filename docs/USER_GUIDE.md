@@ -439,6 +439,123 @@ history. Interrupted maintenance requires review. If the app closes before a
 follow-up can be queued, cleanup is skipped until a later successful plan backup.
 Manual preview-and-confirm maintenance remains available independently.
 
+## Synced folders (since 0.4.0)
+
+A synced folder keeps a folder on this computer and a folder in one of your
+storages the same, in both directions. Change, add or delete a file in either
+place and the other place follows. Open **Synced folders** in the sidebar, or
+press Ctrl+K and type "sync".
+
+### Sync is not a backup
+
+Sync mirrors changes, including deletions and mistakes. A backup keeps older
+versions so you can go back in time. Use both: sync to have your files
+everywhere, and a backup plan to keep their history. Existing backup plans are
+not changed by synced folders.
+
+### Adding a synced folder
+
+1. Select **Add synced folder**.
+2. Choose the folder on this computer, the storage, and the folder in that
+   storage (it is created if it does not exist yet).
+3. Choose how often Vaultbox checks the storage for changes (every 5 minutes by
+   default). Changes on this computer sync about 5 seconds after you stop
+   editing.
+4. Save, then select **Preview first sync**.
+
+Vaultbox refuses folders it should not sync: your whole home folder, folders
+reached through a link, folders inside a mounted cloud drive (sync talks to the
+storage directly, never through a mount such as `~/GoogleDrive`), folders with
+another drive mounted inside, and folders that overlap another synced folder.
+
+### The first sync
+
+Before anything is copied, the preview lists what will be copied to the
+storage, what will be copied to this computer, and files that exist in both
+places but differ. Nothing changes until you select **Start first sync**. For
+files that differ, the newer version keeps its name in both places and the
+older one is kept next to it as `name.conflict1.ext`, so nothing is lost.
+
+Changing a folder's **Files to skip** list or moving it to another folder or
+storage needs a new reviewed first sync.
+
+### Conflicts
+
+If the same file changed in both places since the last sync, the newer version
+keeps the original name and the older one is saved next to it as
+`name.conflict1.ext` (then `conflict2`, and so on). Vaultbox notifies you, and
+the folder shows how many conflict copies are present. Compare the two and
+delete the copy you do not need. Conflict copies inside folders named `trash`
+or `.Trash` are not counted.
+
+### The safety folder
+
+Anything a sync overwrites or deletes is moved to a dated safety folder first,
+and kept for 30 days:
+
+- on this computer: `~/.local/share/vaultbox/sync-safety/<folder>/<date>/`
+  (**Open safety folder** on the folder's card);
+- in the storage: the hidden `.vaultbox-sync-safety` folder next to your synced
+  folders.
+
+To get a file back, copy it from there into the synced folder.
+
+### When sync stops for your review
+
+If a sync would delete more than half of the files, or every file changed at
+once, Vaultbox stops and asks you first. This protects you when, for example,
+a folder was emptied by mistake or a drive went missing. Select **Review
+changes** to see exactly what would happen, then **Continue sync** or **Keep
+stopped**. Continued deletions are still kept in the safety folder.
+
+### Offline, sleep and when Vaultbox is closed
+
+Folders only sync while Vaultbox is running (also in the tray). Turn on
+**Start at login** (the Synced folders page offers it) so syncing continues
+after you log in. Without a network connection, or while cloud credentials are
+locked, folders show **Waiting** and catch up automatically when possible.
+Vaultbox also syncs right after the computer wakes from sleep. You are notified
+if a folder has not been able to sync for over 30 minutes.
+
+Files apps write while saving (`*.tmp`), editor swap files (`*.swp`, `*~`,
+`.#*`) and office lock files (`.~lock.*#`) are always skipped.
+
+### For other apps: the sync status file
+
+Vaultbox writes the state of every synced folder to
+`$XDG_STATE_HOME/vaultbox/sync-status.json` (usually
+`~/.local/state/vaultbox/sync-status.json`), replacing it atomically after
+every sync, on every state change and at least every 5 minutes while Vaultbox
+runs. It contains no credentials or file contents:
+
+```json
+{
+  "version": 1,
+  "pairs": [
+    {
+      "name": "Minni notes",
+      "local": "/home/you/Documents/Minni",
+      "remote": "hetzner-vault:Minni",
+      "state": "synced",
+      "last_success": 1765200000,
+      "last_attempt": 1765200300,
+      "message": null,
+      "conflicts": 0
+    }
+  ]
+}
+```
+
+`state` is one of `synced`, `syncing`, `waiting`, `paused`, `error` or
+`needs_review`. Times are Unix seconds or `null`. A file older than about 20
+minutes means Vaultbox is not running (except for paused folders). A changed
+shape will use a new `version`.
+
+Example: the Minni notes app saves notes in `~/Documents/Minni` and works
+offline. A synced folder from `~/Documents/Minni` to a folder in an encrypted
+storage keeps the notes on every computer, and Minni reads this file to show
+"Synced 14:02" in its status bar.
+
 ## Backup safety
 
 Cleanup requires typing `REWRITE AND PRUNE`. It unmounts the snapshot browser,

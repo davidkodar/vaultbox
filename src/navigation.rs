@@ -12,6 +12,7 @@ pub enum Page {
     Providers,
     Activity,
     Guide,
+    Synced,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(usize)]
@@ -59,6 +60,7 @@ impl Route {
                     | "security"
                     | "providers"
                     | "activity"
+                    | "synced"
                     | "jobs"
                     | "getting-started"
                     | "edit-provider"
@@ -157,6 +159,7 @@ impl Navigation {
             "providers" => self.go(Page::Providers),
             "activity" => self.go(Page::History),
             "jobs" => self.go(Page::Activity),
+            "synced" => self.go(Page::Synced),
             "getting-started" => self.go(Page::Guide),
             _ => {}
         }

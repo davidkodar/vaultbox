@@ -93,6 +93,24 @@ The queued job is the dispatch intent: an interruption between the two writes
 leaves a visible interrupted job whose recovery hold prevents automatic replay. Disabled or blocked plans
 never advertise an unconditional next run.
 
+## Synced folders
+
+`sync_pairs` holds the persisted pairs (`$XDG_STATE_HOME/vaultbox/sync-pairs.json`,
+same optimistic-revision save as backup plans) and their validation.
+`sync_engine` wraps `rclone bisync` (newer-wins conflicts with numbered,
+extension-keeping losers; `--backup-dir1/2` dated safety folders; bisync's own
+delete and all-changed guards surfaced as review states; a read-only
+`lsjson`-based first-sync preview). `sync_runtime::Service` is a separate lane:
+it does not take the global `Execution` permit, runs at most one sync at a
+time, and is polled from `Gui::poll` (also while hidden in the tray). Triggers
+come from `sync_watch` (recursive inotify via `libc`, and a
+`CLOCK_BOOTTIME`/`CLOCK_MONOTONIC` gap for resume), the per-pair cloud-check
+timer, startup and the existing network monitor. rclone is spawned through the
+same `operations::Runtime`/`storage_process` path as Files, so cloud
+credentials and transport checks apply unchanged. bisync records live in
+`$XDG_STATE_HOME/vaultbox/sync/<pair>/`, not rclone's cache folder, so cache
+cleaners cannot force a resync. The headless worker does not run syncs.
+
 ## Mounted repository execution
 
 A protected local profile persists `destination_drive` alongside its repository
