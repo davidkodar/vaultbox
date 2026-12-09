@@ -111,6 +111,20 @@ credentials and transport checks apply unchanged. bisync records live in
 `$XDG_STATE_HOME/vaultbox/sync/<pair>/`, not rclone's cache folder, so cache
 cleaners cannot force a resync. The headless worker does not run syncs.
 
+The window's thread never waits for disk or network work for sync: folder
+checks (`check_local`), the storage reachability check on save, previews and
+syncs run on worker threads; `sync-pairs.json` is written by a settings writer
+thread (sync records of a moved or removed folder are deleted only after that
+save succeeds), the status file by its own writer, and Activity entries and
+notifications by an outbox thread that reports failures. Closing waits until
+`Service::idle()`: a cancelled bisync is allowed to exit (`--recover` resumes
+it next time). The first-sync preview compares two `rclone lsjson` listings
+rather than `rclone check`, because deciding which copy is older needs both
+modification times. A safety-stop "Continue" carries the reviewed pending list
+and runs `--force` only if a fresh dry run still lists exactly those changes.
+Pairs follow their storage's current settings; if the storage root changes,
+the pair loses its established state and needs a new reviewed first sync.
+
 ## Mounted repository execution
 
 A protected local profile persists `destination_drive` alongside its repository

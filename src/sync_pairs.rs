@@ -6,8 +6,6 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     fs,
-    io::Write,
-    os::unix::fs::PermissionsExt,
     path::{Component, Path, PathBuf},
 };
 use vaultbox::Config;
@@ -132,6 +130,21 @@ impl Pair {
     }
 }
 
+/// Whether a file name matches [`DEFAULT_EXCLUDES`] (`*` matches any run of
+/// characters, including none).
+pub fn default_excluded(name: &str) -> bool {
+    fn glob(pattern: &[u8], name: &[u8]) -> bool {
+        match pattern.split_first() {
+            None => name.is_empty(),
+            Some((b'*', rest)) => (0..=name.len()).any(|skip| glob(rest, &name[skip..])),
+            Some((c, rest)) => name.first() == Some(c) && glob(rest, &name[1..]),
+        }
+    }
+    DEFAULT_EXCLUDES
+        .iter()
+        .any(|pattern| glob(pattern.as_bytes(), name.as_bytes()))
+}
+
 fn validate_exclude(pattern: &str) -> Result<()> {
     let trimmed = pattern.trim();
     ensure!(!trimmed.is_empty(), "Remove empty exclude patterns");
@@ -212,7 +225,7 @@ pub fn check_local(pair: &Pair, forbidden: &Forbidden, mountinfo: &str) -> Resul
     );
     ensure!(
         !forbidden.home.starts_with(local),
-        "Choose a folder inside your home folder, not the home folder itself"
+        "Choose a specific folder, not your home folder or a folder that contains it"
     );
     for path in &forbidden.paths {
         ensure!(
@@ -378,6 +391,9 @@ pub fn parse_stamp(stamp: &str) -> Option<u64> {
 /// Where Vaultbox keeps per-pair sync records and local safety copies.
 #[derive(Clone, Debug)]
 pub struct Locations {
+    pub home: PathBuf,
+    /// $XDG_CONFIG_HOME/vaultbox: settings and password files.
+    pub config: PathBuf,
     /// $XDG_STATE_HOME/vaultbox/sync: bisync listings, filter files, locks.
     pub state: PathBuf,
     /// $XDG_DATA_HOME/vaultbox/sync-safety: local overwritten/deleted files.
@@ -385,16 +401,30 @@ pub struct Locations {
 }
 impl Locations {
     pub fn from_env(home: &Path) -> Self {
-        let state = std::env::var_os("XDG_STATE_HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| home.join(".local/state"));
-        let data = std::env::var_os("XDG_DATA_HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| home.join(".local/share"));
+        let dir = |variable: &str, fallback: &str| {
+            std::env::var_os(variable)
+                .map(PathBuf::from)
+                .unwrap_or_else(|| home.join(fallback))
+        };
         Self {
-            state: state.join("vaultbox/sync"),
-            safety: data.join("vaultbox/sync-safety"),
+            home: home.to_path_buf(),
+            config: dir("XDG_CONFIG_HOME", ".config").join("vaultbox"),
+            state: dir("XDG_STATE_HOME", ".local/state").join("vaultbox/sync"),
+            safety: dir("XDG_DATA_HOME", ".local/share").join("vaultbox/sync-safety"),
         }
+    }
+    /// Vaultbox's own private folders (settings, password files, journals,
+    /// sync records and safety copies). None of them may be synced.
+    pub fn private_folders(&self) -> Vec<PathBuf> {
+        [
+            Some(self.config.as_path()),
+            self.state.parent(),
+            self.safety.parent(),
+        ]
+        .into_iter()
+        .flatten()
+        .map(Path::to_path_buf)
+        .collect()
     }
     pub fn pairs_file(&self) -> PathBuf {
         self.state.with_file_name("sync-pairs.json")
@@ -419,21 +449,14 @@ pub struct Pairs {
 }
 impl Pairs {
     pub fn load(path: &Path) -> Result<Self> {
-        let text = match fs::read_to_string(path) {
-            Ok(v) => v,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(Self {
-                    version: 1,
-                    items: vec![],
-                    revision: None,
-                });
-            }
-            Err(e) => return Err(e.into()),
+        let Some(text) = crate::revisioned_file::read(path, 4 * 1024 * 1024, "Synced folder")?
+        else {
+            return Ok(Self {
+                version: 1,
+                items: vec![],
+                revision: None,
+            });
         };
-        ensure!(
-            text.len() < 4 * 1024 * 1024,
-            "Synced folder file exceeds 4 MiB"
-        );
         let mut result: Self = serde_json::from_str(&text)
             .context("Synced folders are damaged; the file has not been replaced")?;
         ensure!(result.version == 1, "Unsupported synced-folder version");
@@ -451,41 +474,10 @@ impl Pairs {
     }
     pub fn save(&mut self, path: &Path) -> Result<()> {
         self.check()?;
-        let parent = path
-            .parent()
-            .context("Synced folders have no parent directory")?;
-        fs::create_dir_all(parent)?;
-        if let Ok(m) = fs::symlink_metadata(path) {
-            ensure!(
-                !m.file_type().is_symlink(),
-                "Refusing to overwrite a synced-folder symlink"
-            );
-        }
-        let read_current = || -> Result<Option<String>> {
-            match fs::read_to_string(path) {
-                Ok(text) => Ok(Some(text)),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-                Err(e) => Err(e.into()),
-            }
-        };
-        ensure!(
-            read_current()? == self.revision,
-            "Synced folders changed outside Vaultbox. Reload before saving; the external file was not overwritten"
-        );
         self.version = 1;
         let mut encoded = serde_json::to_string_pretty(&*self)?;
         encoded.push('\n');
-        let mut temp = tempfile::NamedTempFile::new_in(parent)?;
-        temp.as_file()
-            .set_permissions(fs::Permissions::from_mode(0o600))?;
-        temp.write_all(encoded.as_bytes())?;
-        temp.as_file().sync_all()?;
-        ensure!(
-            read_current()? == self.revision,
-            "Synced folders changed while saving. Reload and review your edits"
-        );
-        temp.persist(path)?;
-        fs::File::open(parent)?.sync_all()?;
+        crate::revisioned_file::save(path, &self.revision, &encoded, "Synced folders")?;
         self.revision = Some(encoded);
         Ok(())
     }
@@ -494,6 +486,57 @@ impl Pairs {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn default_excludes_match_temp_swap_and_lock_names() {
+        for name in [
+            "note.md.tmp",
+            "a.png.tmp",
+            ".note.swp",
+            "note.md~",
+            ".#note.md",
+            ".~lock.report.odt#",
+        ] {
+            assert!(default_excluded(name), "{name}");
+        }
+        for name in ["note.md", "tmp", "notes.tmpl", "lock.odt", "a~b"] {
+            assert!(!default_excluded(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn vaultbox_private_folders_are_never_synced() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = fs::canonicalize(dir.path()).unwrap();
+        let places = Locations {
+            home: home.clone(),
+            config: home.join(".config/vaultbox"),
+            state: home.join(".local/state/vaultbox/sync"),
+            safety: home.join(".local/share/vaultbox/sync-safety"),
+        };
+        let forbidden = Forbidden {
+            home: home.clone(),
+            paths: places.private_folders(),
+        };
+        for private in [
+            ".config/vaultbox",
+            ".local/state/vaultbox",
+            ".local/share/vaultbox",
+            ".config",
+        ] {
+            let folder = home.join(private);
+            fs::create_dir_all(&folder).unwrap();
+            let p = pair(&home, "a", &folder, "Notes");
+            assert!(
+                check_local(&p, &forbidden, "").is_err(),
+                "{private} must be refused"
+            );
+        }
+        let notes = home.join("Notes");
+        fs::create_dir(&notes).unwrap();
+        check_local(&pair(&home, "a", &notes, "Notes"), &forbidden, "").unwrap();
+    }
 
     pub fn pair(root: &Path, id: &str, local: &Path, remote_path: &str) -> Pair {
         Pair {

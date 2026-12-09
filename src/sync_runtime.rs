@@ -1,11 +1,14 @@
 //! The synced-folder lane: decides when each pair syncs, runs one sync at a
 //! time on a background thread (separately from the backup job queue), keeps
-//! each pair's state, and publishes the machine-readable status file.
+//! each pair's state, and publishes the machine-readable status file. Disk and
+//! network work never runs on the window's thread: syncs and folder checks
+//! run on workers, and settings and the status file are written by their own
+//! writer threads.
 use crate::{
     history,
     network_status::State as Network,
     operations,
-    sync_engine::{Engine, Outcome, Pending, Preview},
+    sync_engine::{Engine, Outcome, Pending, Preview, check_reachable},
     sync_pairs::{
         Established, Forbidden, Locations, Pair, Pairs, check_local, check_overlaps,
         conflict_copies,
@@ -27,7 +30,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use vaultbox::catalog::Profile;
+use vaultbox::{Config, catalog::Profile};
 
 /// Keep the status file fresh so readers can tell Vaultbox is running.
 const HEARTBEAT: Duration = Duration::from_secs(300);
@@ -55,6 +58,9 @@ impl State {
             Self::Error => "Needs attention",
             Self::NeedsReview => "Needs review",
         }
+    }
+    fn needs_user(self) -> bool {
+        matches!(self, Self::Error | Self::NeedsReview)
     }
 }
 
@@ -104,6 +110,8 @@ pub struct FilePair {
     pub conflicts: usize,
 }
 
+/// Writes the status file atomically. Private to the user (0600): readers
+/// such as Minni run as the same user.
 pub fn write_status(path: &Path, file: &StatusFile) -> Result<()> {
     let parent = path.parent().context("Status file has no folder")?;
     fs::create_dir_all(parent)?;
@@ -117,11 +125,49 @@ pub fn write_status(path: &Path, file: &StatusFile) -> Result<()> {
     text.push('\n');
     let mut temp = tempfile::NamedTempFile::new_in(parent)?;
     temp.as_file()
-        .set_permissions(fs::Permissions::from_mode(0o644))?;
+        .set_permissions(fs::Permissions::from_mode(0o600))?;
     temp.write_all(text.as_bytes())?;
     temp.as_file().sync_all()?;
     temp.persist(path)?;
     Ok(())
+}
+
+/// "14:02" for today, otherwise "8 Dec 14:02", in local time.
+pub fn short_time(secs: u64) -> String {
+    let local = |secs: u64| {
+        let time = secs as libc::time_t;
+        // SAFETY: localtime_r only writes the zero-initialised tm it is given.
+        let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+        unsafe { libc::localtime_r(&time, &mut tm) };
+        tm
+    };
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let (tm, today) = (local(secs), local(history::now()));
+    if tm.tm_year == today.tm_year && tm.tm_yday == today.tm_yday {
+        format!("{:02}:{:02}", tm.tm_hour, tm.tm_min)
+    } else {
+        format!(
+            "{} {} {:02}:{:02}",
+            tm.tm_mday,
+            MONTHS[tm.tm_mon.clamp(0, 11) as usize],
+            tm.tm_hour,
+            tm.tm_min
+        )
+    }
+}
+
+/// Where a storage's synced folders live, as rclone sees it. Two settings
+/// with the same root sync to the same place.
+fn storage_root(config: &Config) -> String {
+    operations::Runtime {
+        config,
+        password: "",
+        rclone_config: None,
+    }
+    .remote("")
+    .unwrap_or_default()
 }
 
 /// Pure per-pair scheduling in monotonic milliseconds.
@@ -135,7 +181,8 @@ pub struct Timer {
 impl Timer {
     /// Quiet time after the last local change before syncing.
     pub const DEBOUNCE: u64 = 5_000;
-    /// Continuous changes still sync at least this often.
+    /// A file that keeps changing (for example a log) still syncs at least
+    /// this often instead of never.
     pub const MAX_DELAY: u64 = 60_000;
     const BACKOFF: [u64; 4] = [60_000, 120_000, 300_000, 600_000];
 
@@ -183,11 +230,10 @@ impl Timer {
 }
 
 /// Facts from the rest of Vaultbox the lane needs each poll.
-pub struct Context<'a> {
+pub struct SyncContext<'a> {
     pub profiles: &'a [Profile],
     pub network: Network,
     pub cloud_locked: bool,
-    pub home: &'a Path,
     pub now: u64,
 }
 
@@ -209,16 +255,44 @@ pub enum Review {
 
 #[derive(Clone, Debug)]
 enum Work {
-    Sync { force: bool, clean: bool },
+    Sync {
+        clean: bool,
+    },
+    /// Continue past a safety stop with exactly these reviewed changes.
+    Continue(Vec<Pending>),
     Preview,
-    First(Preview),
+    FirstSync(Preview),
     Pending,
+}
+impl Work {
+    /// Runs that change files, as opposed to read-only reviews.
+    fn changes_files(&self) -> bool {
+        matches!(
+            self,
+            Self::Sync { .. } | Self::Continue(_) | Self::FirstSync(_)
+        )
+    }
+    /// Runs that need the folder to be set up, online and unpaused.
+    fn needs_gate(&self) -> bool {
+        matches!(self, Self::Sync { .. } | Self::Continue(_))
+    }
 }
 enum Done {
     Sync(Outcome),
     Preview(Result<Preview, String>),
-    First(Result<Outcome, String>),
+    FirstSync(Result<Outcome, String>),
     Pending(Result<Vec<Pending>, String>),
+}
+impl Done {
+    /// The result when the folder check refused to start the work.
+    fn refused(work: &Work, message: String) -> Self {
+        match work {
+            Work::Sync { .. } | Work::Continue(_) => Self::Sync(Outcome::Failed(message)),
+            Work::Preview => Self::Preview(Err(message)),
+            Work::FirstSync(_) => Self::FirstSync(Err(message)),
+            Work::Pending => Self::Pending(Err(message)),
+        }
+    }
 }
 struct Running {
     id: String,
@@ -229,10 +303,70 @@ struct Running {
     rx: Receiver<(Done, usize)>,
 }
 
+/// A save waiting for its folder and storage checks.
+struct EditCheck {
+    pair: Pair,
+    rx: Receiver<Result<(), String>>,
+}
+
+/// Saves synced-folder settings on its own thread, in order, and removes
+/// sync records only after the save that made them obsolete succeeded.
+struct Store {
+    tx: Sender<(Vec<Pair>, Vec<PathBuf>)>,
+    rx: Receiver<Result<(), String>>,
+    in_flight: usize,
+}
+impl Store {
+    fn start(path: PathBuf, mut pairs: Pairs) -> Self {
+        let (tx, requests) = mpsc::channel::<(Vec<Pair>, Vec<PathBuf>)>();
+        let (results, rx) = mpsc::channel();
+        let _ = std::thread::Builder::new()
+            .name("vaultbox-sync-settings".into())
+            .spawn(move || {
+                while let Ok((items, obsolete)) = requests.recv() {
+                    pairs.items = items;
+                    let result = pairs.save(&path).map_err(|e| format!("{e:#}"));
+                    if result.is_ok() {
+                        for dir in obsolete {
+                            let _ = fs::remove_dir_all(dir);
+                        }
+                    }
+                    let _ = results.send(result);
+                }
+            });
+        Self {
+            tx,
+            rx,
+            in_flight: 0,
+        }
+    }
+    fn save(&mut self, pairs: &[Pair], obsolete: Vec<PathBuf>) {
+        if self.tx.send((pairs.to_vec(), obsolete)).is_ok() {
+            self.in_flight += 1;
+        }
+    }
+    /// Results of finished saves: the last error, if any.
+    fn drain(&mut self) -> Option<Result<(), String>> {
+        let mut last = None;
+        for result in self.rx.try_iter() {
+            self.in_flight = self.in_flight.saturating_sub(1);
+            last = Some(match (last, result) {
+                (Some(Err(e)), Ok(())) => Err(e),
+                (_, result) => result,
+            });
+        }
+        last
+    }
+}
+
 pub struct Service {
     places: Locations,
     pairs: Pairs,
     load_error: Option<String>,
+    save_error: Option<String>,
+    store: Store,
+    edit: Option<EditCheck>,
+    edit_result: Option<Result<(), String>>,
     status: HashMap<String, Status>,
     timers: HashMap<String, Timer>,
     pub review: HashMap<String, Review>,
@@ -246,6 +380,7 @@ pub struct Service {
     network: Network,
     written: Option<Instant>,
     dirty: bool,
+    stopping: bool,
     last_clean: HashMap<String, u64>,
     writer: Sender<StatusFile>,
     /// Tests point rclone at a fixture configuration; the app uses the default.
@@ -268,6 +403,7 @@ fn status_writer(path: PathBuf) -> Sender<StatusFile> {
 }
 
 impl Service {
+    /// Reads the saved folders once at startup, like the catalog.
     pub fn new(places: Locations) -> Self {
         let (pairs, load_error) = match Pairs::load(&places.pairs_file()) {
             Ok(pairs) => (pairs, None),
@@ -279,9 +415,13 @@ impl Service {
             .filter(|f: &StatusFile| f.version == 1);
         let mut service = Self {
             writer: status_writer(places.status_file()),
+            store: Store::start(places.pairs_file(), pairs.clone()),
             places,
             pairs,
             load_error,
+            save_error: None,
+            edit: None,
+            edit_result: None,
             status: HashMap::new(),
             timers: HashMap::new(),
             review: HashMap::new(),
@@ -295,6 +435,7 @@ impl Service {
             network: Network::Unknown,
             written: None,
             dirty: true,
+            stopping: false,
             last_clean: HashMap::new(),
             rclone_config: None,
         };
@@ -333,6 +474,11 @@ impl Service {
     pub fn load_error(&self) -> Option<&str> {
         self.load_error.as_deref()
     }
+    /// Set when saving synced-folder settings failed; changes made since
+    /// then are kept in memory but may be lost when Vaultbox closes.
+    pub fn save_error(&self) -> Option<&str> {
+        self.save_error.as_deref()
+    }
     pub fn status(&self, id: &str) -> Option<&Status> {
         self.status.get(id)
     }
@@ -343,56 +489,78 @@ impl Service {
     pub fn running(&self) -> Option<&str> {
         self.running.as_ref().map(|r| r.id.as_str())
     }
+    /// True while a save is being checked (folder and storage).
+    pub fn edit_checking(&self) -> bool {
+        self.edit.is_some()
+    }
+    /// The result of the last [`Service::save_pair`], once.
+    pub fn take_edit_result(&mut self) -> Option<Result<(), String>> {
+        self.edit_result.take()
+    }
+    /// Nothing is running or being saved: safe to close.
+    pub fn idle(&self) -> bool {
+        self.running.is_none() && self.edit.is_none() && self.store.in_flight == 0
+    }
+    /// False when the folder could not be watched (too many folders for the
+    /// system's watch limit); it then syncs on its cloud check only.
     pub fn watching(&self, id: &str) -> bool {
-        self.watched.iter().any(|(w, _)| w == id) && !self.unwatched.contains(id)
+        self.watcher.is_some() && !self.unwatched.contains(id)
     }
 
-    /// One-line summary for the tray, or None without synced folders.
+    /// One line for the tray, for example "Notes synced 14:02".
     pub fn summary(&self) -> Option<String> {
         let enabled: Vec<_> = self.pairs.items.iter().filter(|p| p.enabled).collect();
-        if enabled.is_empty() {
-            return None;
-        }
-        let count = |state| {
-            enabled
-                .iter()
-                .filter(|p| self.status.get(&p.id).is_some_and(|s| s.state == state))
-                .count()
+        let only = match enabled.as_slice() {
+            [] => return None,
+            [one] => Some(one.name.as_str()),
+            _ => None,
         };
-        Some(if self.running.is_some() {
-            "Synced folders: syncing".into()
-        } else if count(State::Error) + count(State::NeedsReview) > 0 {
-            format!(
-                "Synced folders: {} need attention",
-                count(State::Error) + count(State::NeedsReview)
-            )
-        } else if count(State::Waiting) > 0 {
-            "Synced folders: waiting".into()
-        } else {
-            "Synced folders: up to date".into()
+        let status = |p: &Pair| self.status.get(&p.id).cloned().unwrap_or_default();
+        let attention = enabled
+            .iter()
+            .filter(|p| status(p).state.needs_user())
+            .count();
+        let last = enabled.iter().filter_map(|p| status(p).last_success).max();
+        Some(match (only, self.running.is_some()) {
+            (Some(name), true) => format!("{name} syncing"),
+            (None, true) => "Synced folders syncing".into(),
+            (Some(name), false) if attention > 0 => format!("{name} needs attention"),
+            (None, false) if attention > 0 => format!("{attention} synced folders need attention"),
+            (Some(name), false) => match (status(enabled[0]).state, last) {
+                (State::Synced, Some(t)) => format!("{name} synced {}", short_time(t)),
+                (state, _) => format!("{name}: {}", state.label().to_lowercase()),
+            },
+            (None, false) => {
+                let waiting = enabled.iter().any(|p| status(p).state != State::Synced);
+                match (waiting, last) {
+                    (false, Some(t)) => {
+                        format!("Synced folders up to date, last {}", short_time(t))
+                    }
+                    (false, None) => "Synced folders up to date".into(),
+                    (true, _) => "Synced folders waiting".into(),
+                }
+            }
         })
     }
 
-    fn forbidden(&self, ctx: &Context) -> Forbidden {
-        let mut paths = vec![
-            self.places.state.clone(),
-            self.places.safety.clone(),
-            self.places.pairs_file(),
-        ];
+    fn forbidden(&self, ctx: &SyncContext) -> Forbidden {
+        let mut paths = self.places.private_folders();
         for profile in ctx.profiles {
             paths.push(profile.config.vault_mount.clone());
             paths.push(profile.config.backup_mount.clone());
         }
         paths.retain(|p| p.is_absolute() && p != Path::new("/"));
         Forbidden {
-            home: ctx.home.to_path_buf(),
+            home: self.places.home.clone(),
             paths,
         }
     }
 
-    /// Validates and saves a new or edited pair. Editing the excludes of an
-    /// established pair requires a new reviewed first sync.
-    pub fn save_pair(&mut self, pair: Pair, ctx: &Context) -> Result<()> {
+    /// Checks and saves a new or edited pair. Quick checks answer at once;
+    /// the folder check and, for a new or moved folder, the storage
+    /// reachability check run in the background. The result arrives through
+    /// [`Service::take_edit_result`].
+    pub fn save_pair(&mut self, pair: Pair, ctx: &SyncContext) -> Result<()> {
         pair.validate()?;
         let profile = ctx
             .profiles
@@ -403,74 +571,128 @@ impl Service {
             profile.config == pair.config,
             "The storage settings changed; choose the storage again"
         );
-        let mountinfo = fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
-        check_local(&pair, &self.forbidden(ctx), &mountinfo)?;
+        ensure!(self.edit.is_none(), "Wait for the previous save to finish");
         ensure!(
             !self.busy(&pair.id),
             "Wait for this folder's sync to finish before editing it"
         );
-        let mut next = self.pairs.clone();
-        match next.items.iter_mut().find(|p| p.id == pair.id) {
-            Some(existing) => {
-                let moved = existing.local != pair.local
-                    || existing.remote_path != pair.remote_path
-                    || existing.provider_id != pair.provider_id;
-                let established = if moved {
-                    None
-                } else {
-                    existing.established.clone()
-                };
-                *existing = Pair {
-                    established,
-                    ..pair.clone()
-                };
-                if moved {
-                    let _ = fs::remove_dir_all(self.places.workdir(&pair.id));
+        check_overlaps(&self.with_pair(&pair))?;
+        let reach = self
+            .pairs
+            .items
+            .iter()
+            .find(|p| p.id == pair.id)
+            .is_none_or(|existing| moved(existing, &pair));
+        let forbidden = self.forbidden(ctx);
+        let rclone_config = self.rclone_config.clone();
+        let candidate = pair.clone();
+        let (tx, rx) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("vaultbox-sync-check".into())
+            .spawn(move || {
+                let mountinfo = fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+                let mut result = check_local(&candidate, &forbidden, &mountinfo);
+                if result.is_ok() && reach {
+                    let runtime = operations::Runtime {
+                        config: &candidate.config,
+                        password: "",
+                        rclone_config: rclone_config.as_deref(),
+                    };
+                    result = check_reachable(&runtime, &AtomicBool::new(false));
                 }
-            }
-            None => next.items.push(Pair {
-                established: None,
-                ..pair.clone()
-            }),
-        }
-        check_overlaps(&next.items)?;
-        next.save(&self.places.pairs_file())?;
-        self.pairs = next;
-        let now = self.ms();
-        self.status.entry(pair.id.clone()).or_default();
-        self.timers.entry(pair.id.clone()).or_default().trigger(now);
-        self.dirty = true;
+                let _ = tx.send(result.map_err(|e| format!("{e:#}")));
+            })
+            .context("Cannot start the folder check")?;
+        self.edit = Some(EditCheck { pair, rx });
         Ok(())
     }
 
-    /// Removes a pair and its sync records. Files and safety copies stay.
+    /// The pair list with `pair` added or replacing its earlier version.
+    fn with_pair(&self, pair: &Pair) -> Vec<Pair> {
+        let mut items = self.pairs.items.clone();
+        match items.iter_mut().find(|p| p.id == pair.id) {
+            Some(existing) => *existing = pair.clone(),
+            None => items.push(pair.clone()),
+        }
+        items
+    }
+
+    /// Applies a save whose checks passed.
+    fn finish_edit(&mut self) {
+        let Some(check) = &self.edit else {
+            return;
+        };
+        let result = match check.rx.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                Err("The folder check stopped unexpectedly".into())
+            }
+        };
+        let Some(EditCheck { pair, .. }) = self.edit.take() else {
+            return;
+        };
+        let result = result.and_then(|()| {
+            if self.busy(&pair.id) {
+                return Err("Wait for this folder's sync to finish before editing it".into());
+            }
+            check_overlaps(&self.with_pair(&pair)).map_err(|e| format!("{e:#}"))
+        });
+        if result.is_ok() {
+            let existing = self.pairs.items.iter().find(|p| p.id == pair.id);
+            let moved = existing.is_some_and(|e| moved(e, &pair));
+            let established = existing
+                .filter(|_| !moved)
+                .and_then(|e| e.established.clone());
+            let saved = Pair {
+                established,
+                ..pair
+            };
+            let obsolete = if moved {
+                vec![self.places.workdir(&saved.id)]
+            } else {
+                vec![]
+            };
+            let id = saved.id.clone();
+            self.pairs.items = self.with_pair(&saved);
+            self.store.save(&self.pairs.items, obsolete);
+            if moved {
+                self.review.remove(&id);
+            }
+            let now = self.ms();
+            self.status.entry(id.clone()).or_default();
+            self.timers.entry(id).or_default().trigger(now);
+            self.dirty = true;
+        }
+        self.edit_result = Some(result);
+    }
+
+    /// Removes a pair. Its files and safety copies stay; its sync records
+    /// are removed once the change is saved.
     pub fn remove_pair(&mut self, id: &str) -> Result<()> {
         ensure!(
             !self.busy(id),
             "Wait for this folder's sync to finish before removing it"
         );
-        let mut next = self.pairs.clone();
-        next.items.retain(|p| p.id != id);
-        next.save(&self.places.pairs_file())?;
-        self.pairs = next;
+        self.pairs.items.retain(|p| p.id != id);
+        self.store
+            .save(&self.pairs.items, vec![self.places.workdir(id)]);
         self.status.remove(id);
         self.timers.remove(id);
         self.review.remove(id);
-        let _ = fs::remove_dir_all(self.places.workdir(id));
         self.dirty = true;
         Ok(())
     }
 
     pub fn set_enabled(&mut self, id: &str, enabled: bool) -> Result<()> {
-        let mut next = self.pairs.clone();
-        let pair = next
+        let pair = self
+            .pairs
             .items
             .iter_mut()
             .find(|p| p.id == id)
             .context("Synced folder not found")?;
         pair.enabled = enabled;
-        next.save(&self.places.pairs_file())?;
-        self.pairs = next;
+        self.store.save(&self.pairs.items, vec![]);
         if enabled {
             let now = self.ms();
             self.timers.entry(id.into()).or_default().trigger(now);
@@ -487,6 +709,59 @@ impl Service {
         Ok(())
     }
 
+    /// Changes one pair's saved record and saves it in the background.
+    fn update_pair(&mut self, id: &str, change: impl FnOnce(&mut Pair)) {
+        if let Some(pair) = self.pairs.items.iter_mut().find(|p| p.id == id) {
+            change(pair);
+            self.store.save(&self.pairs.items, vec![]);
+        }
+    }
+
+    /// Keeps each pair on its storage's current settings. If the storage now
+    /// points somewhere else, the old sync records describe a different place:
+    /// the pair needs a new reviewed first sync.
+    fn follow_storages(&mut self, ctx: &SyncContext) {
+        let mut changed = false;
+        let mut moved_ids = vec![];
+        for pair in &mut self.pairs.items {
+            if self.running.as_ref().is_some_and(|r| r.id == pair.id) {
+                continue;
+            }
+            let Some(profile) = ctx.profiles.iter().find(|p| p.id == pair.provider_id) else {
+                continue;
+            };
+            if profile.config == pair.config {
+                continue;
+            }
+            if storage_root(&profile.config) != storage_root(&pair.config)
+                && pair.established.take().is_some()
+            {
+                moved_ids.push(pair.id.clone());
+            }
+            pair.config = profile.config.clone();
+            changed = true;
+        }
+        if changed {
+            self.store.save(&self.pairs.items, vec![]);
+            self.dirty = true;
+        }
+        for id in moved_ids {
+            self.review.remove(&id);
+            self.queued.retain(|(q, ..)| *q != id);
+            if let Some(status) = self.status.get_mut(&id) {
+                status.blocked = false;
+            }
+            self.set_state(
+                &id,
+                State::NeedsReview,
+                Some(
+                    "The storage's location changed. Review a new first sync; nothing was changed."
+                        .into(),
+                ),
+            );
+        }
+    }
+
     /// "Sync now": runs as soon as possible, even after a safety stop (the
     /// stop will simply trigger again if the situation has not changed).
     pub fn sync_now(&mut self, id: &str) {
@@ -498,14 +773,7 @@ impl Service {
             timer.reset_backoff();
             timer.trigger(now);
         }
-        self.queue(
-            id,
-            Work::Sync {
-                force: false,
-                clean: false,
-            },
-            true,
-        );
+        self.queue(id, Work::Sync { clean: false }, true);
     }
     pub fn request_preview(&mut self, id: &str) {
         self.review.insert(id.into(), Review::Loading);
@@ -513,39 +781,39 @@ impl Service {
     }
     pub fn start_first_sync(&mut self, id: &str, reviewed: Preview) {
         self.review.remove(id);
-        self.queue(id, Work::First(reviewed), true);
+        self.queue(id, Work::FirstSync(reviewed), true);
     }
     pub fn request_pending(&mut self, id: &str) {
         self.review.insert(id.into(), Review::Loading);
         self.queue(id, Work::Pending, true);
     }
-    /// Continues past a safety stop after the user reviewed the pending list.
-    pub fn force_reviewed(&mut self, id: &str) {
+    /// Continues past a safety stop with exactly the changes the user
+    /// reviewed; if anything differs by then, the folder asks again.
+    pub fn force_reviewed(&mut self, id: &str, reviewed: Vec<Pending>) {
         self.review.remove(id);
         if let Some(status) = self.status.get_mut(id) {
             status.blocked = false;
         }
-        self.queue(
-            id,
-            Work::Sync {
-                force: true,
-                clean: false,
-            },
-            true,
-        );
+        self.queue(id, Work::Continue(reviewed), true);
     }
     fn queue(&mut self, id: &str, work: Work, manual: bool) {
+        if self.stopping {
+            return;
+        }
         self.queued.retain(|(q, ..)| q != id);
         self.queued.push((id.into(), work, manual));
     }
+    /// Stops for good (Vaultbox is closing): cancels the running sync and
+    /// starts nothing new. Keep polling until [`Service::idle`].
     pub fn cancel_all(&mut self) {
+        self.stopping = true;
         self.queued.clear();
         if let Some(running) = &self.running {
             running.cancel.store(true, Ordering::Relaxed);
         }
     }
 
-    fn set(&mut self, id: &str, state: State, message: Option<String>) {
+    fn set_state(&mut self, id: &str, state: State, message: Option<String>) {
         if let Some(status) = self.status.get_mut(id)
             && (status.state != state || status.message != message)
         {
@@ -556,7 +824,7 @@ impl Service {
     }
 
     /// Why a pair cannot run now, as the state and message to show.
-    fn gate(&self, pair: &Pair, ctx: &Context) -> Option<(State, String)> {
+    fn gate(&self, pair: &Pair, ctx: &SyncContext) -> Option<(State, String)> {
         if !pair.enabled {
             return Some((State::Paused, "Paused".into()));
         }
@@ -566,14 +834,11 @@ impl Service {
                 "Review the first sync to start syncing this folder.".into(),
             ));
         }
-        match ctx.profiles.iter().find(|p| p.id == pair.provider_id) {
-            Some(profile) if profile.config == pair.config => {}
-            _ => {
-                return Some((
-                    State::Error,
-                    "The storage this folder uses was removed or its settings changed. Edit the synced folder to continue.".into(),
-                ));
-            }
+        if !ctx.profiles.iter().any(|p| p.id == pair.provider_id) {
+            return Some((
+                State::Error,
+                "The storage this folder uses was removed. Edit the synced folder to choose another.".into(),
+            ));
         }
         if ctx.network == Network::Offline {
             return Some((State::Waiting, "Waiting for a network connection".into()));
@@ -587,9 +852,24 @@ impl Service {
         None
     }
 
-    /// Advances triggers and the running sync. Call often (every frame is fine).
-    pub fn poll(&mut self, ctx: &Context) -> Vec<Notice> {
-        let mut notices = vec![];
+    /// Advances triggers and the running sync. Call often (every frame is
+    /// fine): it never waits for the disk or the network.
+    pub fn poll(&mut self, ctx: &SyncContext) -> Vec<Notice> {
+        match self.store.drain() {
+            Some(Ok(())) => self.save_error = None,
+            Some(Err(e)) => {
+                self.save_error = Some(format!(
+                    "Synced folder changes could not be saved: {e}. They apply until Vaultbox closes."
+                ))
+            }
+            None => {}
+        }
+        self.finish_edit();
+        let notices = self.finish(ctx);
+        if self.stopping {
+            return notices;
+        }
+        self.follow_storages(ctx);
         let now_ms = self.ms();
         self.refresh_watcher();
         let mut changed = vec![];
@@ -622,8 +902,6 @@ impl Service {
             self.dirty = true;
         }
 
-        notices.extend(self.finish(ctx));
-
         // Settle the shown state of idle pairs and pick the next run.
         let pairs = self.pairs.items.clone();
         for pair in &pairs {
@@ -633,7 +911,7 @@ impl Service {
             if let Some((state, message)) = self.gate(pair, ctx) {
                 let blocked = self.status.get(&pair.id).is_some_and(|s| s.blocked);
                 if !(blocked && state == State::NeedsReview) {
-                    self.set(&pair.id, state, Some(message));
+                    self.set_state(&pair.id, state, Some(message));
                 }
                 continue;
             }
@@ -648,17 +926,12 @@ impl Service {
                     .last_clean
                     .get(&pair.id)
                     .is_none_or(|t| ctx.now.saturating_sub(*t) >= CLEAN_EVERY);
-                self.queued.push((
-                    pair.id.clone(),
-                    Work::Sync {
-                        force: false,
-                        clean,
-                    },
-                    false,
-                ));
+                self.queued
+                    .push((pair.id.clone(), Work::Sync { clean }, false));
             }
         }
-        if self.running.is_none() {
+        // Settings being saved may remove sync records; wait for them.
+        if self.running.is_none() && self.store.in_flight == 0 {
             self.start_next(ctx);
         }
         self.publish();
@@ -681,51 +954,37 @@ impl Service {
         }
     }
 
-    fn start_next(&mut self, ctx: &Context) {
+    fn start_next(&mut self, ctx: &SyncContext) {
         while !self.queued.is_empty() {
             let (id, work, manual) = self.queued.remove(0);
             let Some(pair) = self.pairs.items.iter().find(|p| p.id == id).cloned() else {
                 continue;
             };
             // Review steps may run before the first sync; syncs need the gate.
-            let needs_gate = matches!(work, Work::Sync { .. });
-            let gate = self.gate(&pair, ctx);
-            if let Some((state, message)) = &gate {
-                let review_only = !needs_gate && *state == State::NeedsReview;
+            if let Some((state, message)) = self.gate(&pair, ctx) {
+                let review_only = !work.needs_gate() && state == State::NeedsReview;
                 if !review_only {
-                    if !needs_gate {
+                    if !work.needs_gate() {
                         self.review
                             .insert(id.clone(), Review::Error(message.clone()));
                     }
-                    let (state, message) = (*state, message.clone());
-                    self.set(&id, state, Some(message));
+                    self.set_state(&id, state, Some(message));
                     continue;
                 }
             }
-            let mountinfo = fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
-            if let Err(e) = check_local(&pair, &self.forbidden(ctx), &mountinfo) {
-                let message = format!("{e:#}");
-                if !needs_gate {
-                    self.review
-                        .insert(id.clone(), Review::Error(message.clone()));
+            if work.changes_files() {
+                if let Some(timer) = self.timers.get_mut(&id) {
+                    timer.started();
                 }
-                self.set(&id, State::Error, Some(message));
-                continue;
-            }
-            if let Some(timer) = self.timers.get_mut(&id)
-                && (needs_gate || matches!(work, Work::First(_)))
-            {
-                timer.started();
-            }
-            if needs_gate || matches!(work, Work::First(_)) {
                 if let Some(status) = self.status.get_mut(&id) {
                     status.last_attempt = Some(ctx.now);
                 }
-                self.set(&id, State::Syncing, None);
+                self.set_state(&id, State::Syncing, None);
             }
             let cancel = Arc::new(AtomicBool::new(false));
             let (tx, rx) = mpsc::channel();
             let places = self.places.clone();
+            let forbidden = self.forbidden(ctx);
             let rclone_config = self.rclone_config.clone();
             let flag = cancel.clone();
             let job = work.clone();
@@ -733,16 +992,24 @@ impl Service {
             let _ = std::thread::Builder::new()
                 .name("vaultbox-sync".into())
                 .spawn(move || {
-                    let engine = Engine {
-                        runtime: operations::Runtime {
-                            config: &pair.config,
-                            password: "",
-                            rclone_config: rclone_config.as_deref(),
-                        },
-                        pair: &pair,
-                        places: &places,
+                    // The folder is checked here, not on the window's
+                    // thread: a stalled network drive must not freeze it.
+                    let mountinfo = fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+                    let done = match check_local(&pair, &forbidden, &mountinfo) {
+                        Err(e) => Done::refused(&job, format!("{e:#}")),
+                        Ok(()) => {
+                            let engine = Engine {
+                                runtime: operations::Runtime {
+                                    config: &pair.config,
+                                    password: "",
+                                    rclone_config: rclone_config.as_deref(),
+                                },
+                                pair: &pair,
+                                places: &places,
+                            };
+                            run(&engine, &job, now, &flag)
+                        }
                     };
-                    let done = run(&engine, &job, now, &flag);
                     let conflicts = conflict_copies(&pair.local);
                     let _ = tx.send((done, conflicts));
                 });
@@ -758,7 +1025,7 @@ impl Service {
         }
     }
 
-    fn finish(&mut self, ctx: &Context) -> Vec<Notice> {
+    fn finish(&mut self, ctx: &SyncContext) -> Vec<Notice> {
         let Some(running) = self.running.as_ref() else {
             return vec![];
         };
@@ -799,54 +1066,46 @@ impl Service {
                 );
                 return vec![];
             }
-            Done::First(Err(e)) => {
+            Done::FirstSync(Err(e)) => {
                 self.review.insert(id.clone(), Review::Error(e.clone()));
                 Outcome::Failed(e)
             }
-            Done::First(Ok(outcome)) => {
+            Done::FirstSync(Ok(outcome)) => {
                 if matches!(outcome, Outcome::Synced { .. }) {
-                    let mut next = self.pairs.clone();
-                    if let Some(p) = next.items.iter_mut().find(|p| p.id == id) {
+                    let at = ctx.now;
+                    self.update_pair(&id, |p| {
                         p.established = Some(Established {
                             filters_sha256: p.filters_sha256(),
-                            at: ctx.now,
+                            at,
                         });
-                    }
-                    match next.save(&self.places.pairs_file()) {
-                        Ok(()) => self.pairs = next,
-                        Err(e) => {
-                            let failure = Outcome::Failed(format!(
-                                "The first sync finished but could not be recorded: {e:#}"
-                            ));
-                            return self.apply(&pair, &running, failure, ctx);
-                        }
-                    }
+                    });
                 }
                 outcome
             }
             Done::Sync(outcome) => {
-                if let Work::Sync { clean: true, .. } = running.work {
+                if let Work::Sync { clean: true } = running.work {
                     self.last_clean.insert(id.clone(), ctx.now);
                 }
                 outcome
             }
         };
-        self.apply(&pair, &running, outcome, ctx)
+        self.record(&pair, &running, outcome, ctx)
     }
 
-    fn settle_after_review(&mut self, pair: &Pair, ctx: &Context) {
+    fn settle_after_review(&mut self, pair: &Pair, ctx: &SyncContext) {
         if let Some((state, message)) = self.gate(pair, ctx) {
-            self.set(&pair.id, state, Some(message));
+            self.set_state(&pair.id, state, Some(message));
         }
     }
 
     /// Records an outcome: state, timers, Activity entry and notifications.
-    fn apply(
+    /// Notifications name the folder but never paths or error details.
+    fn record(
         &mut self,
         pair: &Pair,
         running: &Running,
         outcome: Outcome,
-        ctx: &Context,
+        ctx: &SyncContext,
     ) -> Vec<Notice> {
         let mut notices = vec![];
         let now_ms = self.ms();
@@ -883,8 +1142,8 @@ impl Service {
                     status.alerted = false;
                     status.blocked = false;
                 }
-                self.set(&pair.id, State::Synced, None);
-                if let Work::First(reviewed) = &running.work {
+                self.set_state(&pair.id, State::Synced, None);
+                if let Work::FirstSync(reviewed) = &running.work {
                     // A resync prints no per-path change counts; report the
                     // reviewed preview, which is what the user approved.
                     let mut detail = format!(
@@ -925,18 +1184,39 @@ impl Service {
                     ));
                 }
             }
-            Outcome::NeedsReview(message) | Outcome::NeedsFirstSync(message) => {
+            Outcome::NeedsFirstSync(message) => {
+                // The records cannot be used again: only a new reviewed
+                // first sync can continue. The page shows its preview.
+                self.update_pair(&pair.id, |p| p.established = None);
                 if let Some(status) = self.status.get_mut(&pair.id) {
-                    status.blocked = true;
+                    status.blocked = false;
                 }
-                self.set(&pair.id, State::NeedsReview, Some(message.clone()));
+                self.set_state(&pair.id, State::NeedsReview, Some(message.clone()));
                 if previous.state != State::NeedsReview
                     || previous.message.as_deref() != Some(message)
                 {
                     notices.push(entry("Needs review", message.clone()));
                     notices.push(notify(
                         "Sync needs your review",
-                        format!("{}: {message} Open Synced folders to review.", pair.name),
+                        format!(
+                            "{}: review a new first sync. Open Synced folders.",
+                            pair.name
+                        ),
+                    ));
+                }
+            }
+            Outcome::NeedsReview(message) => {
+                if let Some(status) = self.status.get_mut(&pair.id) {
+                    status.blocked = true;
+                }
+                self.set_state(&pair.id, State::NeedsReview, Some(message.clone()));
+                if previous.state != State::NeedsReview
+                    || previous.message.as_deref() != Some(message)
+                {
+                    notices.push(entry("Needs review", message.clone()));
+                    notices.push(notify(
+                        "Sync needs your review",
+                        format!("{}: sync stopped before changing files. Open Synced folders to review.", pair.name),
                     ));
                 }
             }
@@ -947,7 +1227,7 @@ impl Service {
                 if let Some(status) = self.status.get_mut(&pair.id) {
                     status.failing_since = Some(since);
                 }
-                self.set(&pair.id, state, Some(message.clone()));
+                self.set_state(&pair.id, state, Some(message.clone()));
                 if failed
                     && (previous.state != State::Error
                         || previous.message.as_deref() != Some(message))
@@ -961,7 +1241,7 @@ impl Service {
                     notices.push(notify(
                         "Sync is not working",
                         format!(
-                            "{} has not synced for over 30 minutes: {message} Your local files are safe; Vaultbox keeps trying.",
+                            "{} has not synced for over 30 minutes. Your local files are safe; Vaultbox keeps trying. Open Synced folders for details.",
                             pair.name
                         ),
                     ));
@@ -994,9 +1274,11 @@ impl Service {
                     let status = self.status.get(&pair.id).cloned().unwrap_or_default();
                     let state = if !pair.enabled {
                         State::Paused
-                    } else if self.running.as_ref().is_some_and(|r| {
-                        r.id == pair.id && matches!(r.work, Work::Sync { .. } | Work::First(_))
-                    }) {
+                    } else if self
+                        .running
+                        .as_ref()
+                        .is_some_and(|r| r.id == pair.id && r.work.changes_files())
+                    {
                         State::Syncing
                     } else {
                         status.state
@@ -1027,17 +1309,27 @@ impl Service {
     }
 }
 
+/// Whether an edit points the pair at a different folder or storage place,
+/// so its sync records no longer apply.
+fn moved(existing: &Pair, edited: &Pair) -> bool {
+    existing.local != edited.local
+        || existing.remote_path != edited.remote_path
+        || existing.provider_id != edited.provider_id
+        || storage_root(&existing.config) != storage_root(&edited.config)
+}
+
 fn run(engine: &Engine, work: &Work, now: u64, cancel: &AtomicBool) -> Done {
     match work {
-        Work::Sync { force, clean } => {
-            let outcome = engine.sync(*force, now, cancel);
+        Work::Sync { clean } => {
+            let outcome = engine.sync(now, cancel);
             if *clean && matches!(outcome, Outcome::Synced { .. }) {
                 let _ = engine.clean_safety(now, cancel);
             }
             Done::Sync(outcome)
         }
+        Work::Continue(reviewed) => Done::Sync(engine.sync_reviewed(reviewed, now, cancel)),
         Work::Preview => Done::Preview(engine.preview(cancel).map_err(|e| format!("{e:#}"))),
-        Work::First(reviewed) => Done::First(
+        Work::FirstSync(reviewed) => Done::FirstSync(
             engine
                 .first_sync(reviewed, now, cancel)
                 .map_err(|e| format!("{e:#}")),
@@ -1129,13 +1421,12 @@ mod tests {
         assert_eq!(t.due(), Some(7));
     }
 
-    fn context<'a>(profiles: &'a [Profile], home: &'a Path, network: Network) -> Context<'a> {
-        Context {
+    fn context(profiles: &[Profile], network: Network, now: u64) -> SyncContext<'_> {
+        SyncContext {
             profiles,
             network,
             cloud_locked: false,
-            home,
-            now: history::now(),
+            now,
         }
     }
 
@@ -1146,6 +1437,8 @@ mod tests {
         cloud: PathBuf,
         profiles: Vec<Profile>,
         service: Service,
+        /// The wall clock the service sees; tests move it forward.
+        now: u64,
     }
     impl Fixture {
         fn new() -> Self {
@@ -1160,6 +1453,8 @@ mod tests {
             config.vault_mount = root.join("mounts/vault");
             config.backup_mount = root.join("mounts/backup");
             let places = Locations {
+                home: root.clone(),
+                config: root.join("config/vaultbox"),
                 state: root.join("state/vaultbox/sync"),
                 safety: root.join("data/vaultbox/sync-safety"),
             };
@@ -1175,6 +1470,7 @@ mod tests {
                 root,
                 local,
                 service,
+                now: history::now(),
             }
         }
 
@@ -1183,8 +1479,8 @@ mod tests {
             let deadline = Instant::now() + Duration::from_secs(30);
             let mut notices = vec![];
             loop {
-                let (profiles, root) = (self.profiles.clone(), self.root.clone());
-                notices.extend(self.service.poll(&context(&profiles, &root, network)));
+                let profiles = self.profiles.clone();
+                notices.extend(self.service.poll(&context(&profiles, network, self.now)));
                 if done(&self.service) {
                     return notices;
                 }
@@ -1195,6 +1491,47 @@ mod tests {
                 );
                 std::thread::sleep(Duration::from_millis(20));
             }
+        }
+        /// Saves a pair and waits for the background checks and the save.
+        fn save(&mut self, pair: Pair) -> Result<(), String> {
+            let profiles = self.profiles.clone();
+            self.service
+                .save_pair(pair, &context(&profiles, Network::Available, self.now))
+                .map_err(|e| format!("{e:#}"))?;
+            let mut result = None;
+            self.poll_until(Network::Available, |s| !s.edit_checking());
+            while result.is_none() {
+                result = self.service.take_edit_result();
+            }
+            self.poll_until(Network::Available, |s| s.store.in_flight == 0);
+            result.unwrap()
+        }
+        fn minni(&self) -> Pair {
+            let mut pair =
+                crate::sync_pairs::tests::pair(&self.root, "minni", &self.local, "Minni");
+            pair.name = "Minni notes".into();
+            pair.config = self.profiles[0].config.clone();
+            pair
+        }
+        /// Saves the Minni pair and runs its reviewed first sync.
+        fn establish(&mut self) {
+            self.save(self.minni()).unwrap();
+            self.service.request_preview("minni");
+            self.poll_until(Network::Available, |s| {
+                matches!(s.review.get("minni"), Some(Review::Preview(_)))
+            });
+            let Some(Review::Preview(preview)) = self.service.review.get("minni").cloned() else {
+                unreachable!()
+            };
+            self.service.start_first_sync("minni", preview);
+            self.poll_until(Network::Available, |s| {
+                s.status("minni")
+                    .is_some_and(|st| st.state == State::Synced)
+                    && s.store.in_flight == 0
+            });
+        }
+        fn saved(&self) -> Pairs {
+            Pairs::load(&self.service.places().pairs_file()).unwrap()
         }
         /// Polls until the written status file satisfies `want`.
         fn status_file(&mut self, want: impl Fn(&serde_json::Value) -> bool) -> serde_json::Value {
@@ -1219,21 +1556,12 @@ mod tests {
         let mut f = Fixture::new();
         fs::write(f.local.join("notes/a.md"), "a").unwrap();
         fs::write(f.local.join("notes/b.md"), "b").unwrap();
-        let mut pair = crate::sync_pairs::tests::pair(&f.root, "minni", &f.local, "Minni");
-        pair.name = "Minni notes".into();
-        pair.config = f.profiles[0].config.clone();
-        // Folders inside the home folder only; the home folder itself is refused.
+        let pair = f.minni();
+        // The home folder itself is refused.
         let mut home_pair = pair.clone();
         home_pair.local = f.root.clone();
-        let (profiles, root) = (f.profiles.clone(), f.root.clone());
-        assert!(
-            f.service
-                .save_pair(home_pair, &context(&profiles, &root, Network::Available))
-                .is_err()
-        );
-        f.service
-            .save_pair(pair, &context(&profiles, &root, Network::Available))
-            .unwrap();
+        assert!(f.save(home_pair).is_err());
+        f.save(pair).unwrap();
 
         // Nothing syncs before the first sync is reviewed.
         f.poll_until(Network::Available, |s| {
@@ -1335,6 +1663,173 @@ mod tests {
     }
 
     #[test]
+    fn saving_refuses_vaultbox_folders_and_unreachable_storage() {
+        let mut f = Fixture::new();
+        // Vaultbox's own settings (which can hold password files) and state.
+        for private in ["config/vaultbox", "state/vaultbox"] {
+            let folder = f.root.join(private);
+            fs::create_dir_all(&folder).unwrap();
+            let mut pair = f.minni();
+            pair.local = folder;
+            let error = f.save(pair).unwrap_err();
+            assert!(error.contains("Vaultbox manages"), "{private}: {error}");
+        }
+        // A storage that does not answer is refused before anything is saved.
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        fs::write(
+            f.root.join("rclone.conf"),
+            format!("[fixture]\ntype = local\n[offline]\ntype = webdav\nurl = https://127.0.0.1:{port}/dav\nvendor = other\n"),
+        )
+        .unwrap();
+        f.profiles[0].config.vault_remote = "offline:".into();
+        let error = f.save(f.minni()).unwrap_err();
+        assert!(error.contains("The storage did not answer"), "{error}");
+        assert!(f.service.pairs().is_empty());
+        assert!(
+            !f.service.places().pairs_file().exists(),
+            "nothing was saved"
+        );
+    }
+
+    #[test]
+    fn damaged_records_lead_back_to_a_reviewed_first_sync() {
+        let mut f = Fixture::new();
+        fs::write(f.local.join("notes/a.md"), "a").unwrap();
+        f.establish();
+        fs::remove_dir_all(f.service.places().workdir("minni")).unwrap();
+        f.service.sync_now("minni");
+        f.poll_until(Network::Available, |s| {
+            s.pairs()[0].needs_first_sync() && s.store.in_flight == 0
+        });
+        let status = f.service.status("minni").unwrap();
+        assert_eq!(status.state, State::NeedsReview);
+        assert!(
+            !status.blocked,
+            "the page offers the first-sync preview, not a safety review"
+        );
+        assert!(
+            f.saved().items[0].established.is_none(),
+            "saved, not only in memory"
+        );
+    }
+
+    #[test]
+    fn a_storage_pointing_elsewhere_needs_a_new_first_sync() {
+        let mut f = Fixture::new();
+        fs::write(f.local.join("notes/a.md"), "a").unwrap();
+        f.establish();
+        // Other storage settings change: the pair follows and stays set up.
+        f.profiles[0].config.name = "Renamed storage".into();
+        f.poll_until(Network::Available, |s| {
+            s.pairs()[0].config.name == "Renamed storage" && s.store.in_flight == 0
+        });
+        assert!(!f.service.pairs()[0].needs_first_sync());
+        // The storage now points at another place: old records do not apply.
+        fs::create_dir_all(f.root.join("elsewhere")).unwrap();
+        f.profiles[0].config.vault_remote =
+            format!("fixture:{}", f.root.join("elsewhere").display());
+        f.poll_until(Network::Available, |s| {
+            s.pairs()[0].needs_first_sync() && s.store.in_flight == 0
+        });
+        assert_eq!(f.service.status("minni").unwrap().state, State::NeedsReview);
+        assert!(f.saved().items[0].established.is_none());
+        assert!(
+            !f.root.join("elsewhere/Minni").exists(),
+            "nothing syncs to the new place before a review"
+        );
+    }
+
+    #[test]
+    fn moving_a_folder_keeps_its_records_until_the_change_is_saved() {
+        let mut f = Fixture::new();
+        fs::write(f.local.join("notes/a.md"), "a").unwrap();
+        f.establish();
+        let workdir = f.service.places().workdir("minni");
+        assert!(workdir.is_dir());
+        // Something else edits the settings file: the save is refused.
+        let path = f.service.places().pairs_file();
+        let edited =
+            fs::read_to_string(&path)
+                .unwrap()
+                .replacen("Minni notes", "Edited elsewhere", 1);
+        fs::write(&path, edited).unwrap();
+        let mut moved = f.minni();
+        moved.remote_path = "Elsewhere".into();
+        f.save(moved).unwrap();
+        assert!(
+            f.service
+                .save_error()
+                .is_some_and(|e| e.contains("changed outside Vaultbox"))
+        );
+        assert!(
+            workdir.is_dir(),
+            "records stay while the change is not saved"
+        );
+    }
+
+    #[test]
+    fn closing_cancels_the_sync_and_starts_nothing_new() {
+        let mut f = Fixture::new();
+        fs::write(f.local.join("notes/a.md"), "a").unwrap();
+        f.establish();
+        assert!(f.service.idle());
+        f.service.sync_now("minni");
+        f.poll_until(Network::Available, |s| s.running().is_some());
+        assert!(!f.service.idle(), "closing must wait for this sync");
+        f.service.cancel_all();
+        f.poll_until(Network::Available, Service::idle);
+        f.service.sync_now("minni");
+        f.poll_until(Network::Available, |_| true);
+        assert!(
+            f.service.running().is_none(),
+            "nothing starts while closing"
+        );
+    }
+
+    #[test]
+    fn failure_notifications_name_the_folder_but_no_paths_or_errors() {
+        let mut f = Fixture::new();
+        fs::write(f.local.join("notes/a.md"), "a").unwrap();
+        f.establish();
+        let summary = f.service.summary().unwrap();
+        assert!(summary.starts_with("Minni notes synced "), "{summary}");
+        // The folder disappears: every run fails with a message naming it.
+        fs::rename(&f.local, f.root.join("moved-away")).unwrap();
+        f.service.sync_now("minni");
+        let notices = f.poll_until(Network::Available, |s| {
+            s.status("minni").is_some_and(|st| st.state == State::Error)
+        });
+        assert!(
+            notices
+                .iter()
+                .any(|n| matches!(n, Notice::History(e) if e.detail.contains("Minni")))
+        );
+        assert_eq!(f.service.summary().unwrap(), "Minni notes needs attention");
+        f.now += ALERT_AFTER + 60;
+        f.service.sync_now("minni");
+        let notices = f.poll_until(Network::Available, |s| {
+            s.status("minni").is_some_and(|st| st.alerted)
+        });
+        let body = notices
+            .iter()
+            .find_map(|n| match n {
+                Notice::Notify { body, .. } => Some(body.clone()),
+                _ => None,
+            })
+            .expect("an alert");
+        assert!(body.starts_with("Minni notes has not synced"), "{body}");
+        assert!(!body.contains('/'), "no paths in notifications: {body}");
+        assert!(
+            !body.contains("not found"),
+            "no error details in notifications: {body}"
+        );
+    }
+
+    #[test]
     fn status_file_matches_the_published_contract() {
         let d = tempfile::tempdir().unwrap();
         let path = d.path().join("vaultbox/sync-status.json");
@@ -1352,6 +1847,11 @@ mod tests {
             }],
         };
         write_status(&path, &file).unwrap();
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600,
+            "private to the user"
+        );
         let value: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(

@@ -460,13 +460,16 @@ not changed by synced folders.
    storage (it is created if it does not exist yet).
 3. Choose how often Vaultbox checks the storage for changes (every 5 minutes by
    default). Changes on this computer sync about 5 seconds after you stop
-   editing.
-4. Save, then select **Preview first sync**.
+   editing; a file that keeps changing still syncs at least once a minute.
+4. Save. Vaultbox checks the folder and that the storage answers before it
+   saves. Then select **Preview first sync**.
 
 Vaultbox refuses folders it should not sync: your whole home folder, folders
 reached through a link, folders inside a mounted cloud drive (sync talks to the
 storage directly, never through a mount such as `~/GoogleDrive`), folders with
-another drive mounted inside, and folders that overlap another synced folder.
+another drive mounted inside, folders that overlap another synced folder, and
+Vaultbox's own folders (its settings, which can hold password files, and its
+records).
 
 ### The first sync
 
@@ -476,8 +479,10 @@ places but differ. Nothing changes until you select **Start first sync**. For
 files that differ, the newer version keeps its name in both places and the
 older one is kept next to it as `name.conflict1.ext`, so nothing is lost.
 
-Changing a folder's **Files to skip** list or moving it to another folder or
-storage needs a new reviewed first sync.
+Changing a folder's **Files to skip** list, moving it to another folder or
+storage, or changing where the storage itself points needs a new reviewed
+first sync. So does a sync whose records were lost or damaged: the folder then
+shows **Preview first sync** again, and nothing is changed until you confirm.
 
 ### Conflicts
 
@@ -506,7 +511,9 @@ If a sync would delete more than half of the files, or every file changed at
 once, Vaultbox stops and asks you first. This protects you when, for example,
 a folder was emptied by mistake or a drive went missing. Select **Review
 changes** to see exactly what would happen, then **Continue sync** or **Keep
-stopped**. Continued deletions are still kept in the safety folder.
+stopped**. Continue applies exactly the changes you reviewed: if anything
+changed in the meantime, nothing is synced and you are asked to review again.
+Continued deletions are still kept in the safety folder.
 
 ### Offline, sleep and when Vaultbox is closed
 
@@ -515,7 +522,10 @@ Folders only sync while Vaultbox is running (also in the tray). Turn on
 after you log in. Without a network connection, or while cloud credentials are
 locked, folders show **Waiting** and catch up automatically when possible.
 Vaultbox also syncs right after the computer wakes from sleep. You are notified
-if a folder has not been able to sync for over 30 minutes.
+if a folder has not been able to sync for over 30 minutes; the notification
+names the folder, and the details are on the Synced folders page and in
+Activity. When you quit Vaultbox, a running sync is stopped safely before the
+app closes and continues at the next start.
 
 Files apps write while saving (`*.tmp`), editor swap files (`*.swp`, `*~`,
 `.#*`) and office lock files (`.~lock.*#`) are always skipped.
@@ -526,7 +536,7 @@ Vaultbox writes the state of every synced folder to
 `$XDG_STATE_HOME/vaultbox/sync-status.json` (usually
 `~/.local/state/vaultbox/sync-status.json`), replacing it atomically after
 every sync, on every state change and at least every 5 minutes while Vaultbox
-runs. It contains no credentials or file contents:
+runs. Only your user can read it. It contains no credentials or file contents:
 
 ```json
 {

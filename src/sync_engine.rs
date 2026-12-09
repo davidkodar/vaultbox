@@ -21,6 +21,7 @@ use std::{
 
 const LIST_TIMEOUT: Duration = Duration::from_secs(600);
 const SYNC_TIMEOUT: Duration = Duration::from_secs(6 * 3600);
+const REACH_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// What the first sync would do. Files in `differ` exist on both sides with
 /// different size or time: the newer copy keeps the name and the older one is
@@ -49,19 +50,107 @@ pub enum Outcome {
     Failed(String),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Side {
     Local,
     Cloud,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Change {
+    New,
+    Changed,
+    Deleted,
+}
+
 /// One change a reviewed forced run would apply, for the review screen.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Pending {
     /// Where the change was detected.
     pub side: Side,
-    pub kind: &'static str,
+    pub change: Change,
     pub path: String,
+}
+
+/// What Vaultbox keeps from rclone's output while it runs: counters, the
+/// phrases [`classify`] looks for, the last error and, for reviews, the
+/// pending changes. Never the whole log, which can be very long.
+#[derive(Debug, Default)]
+struct Output {
+    found: Vec<&'static str>,
+    changes: u32,
+    conflicts: u32,
+    last_error: Option<String>,
+    pending: Option<Vec<Pending>>,
+}
+impl Output {
+    fn reviewing() -> Self {
+        Self {
+            pending: Some(vec![]),
+            ..Self::default()
+        }
+    }
+    fn push(&mut self, line: &str) {
+        let line = strip_time(line);
+        let lower = line.to_lowercase();
+        for phrase in PHRASES.iter().chain(UNREACHABLE) {
+            if lower.contains(phrase) && !self.found.contains(phrase) {
+                self.found.push(phrase);
+            }
+        }
+        if let Some(rest) = line
+            .split_once("Path1:")
+            .or_else(|| line.split_once("Path2:"))
+            .map(|(_, r)| r)
+            && rest.contains("changes")
+            && let Some(n) = rest
+                .split_whitespace()
+                .next()
+                .and_then(|n| n.parse::<u32>().ok())
+        {
+            self.changes += n;
+        }
+        if line.contains("New or changed in both paths") {
+            self.conflicts += 1;
+        }
+        if line.starts_with("ERROR") || line.contains("Failed to bisync") {
+            let detail = line.split_once(": ").map_or(line, |(_, rest)| rest).trim();
+            self.last_error = Some(detail.to_string());
+        }
+        if let Some(pending) = &mut self.pending
+            && let Some(p) = parse_pending(line)
+        {
+            pending.push(p);
+        }
+    }
+    fn found(&self, phrase: &str) -> bool {
+        self.found.contains(&phrase)
+    }
+}
+
+/// rclone's "directory not found" (3) and "file not found" (4) exit codes.
+fn is_missing(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<process::Failure>()
+        .is_some_and(|f| matches!(f.code, Some(3 | 4)))
+}
+
+/// Checks the storage answers, before a synced folder is saved. Lists only
+/// the top level of the storage.
+pub fn check_reachable(runtime: &Runtime, cancel: &AtomicBool) -> Result<()> {
+    let mut cmd = runtime.rclone("lsf");
+    cmd.args([
+        "--max-depth",
+        "1",
+        "--dirs-only",
+        "--",
+        &runtime.remote("")?,
+    ]);
+    match process::capture(&mut cmd, REACH_TIMEOUT, cancel) {
+        Ok(_) => Ok(()),
+        Err(e) if is_missing(&e) => Ok(()),
+        Err(e) => Err(e.context("The storage did not answer. Check the connection and try again")),
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -122,12 +211,7 @@ impl Engine<'_> {
             .args(["--", target]);
         let text = match process::capture(&mut cmd, LIST_TIMEOUT, cancel) {
             Ok(text) => text,
-            Err(e)
-                if e.downcast_ref::<process::Failure>()
-                    .is_some_and(|f| matches!(f.code, Some(3 | 4))) =>
-            {
-                return Ok(None);
-            }
+            Err(e) if is_missing(&e) => return Ok(None),
             Err(e) => return Err(e),
         };
         let items: Vec<serde_json::Value> =
@@ -181,15 +265,15 @@ impl Engine<'_> {
         let remote = self.remote()?;
         for path in &reviewed.differ {
             let (l, c) = (local[path], cloud[path]);
-            let (base, taken) = if l.modified < c.modified {
-                (self.local(), &local)
+            let base = if l.modified < c.modified {
+                self.local()
             } else {
-                (remote.clone(), &cloud)
+                remote.clone()
             };
+            // Free on both sides, so the copy never overwrites a file when
+            // the resync then copies it across.
             let name = free_conflict_name(path, |candidate| {
-                taken.contains_key(candidate)
-                    || local.contains_key(candidate)
-                    || cloud.contains_key(candidate)
+                local.contains_key(candidate) || cloud.contains_key(candidate)
             });
             let mut cmd = self.runtime.rclone("copyto");
             cmd.args(["--", &join(&base, path), &join(&base, &name)]);
@@ -204,32 +288,49 @@ impl Engine<'_> {
         Ok(self.bisync(&["--resync", "--resync-mode", "newer"], now, cancel))
     }
 
-    /// A normal run. `reviewed_force` bypasses bisync's safety stops and must
-    /// only be set after the user reviewed [`Engine::pending`].
-    pub fn sync(&self, reviewed_force: bool, now: u64, cancel: &AtomicBool) -> Outcome {
+    /// A normal run; bisync's safety stops apply.
+    pub fn sync(&self, now: u64, cancel: &AtomicBool) -> Outcome {
         if self.pair.needs_first_sync() {
             return Outcome::NeedsFirstSync("Review the first sync before syncing".into());
         }
-        let extra: &[&str] = if reviewed_force { &["--force"] } else { &[] };
-        self.bisync(extra, now, cancel)
+        self.bisync(&[], now, cancel)
     }
 
-    /// What a forced run would change, without changing anything.
+    /// Continues past a safety stop with exactly the changes the user
+    /// reviewed: if anything is different now, nothing runs and the user is
+    /// asked to review again.
+    pub fn sync_reviewed(&self, reviewed: &[Pending], now: u64, cancel: &AtomicBool) -> Outcome {
+        if self.pair.needs_first_sync() {
+            return Outcome::NeedsFirstSync("Review the first sync before syncing".into());
+        }
+        let current = match self.pending(now, cancel) {
+            Ok(current) => current,
+            Err(e) => return Outcome::Failed(format!("{e:#}")),
+        };
+        let mut reviewed = reviewed.to_vec();
+        reviewed.sort();
+        if current != reviewed {
+            return Outcome::NeedsReview(
+                "Files changed since your review, so nothing was synced. Review the changes again."
+                    .into(),
+            );
+        }
+        self.bisync(&["--force"], now, cancel)
+    }
+
+    /// What a forced run would change, without changing anything. Sorted.
     pub fn pending(&self, now: u64, cancel: &AtomicBool) -> Result<Vec<Pending>> {
-        let lines = Arc::new(Mutex::new(Vec::new()));
         let mut cmd = self.command(&["--dry-run", "--force"], now)?;
-        let sink = lines.clone();
-        let result = process::run(&mut cmd, SYNC_TIMEOUT, cancel, move |line| {
-            sink.lock().unwrap().push(line);
-        });
-        let lines = lines.lock().unwrap().clone();
+        let (output, result) = collect(&mut cmd, Output::reviewing(), cancel);
         if let Err(e) = result {
             bail!(
                 "Cannot list the pending changes: {}",
-                last_error(&lines).unwrap_or(e.to_string())
+                output.last_error.unwrap_or(e.to_string())
             );
         }
-        Ok(lines.iter().filter_map(|l| parse_pending(l)).collect())
+        let mut pending = output.pending.unwrap_or_default();
+        pending.sort();
+        Ok(pending)
     }
 
     fn command(&self, extra: &[&str], now: u64) -> Result<Command> {
@@ -276,13 +377,8 @@ impl Engine<'_> {
             Ok(cmd) => cmd,
             Err(e) => return Outcome::Failed(e.to_string()),
         };
-        let lines = Arc::new(Mutex::new(Vec::new()));
-        let sink = lines.clone();
-        let result = process::run(&mut cmd, SYNC_TIMEOUT, cancel, move |line| {
-            sink.lock().unwrap().push(line);
-        });
-        let lines = lines.lock().unwrap().clone();
-        classify(&lines, result.err().map(|e| e.to_string()))
+        let (output, result) = collect(&mut cmd, Output::default(), cancel);
+        classify(&output, result.err().map(|e| format!("{e:#}")))
     }
 
     /// Removes this pair's safety copies older than [`SAFETY_DAYS`], locally
@@ -306,12 +402,7 @@ impl Engine<'_> {
         cmd.args(["--dirs-only", "--", &root]);
         let listing = match process::capture(&mut cmd, LIST_TIMEOUT, cancel) {
             Ok(text) => text,
-            Err(e)
-                if e.downcast_ref::<process::Failure>()
-                    .is_some_and(|f| matches!(f.code, Some(3 | 4))) =>
-            {
-                return Ok(removed);
-            }
+            Err(e) if is_missing(&e) => return Ok(removed),
             Err(e) => return Err(e),
         };
         for name in listing.lines().map(|l| l.trim_end_matches('/')) {
@@ -403,18 +494,16 @@ fn strip_time(line: &str) -> &str {
     }
 }
 
-fn last_error(lines: &[String]) -> Option<String> {
-    lines
-        .iter()
-        .rev()
-        .map(|l| strip_time(l))
-        .find(|l| l.starts_with("ERROR") || l.contains("Failed to bisync"))
-        .map(|l| {
-            l.split_once(": ")
-                .map_or(l, |(_, rest)| rest)
-                .trim()
-                .to_string()
-        })
+/// Runs a bisync command, feeding each output line to `output`.
+fn collect(cmd: &mut Command, output: Output, cancel: &AtomicBool) -> (Output, Result<()>) {
+    let shared = Arc::new(Mutex::new(output));
+    let sink = shared.clone();
+    let result = process::run(cmd, SYNC_TIMEOUT, cancel, move |line| {
+        sink.lock().unwrap().push(&line);
+    })
+    .map(|_| ());
+    let output = std::mem::take(&mut *shared.lock().unwrap());
+    (output, result)
 }
 
 fn parse_pending(line: &str) -> Option<Pending> {
@@ -427,17 +516,17 @@ fn parse_pending(line: &str) -> Option<Pending> {
     } else {
         return None;
     };
-    let kind = if body.contains("File was deleted") {
-        "deleted"
+    let change = if body.contains("File was deleted") {
+        Change::Deleted
     } else if body.contains("File is new") {
-        "new"
+        Change::New
     } else if body.contains("File changed") {
-        "changed"
+        Change::Changed
     } else {
         return None;
     };
     let path = body.rsplit_once(" - ")?.1.trim().to_string();
-    Some(Pending { side, kind, path })
+    Some(Pending { side, change, path })
 }
 
 const UNREACHABLE: &[&str] = &[
@@ -456,71 +545,63 @@ const UNREACHABLE: &[&str] = &[
     "operation timed out",
 ];
 
+/// Phrases in bisync output that decide the outcome (lower case).
+const PHRASES: &[&str] = &[
+    "safety abort: too many deletes",
+    "safety abort: all files were changed",
+    "bisync successful",
+    "must run --resync",
+    "cannot find prior path1 or path2 listings",
+    "bisync critical error",
+    "prior lock file found",
+];
+
 /// Turns bisync output into an [`Outcome`]. Safety stops are checked before
 /// anything else so they are never mistaken for temporary failures.
-fn classify(lines: &[String], error: Option<String>) -> Outcome {
-    let text = lines.join("\n");
-    let lower = text.to_lowercase();
-    let detail = || {
-        last_error(lines)
-            .or_else(|| error.clone())
-            .unwrap_or_default()
-    };
-    if lower.contains("safety abort: too many deletes") {
+fn classify(output: &Output, error: Option<String>) -> Outcome {
+    if output.found("safety abort: too many deletes") {
         return Outcome::NeedsReview(
             "Stopped: this sync would delete more than half of the files. Review the changes before continuing.".into(),
         );
     }
-    if lower.contains("safety abort: all files were changed") {
+    if output.found("safety abort: all files were changed") {
         return Outcome::NeedsReview(
             "Stopped: every file changed since the last sync. Review the changes before continuing.".into(),
         );
     }
-    if error.is_none() && lower.contains("bisync successful") {
-        let changes = lines
-            .iter()
-            .filter_map(|l| {
-                let l = strip_time(l);
-                let rest = l.split_once("Path1:").or_else(|| l.split_once("Path2:"))?.1;
-                rest.split_whitespace()
-                    .next()?
-                    .parse::<u32>()
-                    .ok()
-                    .filter(|_| rest.contains("changes"))
-            })
-            .sum();
-        let conflicts = lines
-            .iter()
-            .filter(|l| l.contains("New or changed in both paths"))
-            .count() as u32;
-        return Outcome::Synced { changes, conflicts };
+    if error.is_none() && output.found("bisync successful") {
+        return Outcome::Synced {
+            changes: output.changes,
+            conflicts: output.conflicts,
+        };
     }
-    if let Some(error) = &error
-        && (error.contains("cancelled by you") || error.contains("operation timed out"))
-    {
-        return Outcome::Waiting(
-            "The sync was stopped before it finished; it will run again.".into(),
-        );
+    if let Some(error) = &error {
+        if error.contains("cancelled by you") || error.contains("operation timed out") {
+            return Outcome::Waiting(
+                "The sync was stopped before it finished; it will run again.".into(),
+            );
+        }
+        // Cloud credentials are locked: rclone never started.
+        if error.contains(crate::cloud_store::WAITING) {
+            return Outcome::Waiting("Unlock cloud credentials in Vaultbox to sync".into());
+        }
     }
-    if lower.contains("must run --resync")
-        || lower.contains("cannot find prior path1 or path2 listings")
-        || lower.contains("bisync critical error")
+    if output.found("must run --resync")
+        || output.found("cannot find prior path1 or path2 listings")
+        || output.found("bisync critical error")
     {
         return Outcome::NeedsFirstSync(
             "Vaultbox's sync records for this folder are missing or damaged. Review a new first sync; nothing was changed.".into(),
         );
     }
-    if lower.contains("prior lock file found") {
+    if output.found("prior lock file found") {
         return Outcome::Waiting("Another sync of this folder is still finishing.".into());
     }
-    if UNREACHABLE.iter().any(|p| lower.contains(p))
-        || error
-            .as_deref()
-            .is_some_and(|e| UNREACHABLE.iter().any(|p| e.to_lowercase().contains(p)))
-    {
+    let unreachable = |text: &str| UNREACHABLE.iter().any(|p| text.to_lowercase().contains(p));
+    if UNREACHABLE.iter().any(|p| output.found(p)) || error.as_deref().is_some_and(unreachable) {
         return Outcome::Waiting("The storage cannot be reached right now.".into());
     }
-    Outcome::Failed(detail())
+    Outcome::Failed(output.last_error.clone().or(error).unwrap_or_default())
 }
 
 #[cfg(test)]
@@ -553,6 +634,8 @@ mod tests {
             let mut config = Config::defaults(&root);
             config.vault_remote = format!("fixture:{}", storage.display());
             let places = Locations {
+                home: root.clone(),
+                config: root.join("config/vaultbox"),
                 state: root.join("state/vaultbox/sync"),
                 safety: root.join("data/vaultbox/sync-safety"),
             };
@@ -593,7 +676,7 @@ mod tests {
             });
         }
         fn sync(&self, now: u64) -> Outcome {
-            self.engine().sync(false, now, &AtomicBool::new(false))
+            self.engine().sync(now, &AtomicBool::new(false))
         }
     }
 
@@ -663,10 +746,30 @@ mod tests {
         );
         let p = parse_pending("2026/12/09 17:12:45 NOTICE: - Path1             File was deleted          - notes/a.md").unwrap();
         assert_eq!(
-            (p.side, p.kind, p.path.as_str()),
-            (Side::Local, "deleted", "notes/a.md")
+            (p.side, p.change, p.path.as_str()),
+            (Side::Local, Change::Deleted, "notes/a.md")
         );
-        let lines = |s: &str| s.lines().map(String::from).collect::<Vec<_>>();
+        let lines = |s: &str| {
+            let mut output = Output::default();
+            for line in s.lines() {
+                output.push(line);
+            }
+            output
+        };
+        let done = lines(
+            "2026/12/09 17:12:45 INFO  : Path1:    2 changes:    1 new\nINFO  : Path2:    1 changes:\nNOTICE: - WARNING  New or changed in both paths - a.md\nINFO  : Bisync successful",
+        );
+        assert_eq!(
+            classify(&done, None),
+            Outcome::Synced {
+                changes: 3,
+                conflicts: 1
+            }
+        );
+        assert!(matches!(
+            classify(&lines(""), Some(format!("Cannot start rclone: {}", crate::cloud_store::WAITING))),
+            Outcome::Waiting(m) if m.contains("Unlock cloud credentials")
+        ));
         assert!(matches!(
             classify(
                 &lines(
@@ -874,7 +977,7 @@ mod tests {
         assert_eq!(
             pending
                 .iter()
-                .filter(|p| p.kind == "deleted" && p.side == Side::Local)
+                .filter(|p| p.change == Change::Deleted && p.side == Side::Local)
                 .count(),
             8
         );
@@ -883,11 +986,26 @@ mod tests {
             10,
             "listing pending changes is a dry run"
         );
+        // A change after the review means the reviewed list is out of date:
+        // nothing runs and the user is asked again.
+        fs::remove_file(f.local.join("notes/8.md")).unwrap();
         let outcome = f
             .engine()
-            .sync(true, 1_765_200_240, &AtomicBool::new(false));
+            .sync_reviewed(&pending, 1_765_200_200, &AtomicBool::new(false));
+        assert!(
+            matches!(&outcome, Outcome::NeedsReview(m) if m.contains("changed since your review")),
+            "{outcome:?}"
+        );
+        assert_eq!(files(&f.cloud).len(), 10, "nothing unreviewed was deleted");
+        let pending = f
+            .engine()
+            .pending(1_765_200_220, &AtomicBool::new(false))
+            .unwrap();
+        let outcome = f
+            .engine()
+            .sync_reviewed(&pending, 1_765_200_240, &AtomicBool::new(false));
         assert!(matches!(outcome, Outcome::Synced { .. }), "{outcome:?}");
-        assert_eq!(files(&f.cloud).len(), 2);
+        assert_eq!(files(&f.cloud).len(), 1);
         let safety = f
             .root
             .join("storage")
@@ -896,7 +1014,7 @@ mod tests {
             .join(utc_stamp(1_765_200_240));
         assert_eq!(
             files(&safety).len(),
-            8,
+            9,
             "reviewed deletions remain restorable"
         );
     }
@@ -911,6 +1029,7 @@ mod tests {
         fs::remove_dir_all(f.places.workdir("minni")).unwrap();
         let outcome = f.sync(1_765_200_060);
         assert!(matches!(outcome, Outcome::NeedsFirstSync(_)), "{outcome:?}");
+        check_reachable(&f.engine().runtime, &AtomicBool::new(false)).unwrap();
         // An HTTPS storage on a closed loopback port behaves like an offline server.
         let port = std::net::TcpListener::bind("127.0.0.1:0")
             .unwrap()
@@ -928,5 +1047,10 @@ mod tests {
         assert!(matches!(outcome, Outcome::Waiting(_)), "{outcome:?}");
         let outcome = f.engine().preview(&AtomicBool::new(false));
         assert!(outcome.is_err(), "preview reports the unreachable storage");
+        let error = check_reachable(&f.engine().runtime, &AtomicBool::new(false)).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("The storage did not answer"),
+            "{error:#}"
+        );
     }
 }

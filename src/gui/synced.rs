@@ -1,9 +1,10 @@
-//! The Synced folders page: list, state, reviews and editing.
+//! The Synced folders page: list, state, reviews and editing, plus the
+//! per-frame tick that drives the sync lane.
 use super::*;
 use crate::{
-    sync_engine::{Pending, Preview, Side},
+    sync_engine::{Change, Pending, Preview, Side},
     sync_pairs::{DEFAULT_EXCLUDES, Pair, SAFETY_DAYS},
-    sync_runtime::{Context as SyncContext, Review, State as SyncState},
+    sync_runtime::{Notice, Review, Service, State as SyncState, SyncContext, short_time},
 };
 
 #[derive(Default)]
@@ -12,6 +13,42 @@ pub(crate) struct SyncedUi {
     picker: crate::file_picker::Picker,
     remove: Option<String>,
     error: Option<String>,
+    outbox: Option<Outbox>,
+}
+
+/// Delivers sync Activity entries and notifications on one background
+/// thread, in order, and reports anything that could not be delivered.
+struct Outbox {
+    tx: mpsc::Sender<(PathBuf, Notice)>,
+    errors: Receiver<String>,
+}
+impl Outbox {
+    fn start() -> Self {
+        let (tx, rx) = mpsc::channel::<(PathBuf, Notice)>();
+        let (report, errors) = mpsc::channel();
+        thread::spawn(move || {
+            for (history_path, notice) in rx {
+                let failure = match notice {
+                    Notice::History(entry) => {
+                        history::append(&history_path, &entry).err().map(|e| {
+                            format!("A synced-folder Activity entry could not be saved: {e:#}")
+                        })
+                    }
+                    Notice::Notify { title, body } => {
+                        crate::desktop_notification::send(&title, &body)
+                            .err()
+                            .map(|e| {
+                                format!("A synced-folder notification could not be sent: {e:#}")
+                            })
+                    }
+                };
+                if let Some(failure) = failure {
+                    let _ = report.send(failure);
+                }
+            }
+        });
+        Self { tx, errors }
+    }
 }
 
 #[derive(Clone)]
@@ -50,32 +87,6 @@ fn new_id(local: &str) -> String {
     format!("folder-{}", &format!("{digest:x}")[..16])
 }
 
-/// "today 14:02" or "8 Dec 14:02" in local time.
-fn local_time(secs: u64) -> String {
-    let to_tm = |secs: u64| {
-        let time = secs as libc::time_t;
-        let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-        unsafe { libc::localtime_r(&time, &mut tm) };
-        tm
-    };
-    let tm = to_tm(secs);
-    let today = to_tm(history::now());
-    const MONTHS: [&str; 12] = [
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-    ];
-    if tm.tm_year == today.tm_year && tm.tm_yday == today.tm_yday {
-        format!("today {:02}:{:02}", tm.tm_hour, tm.tm_min)
-    } else {
-        format!(
-            "{} {} {:02}:{:02}",
-            tm.tm_mday,
-            MONTHS[tm.tm_mon.clamp(0, 11) as usize],
-            tm.tm_hour,
-            tm.tm_min
-        )
-    }
-}
-
 fn list(ui: &mut egui::Ui, title: String, items: &[String]) {
     if items.is_empty() {
         return;
@@ -93,11 +104,45 @@ fn list(ui: &mut egui::Ui, title: String, items: &[String]) {
 }
 
 impl Gui {
-    fn sync_context_parts(&self) -> (Vec<vaultbox::catalog::Profile>, PathBuf) {
-        (
-            self.catalog.profiles.clone(),
-            PathBuf::from(std::env::var_os("HOME").unwrap_or_default()),
-        )
+    /// Runs `f` with the facts the sync lane needs from the rest of Vaultbox.
+    fn with_sync<R>(&mut self, f: impl FnOnce(&mut Service, &SyncContext) -> R) -> R {
+        let context = SyncContext {
+            profiles: &self.catalog.profiles,
+            network: self.workbench.network_state(),
+            cloud_locked: crate::cloud_store::waiting(),
+            now: history::now(),
+        };
+        f(&mut self.sync, &context)
+    }
+
+    /// Advances synced folders every frame (also while hidden in the tray)
+    /// and delivers their Activity entries and notifications.
+    pub(super) fn sync_tick(&mut self) {
+        if self.execution.stopping() {
+            self.sync.cancel_all();
+        }
+        let notices = self.with_sync(|sync, context| sync.poll(context));
+        let outbox = self.synced_ui.outbox.get_or_insert_with(Outbox::start);
+        for notice in notices {
+            match &notice {
+                Notice::History(entry) => self.entries.push(entry.clone()),
+                Notice::Notify { .. } if !self.catalog.settings.notifications => continue,
+                Notice::Notify { .. } => {}
+            }
+            let _ = outbox.tx.send((self.history_path.clone(), notice));
+        }
+        if let Ok(error) = outbox.errors.try_recv() {
+            self.error = Some(error);
+        }
+        if let Some(result) = self.sync.take_edit_result() {
+            match result {
+                Ok(()) => {
+                    self.synced_ui.draft = None;
+                    self.synced_ui.error = None;
+                }
+                Err(error) => self.synced_ui.error = Some(error),
+            }
+        }
     }
 
     fn open_folder_in_manager(&mut self, path: &std::path::Path) {
@@ -161,6 +206,9 @@ impl Gui {
                     ui.visuals().error_fg_color,
                     format!("Synced folders could not be loaded, so none are running: {error}"),
                 );
+            }
+            if let Some(error) = self.sync.save_error() {
+                ui.colored_label(ui.visuals().error_fg_color, error);
             }
             self.sync_startup_banner(ui);
             if self.synced_ui.draft.is_some() {
@@ -265,7 +313,7 @@ impl Gui {
             ));
             ui.horizontal_wrapped(|ui| {
                 ui.weak(match status.last_success {
-                    Some(t) => format!("Last synced {}", local_time(t)),
+                    Some(t) => format!("Last synced {}", short_time(t)),
                     None => "Not synced yet".into(),
                 });
                 ui.weak(format!("· cloud check every {} min", pair.poll_minutes));
@@ -309,16 +357,23 @@ impl Gui {
                 if ui.button("Open folder").clicked() {
                     self.open_folder_in_manager(&pair.local.clone());
                 }
-                let safety = self.sync.places().safety_dir(&pair.id);
                 if ui
-                    .add_enabled(safety.is_dir(), egui::Button::new("Open safety folder"))
+                    .button("Open safety folder")
                     .on_hover_text(format!(
                         "Files this sync overwrote or deleted on this computer, by date, kept {SAFETY_DAYS} days. Copies from the storage side are in the hidden .vaultbox-sync-safety folder there."
                     ))
-                    .on_disabled_hover_text("Nothing has been overwritten or deleted by a sync yet")
                     .clicked()
                 {
-                    self.open_folder_in_manager(&safety);
+                    // Checked only on click: no disk access while drawing.
+                    let safety = self.sync.places().safety_dir(&pair.id);
+                    if safety.is_dir() {
+                        self.open_folder_in_manager(&safety);
+                    } else {
+                        self.synced_ui.error = Some(format!(
+                            "{}: nothing has been overwritten or deleted by a sync yet, so the safety folder is empty.",
+                            pair.name
+                        ));
+                    }
                 }
                 if ui.add_enabled(!busy, egui::Button::new("Edit")).clicked() {
                     self.synced_ui.draft = Some(Draft::from_pair(pair));
@@ -455,10 +510,10 @@ impl Gui {
                 }
             }
             Some(Review::Pending(pending)) => {
-                let group = |side: Side, kind: &str| -> Vec<String> {
+                let deleted = |side: Side| -> Vec<String> {
                     pending
                         .iter()
-                        .filter(|p: &&Pending| p.side == side && p.kind == kind)
+                        .filter(|p: &&Pending| p.side == side && p.change == Change::Deleted)
                         .map(|p| p.path.clone())
                         .collect()
                 };
@@ -466,21 +521,21 @@ impl Gui {
                     ui,
                     format!(
                         "{} deleted on this computer → will be deleted from the storage",
-                        group(Side::Local, "deleted").len()
+                        deleted(Side::Local).len()
                     ),
-                    &group(Side::Local, "deleted"),
+                    &deleted(Side::Local),
                 );
                 list(
                     ui,
                     format!(
                         "{} deleted in the storage → will be deleted here",
-                        group(Side::Cloud, "deleted").len()
+                        deleted(Side::Cloud).len()
                     ),
-                    &group(Side::Cloud, "deleted"),
+                    &deleted(Side::Cloud),
                 );
                 let changed: Vec<String> = pending
                     .iter()
-                    .filter(|p| p.kind != "deleted")
+                    .filter(|p| p.change != Change::Deleted)
                     .map(|p| p.path.clone())
                     .collect();
                 list(
@@ -496,7 +551,7 @@ impl Gui {
                         .add_enabled(!busy, egui::Button::new("Continue sync"))
                         .clicked()
                     {
-                        self.sync.force_reviewed(&pair.id);
+                        self.sync.force_reviewed(&pair.id, pending.clone());
                     }
                     if ui.button("Keep stopped").clicked() {
                         self.sync.review.remove(&pair.id);
@@ -512,6 +567,7 @@ impl Gui {
         };
         let mut save = false;
         let mut cancel = false;
+        let checking = self.sync.edit_checking();
         let profiles = self.catalog.profiles.clone();
         Self::card(ui, |ui| {
             ui.heading(if draft.existing.is_some() {
@@ -588,10 +644,16 @@ impl Gui {
                 ui.weak("Changing this list needs a new reviewed first sync.");
             });
             ui.horizontal_wrapped(|ui| {
-                if crate::design::primary(ui, "Save").clicked() {
+                if checking {
+                    ui.spinner();
+                    ui.label("Checking the folder and the storage…");
+                } else if crate::design::primary(ui, "Save").clicked() {
                     save = true;
                 }
-                if ui.button("Cancel").clicked() {
+                if ui
+                    .add_enabled(!checking, egui::Button::new("Cancel"))
+                    .clicked()
+                {
                     cancel = true;
                 }
             });
@@ -625,24 +687,12 @@ impl Gui {
                     .collect(),
                 established: None,
             };
-            let (profiles, home) = self.sync_context_parts();
-            let context = SyncContext {
-                profiles: &profiles,
-                network: self.workbench.network_state(),
-                cloud_locked: crate::cloud_store::waiting(),
-                home: &home,
-                now: history::now(),
-            };
-            match self.sync.save_pair(pair, &context) {
-                Ok(()) => {
-                    self.synced_ui.draft = None;
-                    self.synced_ui.error = None;
-                }
-                Err(e) => {
-                    self.synced_ui.error = Some(format!("{e:#}"));
-                    self.synced_ui.draft = Some(draft);
-                }
+            // The draft stays open until the background checks report back
+            // (see sync_tick); a quick refusal shows at once.
+            if let Err(e) = self.with_sync(|sync, context| sync.save_pair(pair, context)) {
+                self.synced_ui.error = Some(format!("{e:#}"));
             }
+            self.synced_ui.draft = Some(draft);
         } else {
             self.synced_ui.draft = Some(draft);
         }

@@ -1,11 +1,6 @@
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use std::{
-    fs,
-    io::Write,
-    os::unix::fs::PermissionsExt,
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 use vaultbox::Config;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -167,21 +162,13 @@ pub struct Plans {
 }
 impl Plans {
     pub fn load(path: &Path) -> Result<Self> {
-        let text = match fs::read_to_string(path) {
-            Ok(v) => v,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(Self {
-                    version: 1,
-                    items: vec![],
-                    revision: None,
-                });
-            }
-            Err(e) => return Err(e.into()),
+        let Some(text) = crate::revisioned_file::read(path, 4 * 1024 * 1024, "Backup plan")? else {
+            return Ok(Self {
+                version: 1,
+                items: vec![],
+                revision: None,
+            });
         };
-        ensure!(
-            text.len() < 4 * 1024 * 1024,
-            "Backup plan file exceeds 4 MiB"
-        );
         let mut result: Self = serde_json::from_str(&text)
             .context("Backup plans are damaged; the file has not been replaced")?;
         ensure!(
@@ -200,27 +187,6 @@ impl Plans {
         for p in &self.items {
             p.validate()?;
         }
-        let parent = path
-            .parent()
-            .context("Backup plans have no parent directory")?;
-        fs::create_dir_all(parent)?;
-        if let Ok(m) = fs::symlink_metadata(path) {
-            ensure!(
-                !m.file_type().is_symlink(),
-                "Refusing to overwrite a backup-plan symlink"
-            );
-        }
-        let read_current = || -> Result<Option<String>> {
-            match fs::read_to_string(path) {
-                Ok(text) => Ok(Some(text)),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-                Err(e) => Err(e.into()),
-            }
-        };
-        ensure!(
-            read_current()? == self.revision,
-            "Backup plans changed outside Vaultbox. Reload plans before saving; the external file was not overwritten"
-        );
         // Old builds must refuse plans requiring preparation scripts, not ignore them.
         let mut snapshot = self.clone();
         snapshot.version = if self.items.iter().any(|plan| plan.hooks.enabled()) {
@@ -230,17 +196,7 @@ impl Plans {
         };
         let mut encoded = serde_json::to_string_pretty(&snapshot)?;
         encoded.push('\n');
-        let mut temp = tempfile::NamedTempFile::new_in(parent)?;
-        temp.as_file()
-            .set_permissions(fs::Permissions::from_mode(0o600))?;
-        temp.write_all(encoded.as_bytes())?;
-        temp.as_file().sync_all()?;
-        ensure!(
-            read_current()? == self.revision,
-            "Backup plans changed while saving. Reload plans and review your edits"
-        );
-        temp.persist(path)?;
-        fs::File::open(parent)?.sync_all()?;
+        crate::revisioned_file::save(path, &self.revision, &encoded, "Backup plans")?;
         self.version = snapshot.version;
         self.revision = Some(encoded);
         Ok(())
@@ -249,6 +205,7 @@ impl Plans {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{fs, os::unix::fs::PermissionsExt};
     #[test]
     fn legacy_plans_remain_readable_and_source_guards_roundtrip() {
         let d = tempfile::tempdir().unwrap();

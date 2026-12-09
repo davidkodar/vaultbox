@@ -3817,7 +3817,9 @@ impl Gui {
                 }
             }
         }
-        let adapter_busy = self.legacy_permit.is_some() || self.setup_running();
+        // Closing waits for a cancelled sync to stop and for settings saves.
+        let adapter_busy =
+            self.legacy_permit.is_some() || self.setup_running() || !self.sync.idle();
         match self.workbench.stop_outcome(adapter_busy) {
             crate::job_runtime::StopOutcome::Ready => {
                 self.pending = None;
@@ -3860,55 +3862,6 @@ impl Gui {
             host.update(status, self.schedules_paused);
         }
     }
-
-    /// Advances synced folders and delivers their Activity entries and
-    /// notifications through the same paths as jobs.
-    fn sync_tick(&mut self) {
-        if self.execution.stopping() {
-            self.sync.cancel_all();
-            return;
-        }
-        let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
-        let context = crate::sync_runtime::Context {
-            profiles: &self.catalog.profiles,
-            network: self.workbench.network_state(),
-            cloud_locked: crate::cloud_store::waiting(),
-            home: &home,
-            now: history::now(),
-        };
-        for notice in self.sync.poll(&context) {
-            match notice {
-                crate::sync_runtime::Notice::History(entry) => {
-                    let path = self.history_path.clone();
-                    let record = entry.clone();
-                    thread::spawn(move || {
-                        let _ = history::append(&path, &record);
-                    });
-                    self.entries.push(entry);
-                }
-                crate::sync_runtime::Notice::Notify { title, body } => {
-                    if self.catalog.settings.notifications {
-                        thread::spawn(move || {
-                            let mut cmd = std::process::Command::new("notify-send");
-                            cmd.args([
-                                "--app-name=Vaultbox",
-                                "--icon=vaultbox",
-                                "--",
-                                &title,
-                                &body,
-                            ]);
-                            let _ = crate::process::run(
-                                &mut cmd,
-                                Duration::from_secs(10),
-                                &AtomicBool::new(false),
-                                |_| {},
-                            );
-                        });
-                    }
-                }
-            }
-        }
-    }
 }
 impl Gui {
     pub(crate) fn active_work(&self) -> bool {
@@ -3917,6 +3870,8 @@ impl Gui {
             || self.status_refresh.is_some()
             || self.wizard.is_some()
             || self.local_backup.is_some()
+            || self.sync.running().is_some()
+            || self.sync.edit_checking()
     }
     pub(crate) fn reset_theme(&mut self) {
         self.theme = Theme::new();

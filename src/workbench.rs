@@ -1643,20 +1643,7 @@ impl Workbench {
                                 )
                             };
                             thread::spawn(move || {
-                                let mut cmd = std::process::Command::new("notify-send");
-                                cmd.args([
-                                    "--app-name=Vaultbox",
-                                    "--icon=vaultbox",
-                                    "--",
-                                    &title,
-                                    &body,
-                                ]);
-                                if let Err(e) = crate::process::run(
-                                    &mut cmd,
-                                    std::time::Duration::from_secs(10),
-                                    &AtomicBool::new(false),
-                                    |_| {},
-                                ) {
+                                if let Err(e) = crate::desktop_notification::send(&title, &body) {
                                     let _=tx.send(format!("The job finished, but its desktop notification could not be sent: {e:#}"));
                                     ctx.request_repaint();
                                 }

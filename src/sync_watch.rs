@@ -10,7 +10,6 @@ use std::{
         atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, Sender},
     },
-    thread::JoinHandle,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -24,15 +23,12 @@ pub enum Event {
     Unwatched(String),
 }
 
-/// Names written during atomic saves or by editors; ignoring them avoids a
-/// sync for every keystroke-level temp file. The rename into place still
-/// triggers a sync.
+/// Names sync skips anyway (temporary, swap and lock files), plus rclone's
+/// own in-progress downloads (`*.partial`), so neither triggers a sync. The
+/// rename into place still does.
 fn ignored(name: &[u8]) -> bool {
-    name.ends_with(b".tmp")
-        || name.ends_with(b".swp")
-        || name.ends_with(b"~")
-        || name.starts_with(b".#")
-        || name.ends_with(b".partial")
+    let name = String::from_utf8_lossy(name);
+    crate::sync_pairs::default_excluded(&name) || name.ends_with(".partial")
 }
 
 const MASK: u32 = libc::IN_CLOSE_WRITE
@@ -51,10 +47,10 @@ struct Watches {
     full: BTreeSet<String>,
 }
 impl Watches {
-    fn add_tree(&mut self, id: &str, root: &Path, tx: &Sender<Event>) {
+    fn add_tree(&mut self, id: &str, root: &Path, tx: &Sender<Event>, stop: &AtomicBool) {
         let mut stack = vec![root.to_path_buf()];
         while let Some(dir) = stack.pop() {
-            if self.full.contains(id) {
+            if self.full.contains(id) || stop.load(Ordering::Relaxed) {
                 return;
             }
             let Ok(path) = CString::new(dir.as_os_str().as_bytes()) else {
@@ -86,21 +82,20 @@ impl Drop for Watches {
 }
 
 /// Watches the given local folders on a background thread until dropped.
+/// Dropping never waits: the thread notices the stop flag and exits by itself.
 pub struct Watcher {
     stop: Arc<AtomicBool>,
     rx: Receiver<Event>,
-    thread: Option<JoinHandle<()>>,
 }
 impl Watcher {
     pub fn start(roots: Vec<(String, PathBuf)>) -> Self {
         let (tx, rx) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
         let flag = stop.clone();
-        let thread = std::thread::Builder::new()
+        let _ = std::thread::Builder::new()
             .name("vaultbox-sync-watch".into())
-            .spawn(move || watch(roots, tx, flag))
-            .ok();
-        Self { stop, rx, thread }
+            .spawn(move || watch(roots, tx, flag));
+        Self { stop, rx }
     }
     pub fn drain(&self) -> Vec<Event> {
         self.rx.try_iter().collect()
@@ -109,9 +104,6 @@ impl Watcher {
 impl Drop for Watcher {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
     }
 }
 
@@ -129,7 +121,7 @@ fn watch(roots: Vec<(String, PathBuf)>, tx: Sender<Event>, stop: Arc<AtomicBool>
         full: BTreeSet::new(),
     };
     for (id, root) in &roots {
-        watches.add_tree(id, root, &tx);
+        watches.add_tree(id, root, &tx, &stop);
     }
     let mut buffer = vec![0u8; 64 * 1024];
     let header = std::mem::size_of::<libc::inotify_event>();
@@ -181,7 +173,7 @@ fn watch(roots: Vec<(String, PathBuf)>, tx: Sender<Event>, stop: Arc<AtomicBool>
             changed.insert(id.clone());
         }
         for (id, dir) in new_dirs {
-            watches.add_tree(&id, &dir, &tx);
+            watches.add_tree(&id, &dir, &tx, &stop);
         }
         for id in changed {
             let _ = tx.send(Event::Changed(id));
@@ -267,6 +259,26 @@ mod tests {
         assert!(
             wait_for(&watcher, &Event::Changed("minni".into())),
             "new folders are watched"
+        );
+    }
+
+    #[test]
+    fn dropping_a_watcher_never_waits_for_its_thread() {
+        // The window replaces watchers on its own thread; that must not
+        // wait for a folder scan or a poll timeout to finish.
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("Minni");
+        for i in 0..400 {
+            std::fs::create_dir_all(root.join(format!("{i}/a/b"))).unwrap();
+        }
+        let watcher = Watcher::start(vec![("minni".into(), root)]);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let started = std::time::Instant::now();
+        drop(watcher);
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(50),
+            "drop took {:?}",
+            started.elapsed()
         );
     }
 
