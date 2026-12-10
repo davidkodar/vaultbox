@@ -106,6 +106,11 @@ printf '{"filesystems":[{"target":"/","uuid":"%s","fstype":"ext4","fsroot":"/"}]
         .env("XDG_CONFIG_HOME", root.join("config"))
         .env("XDG_STATE_HOME", root.join("state"))
         .env("XDG_DATA_HOME", root.join("data"))
+        // Inside a Flatpak (the Flatpak SDK test run) Vaultbox uses the
+        // host's folders for the status file and protected folders.
+        .env("HOST_XDG_CONFIG_HOME", root.join("config"))
+        .env("HOST_XDG_STATE_HOME", root.join("state"))
+        .env("HOST_XDG_DATA_HOME", root.join("data"))
         .env("XDG_RUNTIME_DIR", root.join("runtime"))
         .env(
             "DBUS_SESSION_BUS_ADDRESS",

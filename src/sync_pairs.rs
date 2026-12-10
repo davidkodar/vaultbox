@@ -444,23 +444,59 @@ pub struct Locations {
     pub state: PathBuf,
     /// $XDG_DATA_HOME/vaultbox/sync-safety: local overwritten/deleted files.
     pub safety: PathBuf,
+    /// The status file other apps read. Always in the host's state folder,
+    /// also from a Flatpak, whose own XDG folders other apps cannot see.
+    pub status: PathBuf,
+    /// In a Flatpak: the native install's private folders on the host.
+    pub host_private: Vec<PathBuf>,
 }
 impl Locations {
     pub fn from_env(home: &Path) -> Self {
+        Self::from_vars(
+            home,
+            |name| std::env::var_os(name),
+            vaultbox::sandbox::flatpak(),
+        )
+    }
+    pub fn from_vars(
+        home: &Path,
+        var: impl Fn(&str) -> Option<std::ffi::OsString>,
+        flatpak: bool,
+    ) -> Self {
         let dir = |variable: &str, fallback: &str| {
-            std::env::var_os(variable)
+            var(variable)
                 .map(PathBuf::from)
                 .unwrap_or_else(|| home.join(fallback))
         };
-        let rclone_config = std::env::var_os("RCLONE_CONFIG")
+        let rclone_config = var("RCLONE_CONFIG")
             .map(PathBuf::from)
             .unwrap_or_else(|| dir("XDG_CONFIG_HOME", ".config").join("rclone/rclone.conf"));
+        let state = dir("XDG_STATE_HOME", ".local/state").join("vaultbox/sync");
+        // Flatpak redirects XDG_* into the sandbox and passes the host's
+        // folders as HOST_XDG_*.
+        let (status, host_private) = if flatpak {
+            let host_config = dir("HOST_XDG_CONFIG_HOME", ".config");
+            let host_state = dir("HOST_XDG_STATE_HOME", ".local/state").join("vaultbox");
+            (
+                host_state.join("sync-status.json"),
+                vec![
+                    host_config.join("vaultbox"),
+                    host_config.join("rclone/rclone.conf"),
+                    host_state,
+                    dir("HOST_XDG_DATA_HOME", ".local/share").join("vaultbox"),
+                ],
+            )
+        } else {
+            (state.with_file_name("sync-status.json"), vec![])
+        };
         Self {
             home: home.to_path_buf(),
             config: dir("XDG_CONFIG_HOME", ".config").join("vaultbox"),
             rclone_config,
-            state: dir("XDG_STATE_HOME", ".local/state").join("vaultbox/sync"),
+            state,
             safety: dir("XDG_DATA_HOME", ".local/share").join("vaultbox/sync-safety"),
+            status,
+            host_private,
         }
     }
     /// Vaultbox's own private folders (settings, credential stores, journals,
@@ -479,13 +515,14 @@ impl Locations {
         .into_iter()
         .flatten()
         .map(Path::to_path_buf)
+        .chain(self.host_private.iter().cloned())
         .collect()
     }
     pub fn pairs_file(&self) -> PathBuf {
         self.state.with_file_name("sync-pairs.json")
     }
     pub fn status_file(&self) -> PathBuf {
-        self.state.with_file_name("sync-status.json")
+        self.status.clone()
     }
     pub fn workdir(&self, id: &str) -> PathBuf {
         self.state.join(id)
@@ -561,6 +598,47 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn in_a_flatpak_the_status_file_and_native_folders_stay_on_the_host() {
+        let home = Path::new("/home/u");
+        let sandbox = |name: &str| -> Option<std::ffi::OsString> {
+            let app = "/home/u/.var/app/io.github.davidkodar.Vaultbox";
+            match name {
+                "XDG_CONFIG_HOME" => Some(format!("{app}/config").into()),
+                "XDG_STATE_HOME" => Some(format!("{app}/.local/state").into()),
+                "XDG_DATA_HOME" => Some(format!("{app}/data").into()),
+                "HOST_XDG_STATE_HOME" => Some("/home/u/.state".into()),
+                _ => None,
+            }
+        };
+        let flatpak = Locations::from_vars(home, sandbox, true);
+        // Other apps (Minni) read the host's state folder, not the sandbox's.
+        assert_eq!(
+            flatpak.status_file(),
+            Path::new("/home/u/.state/vaultbox/sync-status.json")
+        );
+        assert!(flatpak.pairs_file().starts_with("/home/u/.var/app"));
+        let private = flatpak.private_folders();
+        for host in [
+            "/home/u/.config/vaultbox",
+            "/home/u/.config/rclone/rclone.conf",
+            "/home/u/.state/vaultbox",
+            "/home/u/.local/share/vaultbox",
+            "/home/u/.var/app/io.github.davidkodar.Vaultbox/config/vaultbox",
+        ] {
+            assert!(
+                private.iter().any(|p| p == Path::new(host)),
+                "{host}: {private:?}"
+            );
+        }
+        // The native app keeps the agreed location.
+        let native = Locations::from_vars(home, |_| None, false);
+        assert_eq!(
+            native.status_file(),
+            Path::new("/home/u/.local/state/vaultbox/sync-status.json")
+        );
+    }
+
+    #[test]
     fn vaultbox_private_folders_are_never_synced() {
         let dir = tempfile::tempdir().unwrap();
         let home = fs::canonicalize(dir.path()).unwrap();
@@ -570,6 +648,8 @@ pub(crate) mod tests {
             rclone_config: home.join(".config/rclone/rclone.conf"),
             state: home.join(".local/state/vaultbox/sync"),
             safety: home.join(".local/share/vaultbox/sync-safety"),
+            status: home.join(".local/state/vaultbox/sync-status.json"),
+            host_private: vec![],
         };
         let forbidden = Forbidden {
             home: home.clone(),

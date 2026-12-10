@@ -6,8 +6,8 @@
   <name>Vaultbox</name>
   <summary>Back up and restore your files and browse your cloud storage</summary>
   <description>
-    <p>Connect supported cloud accounts, browse and transfer files, and protect selected folders with encrypted, versioned restic backups. Browse saved snapshots and restore files into a separate folder.</p>
-    <p>This Flatpak preview includes rclone and restic. Host-managed drive mounts, login startup and computer setup recovery require the native Vaultbox package. Schedules run while Vaultbox remains open or running in the tray.</p>
+    <p>Connect supported cloud accounts, browse and transfer files, and protect selected folders with encrypted, versioned restic backups. Browse saved snapshots and restore files into a separate folder. Keep chosen folders the same on your computers with synced folders.</p>
+    <p>This Flatpak preview includes rclone and restic. Host-managed drive mounts, login startup and computer setup recovery require the native Vaultbox package. Schedules and synced folders run while Vaultbox remains open or running in the tray.</p>
   </description>
   <developer id="io.github.davidkodar"><name>David Bolin</name></developer>
   <launchable type="desktop-id">io.github.davidkodar.Vaultbox.desktop</launchable>
@@ -16,5 +16,5 @@
   <url type="help">https://github.com/davidkodar/vaultbox/blob/main/docs/FLATPAK.md</url>
   <provides><binary>vaultbox</binary></provides>
   <content_rating type="oars-1.1"/>
-  <releases><release version="0.3.8" date="2026-12-08" type="development"/></releases>
+  <releases><release version="0.4.0" date="2026-12-10" type="development"/><release version="0.3.8" date="2026-12-08" type="development"/></releases>
 </component>

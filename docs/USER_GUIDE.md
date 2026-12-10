@@ -545,6 +545,9 @@ names the folder, and the details are on the Synced folders page and in
 Activity. When you quit Vaultbox, a running sync is stopped safely before the
 app closes and continues at the next start.
 
+The Flatpak preview cannot start at login: open Vaultbox after you log in, and
+close its window (rather than quitting) to keep it syncing in the tray.
+
 Files apps write while saving (`*.tmp`), editor swap files (`*.swp`, `*~`,
 `.#*`) and office lock files (`.~lock.*#`) are always skipped.
 
@@ -554,7 +557,9 @@ Vaultbox writes the state of every synced folder to
 `$XDG_STATE_HOME/vaultbox/sync-status.json` (usually
 `~/.local/state/vaultbox/sync-status.json`), replacing it atomically after
 every sync, on every state change and at least every 5 minutes while Vaultbox
-runs. Only your user can read it. It contains no credentials or file contents:
+runs. The Flatpak preview writes it to the same place outside its sandbox, so
+other apps find it either way. Only your user can read it. It contains no
+credentials or file contents:
 
 ```json
 {

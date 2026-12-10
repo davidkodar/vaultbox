@@ -1632,6 +1632,8 @@ mod tests {
                 rclone_config: root.join("config/rclone/rclone.conf"),
                 state: root.join("state/vaultbox/sync"),
                 safety: root.join("data/vaultbox/sync-safety"),
+                status: root.join("state/vaultbox/sync-status.json"),
+                host_private: vec![],
             };
             let mut service = Service::new(places);
             service.rclone_config = Some(root.join("rclone.conf"));
