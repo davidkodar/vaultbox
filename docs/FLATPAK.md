@@ -1,7 +1,9 @@
 # Self-hosted Flatpak preview
 
-The **0.3.8 Flatpak preview** is available for Linux **x86_64** from Vaultbox's
+The **0.4.0 Flatpak preview** is available for Linux **x86_64** from Vaultbox's
 own signed repository. It includes rclone, restic and the wallet helper.
+Version 0.4.0 adds [synced folders](USER_GUIDE.md#synced-folders-since-040);
+they sync while Vaultbox is open or in the tray.
 Version 0.3.4 adds encrypted backups to Linux-mounted NFS/SMB shares visible
 inside the sandbox. Linux manages the NAS login; Vaultbox uses the separate
 backup encryption password. See the [NAS guide](USER_GUIDE.md#nas-and-network-backup-shares).
@@ -33,7 +35,7 @@ Update through your software manager or:
 flatpak update --user io.github.davidkodar.Vaultbox
 ```
 
-A [downloadable Flatpak bundle](https://github.com/davidkodar/vaultbox/releases/tag/flatpak-v0.3.8-preview.1)
+A [downloadable Flatpak bundle](https://github.com/davidkodar/vaultbox/releases/tag/flatpak-v0.4.0-preview.1)
 is also available. The repository method is recommended for updates. Keep GPG
 verification enabled; the signing fingerprint is listed below.
 
@@ -101,7 +103,10 @@ There is no unrestricted session bus, system bus or host-command escape grant.
 
 Flatpak gives the app its own XDG configuration/data directories. Existing
 native configurations are not automatically migrated. Do not run native and
-Flatpak backup schedules against the same repository during preview testing.
+Flatpak backup schedules against the same repository during preview testing,
+and do not sync the same folder from both. Synced folders refuse the native
+app's settings, credential and sync folders, and the Flatpak writes the sync
+status file to the host's `~/.local/state/vaultbox/` so other apps can read it.
 
 The preview supports in-app cloud-file browsing/transfers, encrypted folder
 backups, snapshot inspection, folder restores and schedules while Vaultbox is
