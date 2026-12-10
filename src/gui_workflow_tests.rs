@@ -44,6 +44,12 @@ echo 'Unsupported UI fixture operation' >&2
 exit 1
 "#;
 
+/// How long a test waits for something it expects to happen. Every wait
+/// returns as soon as the condition holds, so this only matters on a slow
+/// machine. Background checks have their own limits of up to 10 s (for
+/// example findmnt); 8 s here made CI fail when one of them ran slow.
+const UI_WAIT: Duration = Duration::from_secs(30);
+
 fn isolated(name: &str, body: impl FnOnce(&Path)) {
     if let Some(root) = std::env::var_os("VAULTBOX_UI_ROOT") {
         assert_eq!(
@@ -181,7 +187,7 @@ impl Harness {
             .collect()
     }
     fn wait_for(&mut self, text: &str) {
-        let deadline = Instant::now() + Duration::from_secs(8);
+        let deadline = Instant::now() + UI_WAIT;
         loop {
             let labels = Self::labels(&self.frame(vec![]));
             if labels.iter().any(|s| s.contains(text)) {
@@ -270,7 +276,7 @@ impl Harness {
         self.wait_idle();
     }
     fn wait_idle(&mut self) {
-        let deadline = Instant::now() + Duration::from_secs(8);
+        let deadline = Instant::now() + UI_WAIT;
         while self.app.workbench.active() || self.app.legacy_permit.is_some() {
             self.frame(vec![]);
             assert!(
@@ -283,7 +289,7 @@ impl Harness {
     // Deliberately separate disk observation from UI completion for tests that
     // hold the persistence worker and inspect admission while it is still busy.
     fn wait_saved_state(&mut self, expected: crate::jobs::State) {
-        let deadline = Instant::now() + Duration::from_secs(8);
+        let deadline = Instant::now() + UI_WAIT;
         loop {
             self.frame(vec![]);
             if self.jobs().last().is_some_and(|j| j.state == expected) {
@@ -831,7 +837,7 @@ fn recovered_settings_compare_apply_and_undo_through_real_controls() {
             h.wait_for("Undone · copies retained");
             // Refresh retains the previous inventory while its worker runs.
             // Seeing an old row does not mean the review controls are enabled.
-            let deadline = Instant::now() + Duration::from_secs(8);
+            let deadline = Instant::now() + UI_WAIT;
             loop {
                 let labels = Harness::labels(&h.frame(vec![]));
                 if !h.app.workbench.active()
@@ -1149,7 +1155,7 @@ fn cloud_protection_setup_preserves_the_selected_connection() {
                 h.app.cloud_credentials.busy(),
                 "Real setup control must start the operation"
             );
-            let deadline = Instant::now() + Duration::from_secs(8);
+            let deadline = Instant::now() + UI_WAIT;
             while h.app.cloud_credentials.busy() {
                 h.frame(vec![]);
                 assert!(Instant::now() < deadline);
@@ -1262,7 +1268,7 @@ fn expired_cloud_access_opens_reconnection_without_changing_the_profile() {
             let mut h = Harness::new(root, egui::vec2(1440., 1100.));
             // Do not inject a failure while the startup check can still replace
             // it with a successful quota result between pointer press/release.
-            let deadline = Instant::now() + Duration::from_secs(8);
+            let deadline = Instant::now() + UI_WAIT;
             while h.app.status_refresh.is_some() {
                 h.frame(vec![]);
                 assert!(Instant::now() < deadline, "Startup status did not finish");
@@ -1355,7 +1361,7 @@ fn first_backup_guide_reviews_exclusions_and_blocks_changed_patterns() {
             drop(lock);
             // The saved journal can lead the GUI: wait for completion delivery
             // and admission release before interacting with the next action.
-            let deadline = Instant::now() + Duration::from_secs(8);
+            let deadline = Instant::now() + UI_WAIT;
             while h.app.workbench.active() {
                 h.frame(Vec::new());
                 assert!(
@@ -1366,7 +1372,7 @@ fn first_backup_guide_reviews_exclusions_and_blocks_changed_patterns() {
             }
             h.app.navigation.go(Page::Exclusions);
             h.click("Reload saved patterns");
-            let deadline = Instant::now() + Duration::from_secs(8);
+            let deadline = Instant::now() + UI_WAIT;
             loop {
                 h.frame(Vec::new());
                 if h.app.original == "unexpected-new-rule\n" {
@@ -1739,7 +1745,7 @@ fn security_cards_explain_check_scope_and_open_specific_details() {
         "gui::workflow_tests::security_cards_explain_check_scope_and_open_specific_details",
         |root| {
             let mut h = Harness::new(root, egui::vec2(1440., 1200.));
-            let deadline = Instant::now() + Duration::from_secs(8);
+            let deadline = Instant::now() + UI_WAIT;
             while h.app.status_refresh.is_some() {
                 h.frame(vec![]);
                 assert!(Instant::now() < deadline);
@@ -1891,7 +1897,7 @@ fn unsaved_preferences_require_a_decision_before_leaving_settings() {
             h.click("Activity");
             h.wait_for("Save your preference changes?");
             h.click("Save changes");
-            let deadline = Instant::now() + Duration::from_secs(8);
+            let deadline = Instant::now() + UI_WAIT;
             while h.app.navigation.page() != Page::Activity as usize {
                 h.frame(vec![]);
                 assert!(
@@ -2022,7 +2028,7 @@ fn synced_folders_page_requires_a_reviewed_first_sync_and_reports_failures() {
             assert!(h.app.sync.pairs()[0].needs_first_sync());
             assert!(h.jobs().is_empty(), "sync never uses the backup job queue");
             let status: serde_json::Value = {
-                let deadline = Instant::now() + Duration::from_secs(8);
+                let deadline = Instant::now() + UI_WAIT;
                 loop {
                     h.frame(vec![]);
                     if let Ok(text) =
