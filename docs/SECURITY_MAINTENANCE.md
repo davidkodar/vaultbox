@@ -55,9 +55,12 @@ without publishing a release. The container's system packages are rolling; build
 provenance is evidence of source and workflow identity, not a claim of bit-for-bit
 reproducibility across dates.
 
-Before publishing the draft, review its assets and smoke-test OmaStore, then update
-`packaging/published-release.json` and regenerate the download documentation as
-usual. Existing published releases are not retroactively attested by this change.
+Before publishing the draft, review its assets and smoke-test OmaStore, then record
+each architecture's package checksum in `packaging/published-releases.json` and
+regenerate the download documentation (`bin/update-release-docs.py --artifact`
+once per package). That also regenerates the single-architecture
+`packaging/published-release.json` that Vaultbox 0.3.x reads; never edit it by
+hand. Existing published releases are not retroactively attested by this change.
 Users can verify future artifacts with `gh attestation verify <artifact> --repo
 davidkodar/vaultbox`. The installed artifact must be the exact attested file.
 

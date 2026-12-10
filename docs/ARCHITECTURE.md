@@ -402,13 +402,19 @@ Setup dialogs retain completed storage on failure so retry never recreates it.
 
 ## Published release identity
 
-`packaging/published-release.json` records the public Arch preview identity and
-checksum independently of the current Cargo source version. `bin/release_info.py`
-validates it and renders the README install block, website download information,
-Arch recipe identity and installation example. Run
+`packaging/published-releases.json` records the public Arch preview identity and
+one package checksum per architecture, independently of the current Cargo source
+version. The in-app update check (0.4.0 and later) reads it and picks this
+computer's architecture; unknown fields are ignored so the record can grow.
+Vaultbox 0.3.x reads `packaging/published-release.json` instead, which rejects
+unknown fields and holds one x86_64 package; it is generated from the record and
+must keep that exact shape for as long as 0.3.x copies may check for updates.
+`bin/release_info.py` validates the record and renders both files, the README
+install block (one command that picks the package with `uname -m`), website
+download information, Arch recipe identity and installation example. Run
 `python3 bin/update-release-docs.py --check` to detect drift; omit `--check` to
-refresh copy after intentionally updating the record. Use `--artifact PATH` to
-verify a downloaded package's filename and SHA256 against the record.
+refresh copy after intentionally updating the record. Use `--artifact PATH`, once
+per package, to verify downloaded packages against the record.
 
 Portable packaging uses the same release-information module to validate requested
 version, ELF architecture and the executable's `--version` output. It requires a

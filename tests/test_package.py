@@ -1,5 +1,6 @@
 """Release packaging uses only allowlisted files and produces deterministic archives."""
 import hashlib
+import os
 import importlib.util
 from pathlib import Path
 import tarfile
@@ -84,12 +85,49 @@ class PackagingTests(unittest.TestCase):
         self.assertIn('arch=(' + ' '.join(f"'{a}'" for a in MACHINES) + ')', recipe)
         self.assertNotRegex(recipe, r'(x86_64|aarch64)-unknown-linux-gnu')
         self.assertIn('"$CARCH-unknown-linux-gnu"', recipe)
-        # A published aarch64 record changes download links, not the recipe's architectures.
-        record = dict(Published.load(ROOT).record, architecture='aarch64')
+        # Publishing an aarch64 package changes download copy, not the recipe's architectures.
+        record = Published.load(ROOT).record
+        record['packages']['aarch64'] = {'sha256': 'b' * 64}
         rendered = Published(record).rendered_files(ROOT)
         self.assertEqual(rendered['packaging/arch/PKGBUILD'], recipe)
         self.assertEqual(rendered['packaging/arch/.SRCINFO'], (ROOT / 'packaging/arch/.SRCINFO').read_text())
-        self.assertIn('-aarch64.pkg.tar.zst', rendered['README.md'])
+        self.assertIn('aarch64) sum=' + 'b' * 64, rendered['README.md'])
+        self.assertIn('x86_64 and arm64 (aarch64)', rendered['README.md'])
+        # Vaultbox 0.3.x keeps reading exactly one x86_64 package.
+        legacy = json.loads(rendered['packaging/published-release.json'])
+        self.assertEqual(set(legacy), {'version', 'tag', 'architecture', 'package_revision', 'sha256'})
+        self.assertEqual(legacy['architecture'], 'x86_64')
+
+    def test_install_command_picks_the_package_for_this_computer(self):
+        from release_info import Published
+        record = Published.load(ROOT).record
+        version, revision = record['version'], record['package_revision']
+        contents = {'x86_64': b'x86 package', 'aarch64': b'arm package'}
+        record['packages'] = {a: {'sha256': hashlib.sha256(c).hexdigest()} for a, c in contents.items()}
+        command = Published(record).install_command()
+        for machine, expected in [('x86_64', 'x86 package'), ('aarch64', 'arm package'), ('riscv64', None)]:
+            with tempfile.TemporaryDirectory() as directory:
+                bin_dir = Path(directory) / 'bin'; bin_dir.mkdir()
+                log = Path(directory) / 'installed'
+                stubs = {
+                    'uname': f'echo {machine}',
+                    # The fake download serves each architecture's own package.
+                    'curl': 'f=$(basename "$2"); case "$f" in *x86_64*) printf "x86 package" > "$f";; *) printf "arm package" > "$f";; esac',
+                    'sudo': f'shift 2; cat "$1" > {log}',
+                }
+                for name, body in stubs.items():
+                    path = bin_dir / name
+                    path.write_text('#!/bin/sh\n' + body + '\n'); path.chmod(0o755)
+                env = dict(os.environ, PATH=f"{bin_dir}:{os.environ['PATH']}")
+                result = subprocess.run(['bash', '-c', command], env=env, capture_output=True, text=True)
+                if expected is None:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn('No Vaultbox package for riscv64', result.stdout)
+                    self.assertFalse(log.exists())
+                else:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(log.read_text(), expected)
+                    self.assertIn(f'vaultbox-{version}-{revision}-{machine}.pkg.tar.zst: OK', result.stdout)
 
     def test_published_record_drives_readme_website_and_validates_artifact(self):
         from release_info import Published
@@ -105,13 +143,15 @@ class PackagingTests(unittest.TestCase):
             self.assertIn(html.escape(release.install_command()), page)
             self.assertIn(release.release_url, page)
             self.assertNotIn('@@RELEASE_', page)
-            artifact = destination / release.filename
+            artifact = destination / release.filename()
             artifact.write_bytes(b'fixture')
             with self.assertRaises(ValueError): release.verify_artifact(artifact)
-            record = dict(release.record, sha256=hashlib.sha256(b'fixture').hexdigest())
+            record = json.loads(json.dumps(release.record))
+            record['packages']['x86_64']['sha256'] = hashlib.sha256(b'fixture').hexdigest()
             Published(record).verify_artifact(artifact)
             with self.assertRaises(ValueError): Published(dict(record, tag='v9.9.9'))
-            with self.assertRaises(ValueError): Published(dict(record, architecture='unknown'))
-            with self.assertRaises(ValueError): Published(dict(record, sha256='bad'))
+            with self.assertRaises(ValueError): Published(dict(record, packages={'unknown': {'sha256': 'a' * 64}}))
+            with self.assertRaises(ValueError): Published(dict(record, packages={'aarch64': {'sha256': 'a' * 64}}))
+            with self.assertRaises(ValueError): Published(dict(record, packages={'x86_64': {'sha256': 'bad'}}))
             wrong = destination / 'wrong-name'; wrong.write_bytes(b'fixture')
             with self.assertRaises(ValueError): Published(record).verify_artifact(wrong)

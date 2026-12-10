@@ -16,11 +16,12 @@ and **restic**, with Wayland/X11 support and your choice of file manager.
 Copy this line into your terminal to install the **0.3.8 preview**:
 
 ```sh
-(vaultbox_tmp=$(mktemp -d) && trap 'rm -rf "$vaultbox_tmp"' EXIT && cd "$vaultbox_tmp" && curl -fLO https://github.com/davidkodar/vaultbox/releases/download/v0.3.8/vaultbox-0.3.8-1-x86_64.pkg.tar.zst && echo 'cdde15e05acff2b6e7fd58bf221fbb97d9a1f51d616da8baaafe058eca730738  vaultbox-0.3.8-1-x86_64.pkg.tar.zst' | sha256sum -c - && sudo pacman -U ./vaultbox-0.3.8-1-x86_64.pkg.tar.zst)
+(vaultbox_tmp=$(mktemp -d) && trap 'rm -rf "$vaultbox_tmp"' EXIT && cd "$vaultbox_tmp" && arch=$(uname -m) && case $arch in x86_64) sum=cdde15e05acff2b6e7fd58bf221fbb97d9a1f51d616da8baaafe058eca730738;; *) echo "No Vaultbox package for $arch"; exit 1;; esac && file=vaultbox-0.3.8-1-$arch.pkg.tar.zst && curl -fLO https://github.com/davidkodar/vaultbox/releases/download/v0.3.8/$file && echo "$sum  $file" | sha256sum -c - && sudo pacman -U ./$file)
 ```
 
-The download is checksum-verified before installation. Pacman shows the package
-and required dependencies for confirmation. Then open **Vaultbox** from your app launcher.
+It picks the package for your computer, checks the download before installing,
+and pacman shows the package and required dependencies for confirmation. Then
+open **Vaultbox** from your app launcher.
 
 [Installation options and upgrades](docs/INSTALLATION.md)
 <!-- published-release:end -->

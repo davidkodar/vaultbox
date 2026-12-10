@@ -37,42 +37,79 @@ def verify_binary(binary, version, arch):
 
 
 class Published:
+    """The last published release, for every architecture it has a package for.
+
+    `packaging/published-releases.json` is the record. Vaultbox 0.4.0 and later
+    read it for their update check; `packaging/published-release.json` keeps the
+    old single-architecture shape (x86_64) that Vaultbox 0.3.x reads, and is
+    generated from the record so the two never disagree.
+    """
+    RECORD = 'packaging/published-releases.json'
+    LEGACY = 'packaging/published-release.json'
+
     def __init__(self, record):
-        if set(record) != {'version', 'tag', 'architecture', 'package_revision', 'sha256'}:
+        if not {'version', 'tag', 'package_revision', 'packages'} <= set(record):
             raise ValueError('Unexpected published release fields')
         validate_version(record['version'])
         if not re.fullmatch(r'\d+\.\d+\.\d+', record['version']):
             raise ValueError('Published Arch package versions must use numeric major.minor.patch')
-        if record['tag'] != 'v' + record['version'] or record['architecture'] not in MACHINES:
-            raise ValueError('Release tag or architecture disagrees with release identity')
+        if record['tag'] != 'v' + record['version']:
+            raise ValueError('Release tag disagrees with release identity')
         if type(record['package_revision']) is not int or record['package_revision'] < 1:
             raise ValueError('Invalid package revision')
-        if not re.fullmatch('[0-9a-f]{64}', record['sha256']):
-            raise ValueError('Expected a SHA256 digest')
-        self.record = dict(record)
+        packages = record['packages']
+        if not isinstance(packages, dict) or not packages or not set(packages) <= set(MACHINES):
+            raise ValueError('Release architecture disagrees with release identity')
+        if 'x86_64' not in packages:
+            raise ValueError('Vaultbox 0.3.x only reads the x86_64 package; it must be published')
+        for package in packages.values():
+            if not re.fullmatch('[0-9a-f]{64}', package.get('sha256', '')):
+                raise ValueError('Expected a SHA256 digest')
+        self.record = json.loads(json.dumps(record))
 
     @classmethod
     def load(cls, root):
-        return cls(json.loads((root / 'packaging/published-release.json').read_text()))
+        return cls(json.loads((root / cls.RECORD).read_text()))
 
     @property
     def version(self): return self.record['version']
     @property
-    def arch(self): return self.record['architecture']
+    def arches(self): return [a for a in MACHINES if a in self.record['packages']]
     @property
-    def filename(self):
-        return f"vaultbox-{self.version}-{self.record['package_revision']}-{self.arch}.pkg.tar.zst"
+    def arch(self):
+        names = {'x86_64': 'x86_64', 'aarch64': 'arm64 (aarch64)'}
+        return ' and '.join(names[a] for a in self.arches)
+
+    def sha256(self, arch): return self.record['packages'][arch]['sha256']
+    def filename(self, arch='x86_64'):
+        return f"vaultbox-{self.version}-{self.record['package_revision']}-{arch}.pkg.tar.zst"
     @property
     def release_url(self): return f"{REPOSITORY}/releases/tag/{self.record['tag']}"
-    @property
-    def download_url(self): return f"{REPOSITORY}/releases/download/{self.record['tag']}/{self.filename}"
+    def download_url(self, arch='x86_64'):
+        return f"{REPOSITORY}/releases/download/{self.record['tag']}/{self.filename(arch)}"
+
+    def legacy_record(self):
+        """The single-architecture file Vaultbox 0.3.x reads, in its exact old shape."""
+        return {'version': self.version, 'tag': self.record['tag'], 'architecture': 'x86_64',
+                'package_revision': self.record['package_revision'], 'sha256': self.sha256('x86_64')}
 
     def verify_artifact(self, path):
-        if path.name != self.filename or hashlib.sha256(path.read_bytes()).hexdigest() != self.record['sha256']:
-            raise ValueError('Published artifact name or checksum disagrees with release record')
+        for arch in self.arches:
+            if path.name == self.filename(arch):
+                if hashlib.sha256(path.read_bytes()).hexdigest() == self.sha256(arch):
+                    return
+                break
+        raise ValueError('Published artifact name or checksum disagrees with release record')
 
     def install_command(self):
-        return f"(vaultbox_tmp=$(mktemp -d) && trap 'rm -rf \"$vaultbox_tmp\"' EXIT && cd \"$vaultbox_tmp\" && curl -fLO {self.download_url} && echo '{self.record['sha256']}  {self.filename}' | sha256sum -c - && sudo pacman -U ./{self.filename})"
+        """One command for every published architecture: it picks the package for this computer."""
+        cases = ' '.join(f"{a}) sum={self.sha256(a)};;" for a in self.arches)
+        stem = f"vaultbox-{self.version}-{self.record['package_revision']}"
+        base = f"{REPOSITORY}/releases/download/{self.record['tag']}"
+        return ("(vaultbox_tmp=$(mktemp -d) && trap 'rm -rf \"$vaultbox_tmp\"' EXIT && cd \"$vaultbox_tmp\""
+                f" && arch=$(uname -m) && case $arch in {cases} *) echo \"No Vaultbox package for $arch\"; exit 1;; esac"
+                f" && file={stem}-$arch.pkg.tar.zst && curl -fLO {base}/$file"
+                " && echo \"$sum  $file\" | sha256sum -c - && sudo pacman -U ./$file)")
 
     def readme_block(self):
         return f'''<!-- published-release:start -->
@@ -84,8 +121,9 @@ Copy this line into your terminal to install the **{self.version} preview**:
 {self.install_command()}
 ```
 
-The download is checksum-verified before installation. Pacman shows the package
-and required dependencies for confirmation. Then open **Vaultbox** from your app launcher.
+It picks the package for your computer, checks the download before installing,
+and pacman shows the package and required dependencies for confirmation. Then
+open **Vaultbox** from your app launcher.
 
 [Installation options and upgrades](docs/INSTALLATION.md)
 <!-- published-release:end -->'''
@@ -121,7 +159,8 @@ and required dependencies for confirmation. Then open **Vaultbox** from your app
         if count != 1:
             raise ValueError('Expected one block of .SRCINFO arch fields')
         installation = (root / 'docs/INSTALLATION.md').read_text()
-        installation = replace(installation, r'^sudo pacman -U \./vaultbox-\S+$', 'sudo pacman -U ./' + self.filename)
-        return {'README.md': self.update_readme((root / 'README.md').read_text()),
+        installation = replace(installation, r'^sudo pacman -U \./vaultbox-\S+$', 'sudo pacman -U ./' + self.filename())
+        return {self.LEGACY: json.dumps(self.legacy_record(), indent=2) + '\n',
+                'README.md': self.update_readme((root / 'README.md').read_text()),
                 'packaging/arch/PKGBUILD': recipe, 'packaging/arch/.SRCINFO': srcinfo,
                 'docs/INSTALLATION.md': installation}

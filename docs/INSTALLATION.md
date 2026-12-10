@@ -218,7 +218,8 @@ omastore index davidkodar/vaultbox
 omastore install davidkodar/vaultbox
 ```
 
-OmaStore installs the verified x86_64 release into your home directory and creates
+OmaStore installs the verified release for your computer (x86_64, or arm64
+(aarch64) from 0.4.0 on) into your home directory and creates
 its own launcher. It does not run the archive installer or enable Vaultbox's
 optional background worker, backup schedules or storage mounts. Configure those
 inside Vaultbox after installation. Keep one installation method active to avoid
@@ -265,7 +266,8 @@ cd vaultbox/packaging/arch
 makepkg -si
 ```
 
-Or download the matching `.pkg.tar.zst` and `SHA256SUMS` from the
+Or download the `.pkg.tar.zst` for your computer (`x86_64`, or `aarch64` for arm64
+from 0.4.0 on; `uname -m` shows which) and `SHA256SUMS` from the
 [release page](https://github.com/davidkodar/vaultbox/releases), check the checksum,
 then install with pacman:
 
@@ -274,8 +276,10 @@ sha256sum --check --ignore-missing SHA256SUMS
 sudo pacman -U ./vaultbox-0.3.8-1-x86_64.pkg.tar.zst
 ```
 
-The initial package is built and checked on x86_64 Arch/Omarchy. It targets current
-Arch-based systems; it is not an AUR submission or an official distribution package.
+Packages are built and tested natively for x86_64 and, from 0.4.0 on, for arm64
+(aarch64), such as Asahi Linux on Apple silicon or Arch Linux ARM. They target
+current Arch-based systems; this is not an AUR submission or an official
+distribution package. The Flatpak preview is x86_64 only for now.
 Pacman installs declared dependencies. Optional wallet, portal, FUSE and notification
 tools are described in package metadata. Install the portal backend appropriate
 to your desktop. Back up and restore a disposable file before relying on a new setup.

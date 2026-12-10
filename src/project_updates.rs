@@ -95,11 +95,58 @@ fn inspect_install(cancel: &AtomicBool) -> Installation {
         std::env::var_os("HOME").map(PathBuf::from).as_deref(),
     )
 }
-fn check(cancel: &AtomicBool) -> Result<(Release, Installation)> {
-    let text=crate::process::capture(Command::new("curl").args(["--fail","--silent","--show-error","--proto","=https","--max-filesize","65536","https://raw.githubusercontent.com/davidkodar/vaultbox/main/packaging/published-release.json"]),Duration::from_secs(20),cancel)?;
-    let release: Release =
-        serde_json::from_str(&text).context("Invalid project release information")?;
+/// The published release for every architecture. Unlike the single-architecture
+/// file Vaultbox 0.3.x reads (`published-release.json`, kept unchanged for
+/// them), unknown fields are allowed so later additions never break this
+/// version's update check.
+#[derive(Deserialize)]
+struct Releases {
+    version: String,
+    tag: String,
+    package_revision: u32,
+    packages: std::collections::BTreeMap<String, Package>,
+}
+#[derive(Deserialize)]
+struct Package {
+    sha256: String,
+}
+/// This computer's package from the shared release file. When there is none
+/// yet, another architecture's package is returned: it is never offered as
+/// an update or downloaded here (both compare the architecture).
+fn parse_releases(text: &str, arch: &str) -> Result<Release> {
+    let releases: Releases =
+        serde_json::from_str(text).context("Invalid project release information")?;
+    let (architecture, package) = releases
+        .packages
+        .get_key_value(arch)
+        .or_else(|| releases.packages.iter().next())
+        .context("The release lists no packages")?;
+    let release = Release {
+        version: releases.version,
+        tag: releases.tag,
+        architecture: architecture.clone(),
+        package_revision: releases.package_revision,
+        sha256: package.sha256.clone(),
+    };
     release.validate()?;
+    Ok(release)
+}
+fn check(cancel: &AtomicBool) -> Result<(Release, Installation)> {
+    let text = crate::process::capture(
+        Command::new("curl").args([
+            "--fail",
+            "--silent",
+            "--show-error",
+            "--proto",
+            "=https",
+            "--max-filesize",
+            "65536",
+            "https://raw.githubusercontent.com/davidkodar/vaultbox/main/packaging/published-releases.json",
+        ]),
+        Duration::from_secs(20),
+        cancel,
+    )?;
+    let release = parse_releases(&text, std::env::consts::ARCH)?;
     Ok((release, inspect_install(cancel)))
 }
 fn verify(path: &Path, release: &Release) -> Result<()> {
@@ -405,6 +452,51 @@ mod tests {
             sha256: "a".repeat(64),
         }
     }
+    #[test]
+    fn each_computer_picks_its_own_package_from_the_shared_release_file() {
+        let text = |packages: &str| {
+            format!(
+                r#"{{"version":"0.4.0","tag":"v0.4.0","package_revision":1,"packages":{{{packages}}},"notes":"later field"}}"#
+            )
+        };
+        let x86 = format!(r#""x86_64":{{"sha256":"{}"}}"#, "a".repeat(64));
+        let arm = format!(r#""aarch64":{{"sha256":"{}","size":1}}"#, "b".repeat(64));
+        let both = text(&format!("{x86},{arm}"));
+        for (arch, sha) in [("x86_64", "a"), ("aarch64", "b")] {
+            let release = parse_releases(&both, arch).unwrap();
+            assert_eq!(release.architecture, arch);
+            assert_eq!(release.sha256, sha.repeat(64));
+            assert!(
+                release
+                    .filename()
+                    .ends_with(&format!("-{arch}.pkg.tar.zst"))
+            );
+        }
+        // No package for this computer yet: no update is offered, no error.
+        let only_x86 = parse_releases(&text(&x86), "aarch64").unwrap();
+        assert_ne!(only_x86.architecture, "aarch64");
+        assert!(parse_releases(&text(""), "x86_64").is_err());
+        let bad = format!(r#""x86_64":{{"sha256":"{}"}}"#, "z".repeat(64));
+        assert!(parse_releases(&text(&bad), "x86_64").is_err());
+        // The file 0.3.x reads must stay exactly in its old shape.
+        let legacy = std::fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("packaging/published-release.json"),
+        )
+        .unwrap();
+        let old: Release = serde_json::from_str(&legacy).unwrap();
+        old.validate().unwrap();
+        let shared = std::fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("packaging/published-releases.json"),
+        )
+        .unwrap();
+        let new = parse_releases(&shared, "x86_64").unwrap();
+        assert_eq!(
+            (new.version, new.sha256, new.package_revision),
+            (old.version, old.sha256, old.package_revision),
+            "both files describe the same published release"
+        );
+    }
+
     #[test]
     fn provenance_is_bound_to_repository_workflow_and_exact_tag() {
         let release: Release = serde_json::from_str(r#"{"version":"0.3.6","tag":"v0.3.6","architecture":"x86_64","package_revision":1,"sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#).unwrap();

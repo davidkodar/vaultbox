@@ -8,6 +8,7 @@ on:
       - 'bin/build-website.py'
       - 'bin/release_info.py'
       - 'packaging/published-release.json'
+      - 'packaging/published-releases.json'
       - 'packaging/flatpak/published.json'
       - 'bin/assemble-flatpak-site.py'
       - 'tests/test_flatpak_site.py'
