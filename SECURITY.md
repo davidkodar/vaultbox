@@ -133,6 +133,31 @@ Vaultbox does not format disks or initialize replacement repositories automatica
 Physical hot-unplug and hardware/filesystem failures still require real-device
 validation. Keep the repository password outside the computer and drive.
 
+## Synced folders (0.4.0)
+
+Synced folders run `rclone bisync` between a local folder and a storage path,
+talking to the storage directly, never through a FUSE mount. Folders inside
+mounts, folders containing a mount, symbolic links, the home folder, Vaultbox's
+own settings, credential, state and safety folders, rclone's configuration and
+folders holding a backup password file are refused, also when reached through
+links. Two synced folders may not overlap locally or at the same storage
+location, including storages whose roots nest on the same remote.
+
+Nothing changes before the user reviews a dry-run preview of the first sync.
+Bisync's default limit (no more than half of the files deleted per run) and
+`--resilient --recover` stay on; a stop asks for review, and continuing re-runs
+the dry run and proceeds only if it matches exactly what was reviewed.
+Conflicts keep both versions (`--conflict-resolve newer`, numbered
+`.conflictN` copies); overwritten and deleted files go to dated safety folders
+on both sides, kept for 30 days.
+
+The settings file is written atomically, mode 0600, with a concurrent-edit
+check. The status file for other programs
+(`$XDG_STATE_HOME/vaultbox/sync-status.json`, mode 0600) holds folder names,
+paths, states and times, never credentials, file names or rclone error text.
+Sync is not a backup: a deletion or bad edit syncs too, and the safety folders
+are a short-term net, not versioned history.
+
 ## Headless worker preview
 
 The optional worker currently supports local/SFTP backup plans with explicitly

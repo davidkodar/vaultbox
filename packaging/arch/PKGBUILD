@@ -1,6 +1,6 @@
 # Maintainer: David Bolin <fds.bolin@gmail.com>
 pkgname=vaultbox
-pkgver=0.3.8
+pkgver=0.4.0
 pkgrel=1
 pkgdesc='Encrypted backup and restore for Linux: files, settings and cloud storage in one app'
 arch=('x86_64' 'aarch64')

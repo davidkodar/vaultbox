@@ -1,6 +1,6 @@
 pkgbase = vaultbox
 	pkgdesc = Encrypted backup and restore for Linux: files, settings and cloud storage in one app
-	pkgver = 0.3.8
+	pkgver = 0.4.0
 	pkgrel = 1
 	url = https://github.com/davidkodar/vaultbox
 	arch = x86_64
@@ -37,7 +37,7 @@ pkgbase = vaultbox
 	optdepends = libnotify: desktop notifications
 	options = !lto
 	options = !debug
-	source = git+https://github.com/davidkodar/vaultbox.git#tag=v0.3.8
+	source = git+https://github.com/davidkodar/vaultbox.git#tag=v0.4.0
 	sha256sums = SKIP
 
 pkgname = vaultbox

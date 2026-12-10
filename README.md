@@ -2,8 +2,9 @@
 
 Back up your files and restore them when you need them, encrypted and
 versioned, to your cloud storage, a local disk, USB drive or mounted NAS share.
-Vaultbox also lets you browse your cloud files and move your settings to a new
-or reinstalled computer. It is a native Rust desktop app powered by **rclone**, **rclone crypt**
+Vaultbox also keeps chosen folders the same on your computer and your storage,
+lets you browse your cloud files, and moves your settings to a new or
+reinstalled computer. It is a native Rust desktop app powered by **rclone**, **rclone crypt**
 and **restic**, with Wayland/X11 support and your choice of file manager.
 
 [Website](https://davidkodar.github.io/vaultbox/) · [User guide](docs/USER_GUIDE.md)
@@ -93,6 +94,7 @@ one. The **Getting started** sidebar guide also covers recovery after reinstalli
 ## Highlights
 
 - **Your choice of storage:** cloud accounts, local/USB drives and Linux-mounted NFS/SMB shares.
+- **Synced folders (new):** keep a folder the same on this computer and your storage, and on your other computers, with a review before anything big and conflict copies instead of lost edits.
 - **Everyday file browsing:** multi-file and folder uploads, drag-and-drop, downloads and temporary copies.
 - **Encrypted backups:** complete recovery points with incremental, deduplicated storage through restic.
 - **Flexible plans:** optional schedules, a guided second destination, reviewed retention and trusted backup scripts.
@@ -113,6 +115,7 @@ See the [User guide](docs/USER_GUIDE.md) for all features and the
 | Back up to a local or USB drive | **Add storage → Local or USB drive…** |
 | Back up to an already-mounted NAS share | **Add storage → NAS or network storage…** |
 | Connect another storage account | **Add storage** → guided provider setup |
+| Keep a folder the same on my computers | **Synced folders → Add synced folder** |
 | Continue an ordinary existing backup | **Backups → Saved backups → Create plan from this backup** |
 | Save this computer's settings and app inventory | **Backups → More → Protect this computer** |
 | Recover after reinstalling Linux | **Getting started → Recover after reinstall** |
@@ -169,7 +172,9 @@ have integration, package and native GUI coverage. Google Drive and OneDrive hav
 user-confirmed basic operation; broader real-account testing, Apple sign-in,
 physical USB hot-unplug and GNOME/KDE integration remain validation gaps.
 
-Provider capabilities depend on rclone; tray visibility depends on the desktop.
+Synced folders are new in 0.4.0 and have been tested with one storage and two
+computers; the arm64 package has been tested on Asahi Linux. Provider
+capabilities depend on rclone; tray visibility depends on the desktop.
 After-logout operation needs the right credentials, mounts and session setup;
 it is not enabled automatically. Stored-secret encryption cannot protect an
 unlocked computer from malware running as your user or administrator.
@@ -179,16 +184,22 @@ unlocked computer from malware running as your user or administrator.
 <a id="what-changed-in-036"></a>
 
 <details>
-<summary><strong>What changed in 0.3.8</strong></summary>
+<summary><strong>What changed in 0.4.0</strong></summary>
 
-Version **0.3.8** is a small update that makes Vaultbox even safer behind the
-scenes. Your passwords are cleared from memory as soon as they are no longer
-needed, and Vaultbox keeps your cloud connections secure in more situations.
-Nothing changes in how you use the app, and your backups, plans and settings
+Version **0.4.0** adds **Synced folders**: choose a folder, and Vaultbox keeps
+it the same on this computer and in your storage, in both directions. Edit on
+one computer and the change appears on your others. Vaultbox shows you what
+will happen before the first sync, stops and asks before large deletions, and
+when the same file was changed in two places it keeps both copies, so nothing
+is lost. Overwritten and deleted files are kept for 30 days in a safety folder.
+Sync is not a backup: keep your backups running too.
+
+Vaultbox now also runs on **arm64** Linux computers, such as Asahi Linux on
+Apple silicon, with the same one-line install. Your backups, plans and settings
 stay exactly as they are.
 
-[0.3.8 release notes](https://github.com/davidkodar/vaultbox/releases/tag/v0.3.8) ·
-[0.3.7 release notes](https://github.com/davidkodar/vaultbox/releases/tag/v0.3.7).
+[0.4.0 release notes](https://github.com/davidkodar/vaultbox/releases/tag/v0.4.0) ·
+[0.3.8 release notes](https://github.com/davidkodar/vaultbox/releases/tag/v0.3.8).
 
 </details>
 
