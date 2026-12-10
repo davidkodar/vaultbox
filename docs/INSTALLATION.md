@@ -273,7 +273,7 @@ then install with pacman:
 
 ```sh
 sha256sum --check --ignore-missing SHA256SUMS
-sudo pacman -U ./vaultbox-0.3.8-1-x86_64.pkg.tar.zst
+sudo pacman -U ./vaultbox-0.4.0-1-x86_64.pkg.tar.zst
 ```
 
 Packages are built and tested natively for x86_64 and, from 0.4.0 on, for arm64
